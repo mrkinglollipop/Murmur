@@ -85,7 +85,7 @@ enum CohereRuntime {
     )
 
     /// Bump when any pin changes so existing runtimes are rebuilt.
-    static var installMarkerVersion: String { "\(pythonVersion)-\(pythonBuildTag)-\(mlxAudioCommit.prefix(12))-l1" }  // l1 = dependency lock revision
+    static var installMarkerVersion: String { "\(pythonVersion)-\(pythonBuildTag)-\(mlxAudioCommit.prefix(12))-l2" }  // l2 = dependency lock revision
 
     // MARK: Paths
 

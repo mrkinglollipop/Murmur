@@ -33,6 +33,8 @@ Requires (installed by Murmur into its private venv):
     (Blaizzy/mlx-audio PR #1281).
 """
 
+from __future__ import annotations
+
 import json
 import os
 import subprocess
