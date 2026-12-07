@@ -26,6 +26,21 @@
 	<string>59</string>
 	<key>NSAccessibilityUsageDescription</key>
 	<string>Murmur uses Accessibility to inject transcribed text at your cursor and suppress the emoji picker while the push-to-talk key is held.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>ts.net</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+			</dict>
+		</dict>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Murmur connects to your own Murmur server on your local network when you turn on My Mac Server.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Murmur uses the microphone to capture audio while you hold the push-to-talk key.</string>
 	<key>NSPrincipalClass</key>

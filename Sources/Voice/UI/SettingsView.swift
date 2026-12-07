@@ -16,7 +16,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     static func contains(_ card: String, in section: SettingsSection) -> Bool {
         switch section {
         case .general: return ["Activation", "System", "Voice"].contains(card)
-        case .engine: return ["Transcription Engine", "Language", "Local Model", "Cloud Model"].contains(card)
+        case .engine: return ["Transcription Engine", "My Mac Server", "Language", "Local Model", "Cloud Model"].contains(card)
         case .text: return ["Cleanup", "Dictation text"].contains(card)
         case .storage: return ["Storage", "Clipboard"].contains(card)
         case .permissions: return card == "Permissions"
@@ -155,6 +155,12 @@ struct SettingsView: View {
 
                 }
 
+                if shows("My Mac Server") {
+                section(title: "My Mac Server") {
+                    ServerConnectionView(settingsStore: settingsStore)
+                }
+                }
+
                 if shows("Activation") {
                 section(title: "Activation") {
                     VStack(alignment: .leading, spacing: 10) {
@@ -206,6 +212,17 @@ struct SettingsView: View {
                         Text("Active: \(settingsStore.selectedLocalModel.displayName)")
                             .font(Theme.body(11))
                             .foregroundColor(Theme.textSecondary)
+
+                        if settingsStore.selectedLocalModel.engineID == .cohere {
+                            Toggle("Keep model loaded", isOn: $settingsStore.cohereKeepModelLoaded)
+                                .toggleStyle(.switch)
+                                .font(Theme.body(12))
+                                .foregroundColor(Theme.textPrimary)
+
+                            Text("Off by default: Murmur frees the model's memory right after you dictate, so the first words after a pause take a couple of seconds longer. Turn on to keep it ready (uses about 0.6–2.6 GB of memory).")
+                                .font(Theme.body(10))
+                                .foregroundColor(Theme.textSecondary)
+                        }
 
                         Divider().overlay(Theme.hairline)
 
@@ -1400,7 +1417,9 @@ struct SettingsView: View {
         } else {
             switch modelManager.state[model] ?? .idle {
             case .downloading:
-                Text("Downloading…")
+                Text(model.engineID == .cohere && !CohereRuntime.isInstalled
+                     ? "Setting up runtime, then downloading…"
+                     : "Downloading…")
                     .font(Theme.body(10))
                     .foregroundColor(Theme.textSecondary)
             case .failed:

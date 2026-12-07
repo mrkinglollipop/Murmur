@@ -55,7 +55,7 @@ final class AppleSpeechEngineTests: XCTestCase {
                     } else if !hasStoredCloudSelection && !hasCloudKey {
                         XCTAssertEqual(model, .appleSpeech)
                     } else {
-                        XCTAssertEqual(model, .default)
+                        XCTAssertEqual(model, LocalModel.recommendedForThisMac)
                     }
                 }
             }
@@ -67,7 +67,7 @@ final class AppleSpeechEngineTests: XCTestCase {
                 hasCloudKey: false,
                 downloadedLocalModel: nil
             ),
-            .default
+            LocalModel.recommendedForThisMac
         )
     }
 
