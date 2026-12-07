@@ -31,7 +31,7 @@ enum CloudFailureClassifier {
             // OpenAI-style "insufficient_quota" arrives as a 429 but needs the
             // user to add credit, not to wait.
             if let lowered = body?.lowercased(),
-               ["insufficient_quota", "insufficient quota", "exceeded your current quota", "billing"]
+               ["insufficient_quota", "insufficient quota"]
                 .contains(where: { lowered.contains($0) }) {
                 return .billing
             }
