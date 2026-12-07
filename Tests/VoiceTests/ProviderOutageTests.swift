@@ -72,6 +72,11 @@ final class ProviderOutageTests: XCTestCase {
         XCTAssertTrue(store.allowsBatch(for: .elevenLabs))
     }
 
+    func test429InsufficientQuotaIsBilling() {
+        let body = #"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#
+        XCTAssertEqual(CloudFailureClassifier.classify(status: 429, body: body), .billing)
+    }
+
     func test429IsRateLimited() {
         XCTAssertEqual(CloudFailureClassifier.classify(status: 429, body: "slow down"), .rateLimited)
         XCTAssertEqual(CloudTranscriptionError.httpStatus(429, provider: .xai).kind, .rateLimited)

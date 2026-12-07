@@ -203,6 +203,7 @@ final class ActivationController {
 
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
         }
         if let src = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
@@ -261,7 +262,10 @@ final class ActivationController {
 
         if tap == nil && wantConsume {
             vlog("Active tap failed — Accessibility not granted. Falling back to listen-only; fn consumption OFF.")
-            consumeFnEvents = false
+            // Do not write `consumeFnEvents = false` here: that would downgrade
+            // every later start() until relaunch, even after the user grants
+            // Accessibility. A listen-only tap ignores the callback's return
+            // value, so leaving the preference on is harmless.
             tap = CGEvent.tapCreate(
                 tap: .cghidEventTap,
                 place: .headInsertEventTap,
@@ -514,7 +518,9 @@ final class ActivationController {
             guard keyCode == 61 else {
                 return Unmanaged.passUnretained(event)
             }
-            let keyDown = flags.contains(.maskAlternate)
+            // `.maskAlternate` stays set while Left Option is also down, so
+            // read the device-dependent right-Option bit (NX_DEVICERALTKEYMASK).
+            let keyDown = flags.rawValue & 0x40 != 0
             if keyDown && !rightOptionRecording {
                 shiftHeldAtActivation = Self.isShiftHeld(flags)
                 rightOptionRecording = true
