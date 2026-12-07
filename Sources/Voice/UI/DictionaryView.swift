@@ -30,6 +30,7 @@ struct DictionaryView: View {
     @State private var showDeleteConfirmation = false
     @State private var pendingRevertRecord: CorrectionRecord?
     @State private var showRevertDeleteConfirmation = false
+    @State private var isPendingBannerExpanded = false
 
     @FocusState private var isSearchFocused: Bool
     @FocusState private var focusedEditID: UUID?
@@ -44,9 +45,10 @@ struct DictionaryView: View {
             composer
             Divider().overlay(Theme.hairline)
             searchBar(entries: filteredEntries)
+            pendingSuggestionsBanner(entries: filteredEntries)
 
-            // One outer scroll: entries (or compact empty) + pending review +
-            // corrections. Composer/search stay pinned above.
+            // One outer scroll: entries (or compact empty) + corrections.
+            // Composer, search and the learned-words banner stay pinned above.
             ScrollView {
                 LazyVStack(spacing: 0) {
                     if store.activeEntries.isEmpty {
@@ -55,7 +57,6 @@ struct DictionaryView: View {
                         termsSectionHeader(count: activeEntries.count)
                         entryRows(entries: activeEntries)
                     }
-                    pendingSuggestionsSection(entries: filteredEntries)
                     recentCorrectionsSection
                 }
             }
@@ -260,7 +261,7 @@ struct DictionaryView: View {
     private func handleRestore(_ record: CorrectionRecord) {
         store.unblockPair(heard: record.heard, replaced: record.replaced)
         // announce: false — no pop-up; the pair returns as a pending suggestion
-        // under "Waiting for your OK" (inert until Add). Coordinator appends
+        // in the learned-words banner (inert until Add). Coordinator appends
         // learnAccepted via onLearnBatch when non-empty.
         _ = store.learn(
             from: record.heard,
@@ -403,31 +404,85 @@ struct DictionaryView: View {
 
     // MARK: - Pending suggestions
 
-    /// Learned suggestions awaiting the user's OK. They change nothing until
-    /// added: no rewrite, no phonetic match, no engine vocabulary.
+    /// Learned suggestions awaiting the user's OK, as a banner pinned at the
+    /// top of the tab. They change nothing until added: no rewrite, no
+    /// phonetic match, no engine vocabulary.
     @ViewBuilder
-    private func pendingSuggestionsSection(entries: [DictionaryEntry]) -> some View {
+    private func pendingSuggestionsBanner(entries: [DictionaryEntry]) -> some View {
         let pending = entries.filter(\.hasPendingSuggestion)
         if !pending.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Waiting for your OK (\(pending.count))")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Theme.textSecondary)
-                        .accessibilityAddTraits(.isHeader)
-                    Text("Not used in dictation until you add them.")
-                        .font(.system(size: 11))
-                        .foregroundColor(Theme.textSecondary)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12))
+                        .foregroundColor(Theme.primary)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(PendingSuggestionsCopy.title(count: pending.count))
+                            .font(Theme.body(13, weight: .semibold))
+                            .foregroundColor(Theme.textPrimary)
+                            .accessibilityAddTraits(.isHeader)
+                        if !isPendingBannerExpanded {
+                            Text("Not used in dictation until you add them.")
+                                .font(Theme.body(11))
+                                .foregroundColor(Theme.textSecondary)
+                        }
+                    }
+                    Spacer()
+                    Button(isPendingBannerExpanded ? "Hide" : "Review") {
+                        withAnimation(Theme.easeOutOrNil()) { isPendingBannerExpanded.toggle() }
+                    }
+                    .buttonStyle(.glass)
+                    .font(Theme.body(11, weight: .medium))
+                    .foregroundColor(Theme.primary)
+                    .accessibilityLabel(isPendingBannerExpanded ? "Hide learned words" : "Review learned words")
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-                .padding(.bottom, 8)
 
-                ForEach(pending) { entry in
-                    pendingSuggestionRow(for: entry)
-                    Divider().overlay(Theme.hairline)
+                if isPendingBannerExpanded {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(pending) { entry in
+                                pendingSuggestionRow(for: entry)
+                                if entry.id != pending.last?.id {
+                                    Divider().overlay(Theme.hairline)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 240)
+                    .padding(.top, 6)
+
+                    if pending.count > 1 {
+                        HStack {
+                            Spacer()
+                            Button("Add all \(pending.count)") {
+                                withAnimation(Theme.easeOutOrNil()) {
+                                    for entry in pending { store.approvePending(entry) }
+                                }
+                            }
+                            .buttonStyle(.glassProminent)
+                            .tint(Theme.lavender)
+                            .font(Theme.body(11, weight: .semibold))
+                            .accessibilityLabel("Add all \(pending.count) learned words to dictionary")
+                        }
+                        .padding(.top, 8)
+                    }
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: Theme.cornerRadiusCard)
+                    .fill(Theme.primary.opacity(0.10))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.cornerRadiusCard)
+                    .stroke(Theme.primary.opacity(0.45), lineWidth: 0.5)
+            )
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
+            .transition(.opacity)
         }
     }
 
@@ -473,8 +528,7 @@ struct DictionaryView: View {
                 HeardVariants(variants: entry.unapprovedVariants)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 8)
     }
 
     // MARK: - Composer (add new term)
@@ -924,7 +978,7 @@ enum DictionarySearch {
     }
 
     static func resultCount(entries: [DictionaryEntry], groups: [CorrectionGroup]) -> Int {
-        // Pending entries list only under "Waiting for your OK"; an approved
+        // Pending entries list only in the learned-words banner; an approved
         // entry with pending heard-forms lists in both sections.
         entries.filter { !$0.isPendingApproval }.count
             + entries.filter(\.hasPendingSuggestion).count
@@ -942,5 +996,14 @@ enum DictionaryEntryInput {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+    }
+}
+
+/// Banner copy, kept pure for tests.
+enum PendingSuggestionsCopy {
+    static func title(count: Int) -> String {
+        count == 1
+            ? "1 word learned from your corrections"
+            : "\(count) words learned from your corrections"
     }
 }

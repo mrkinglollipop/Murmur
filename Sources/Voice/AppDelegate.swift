@@ -47,6 +47,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let clipboardStore = ClipboardStore(loadOnInit: false)
     private lazy var clipboardWatcher = ClipboardWatcher(store: clipboardStore)
     private var clipboardSettingCancellable: AnyCancellable?
+    private var modelDownloadMenuCancellable: AnyCancellable?
+    private var modelDownloadMenuTitle: String?
     private let settingsStore = SettingsStore()
     private let correctionWatcher = CorrectionWatcher()
     private let learnToast = LearnToastHUD()
@@ -133,10 +135,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // ModelManager init runs WhisperKit Documents→App Support migration
         // before the activation tap starts accepting dictation.
         modelManager = ModelManager()
+        AppRelauncher.prepareForRelaunch = { [weak self] in
+            self?.modelManager?.abandonInFlightDownloads()
+        }
 
         // Clipboard history is opt-in (default off). While off, nothing is
         // activated (no Keychain or disk work) and nothing is watched. The
         // publisher replays the stored value, so this also applies at launch.
+        // A local model download keeps going after onboarding closes; show
+        // it in the menu-bar menu so it is never invisible.
+        modelDownloadMenuCancellable = modelManager.$downloadProgress
+            .combineLatest(modelManager.$state)
+            .map { progress, state in Self.modelDownloadMenuTitle(progress: progress, state: state) }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] title in
+                self?.modelDownloadMenuTitle = title
+                self?.rebuildStatusMenu()
+            }
+
         clipboardSettingCancellable = settingsStore.$clipboardHistoryEnabled
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -151,6 +168,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activationController?.voiceEditEnabledProvider = { [weak self] in
             self?.settingsStore.voiceEditSelectedText ?? true
         }
+        // Missing Input Monitoring: first-run onboarding covers it (with a
+        // Restart button); after onboarding, a notice that never quits.
+        activationController?.shouldShowInputMonitoringAlert = { OnboardingStore.isComplete }
         activationController?.start()
 
         hotkeyController = HotkeyController()
@@ -401,6 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        modelManager?.abandonInFlightDownloads()
         clipboardWatcher.stop()
         clipboardStore.flush()
         historyStore.flush()
@@ -496,8 +517,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updatesEnabled: updatesEnabled,
             target: self,
             updater: updaterController,
-            outage: outageNotice
+            outage: outageNotice,
+            downloadTitle: modelDownloadMenuTitle
         )
+    }
+
+    /// "Downloading Whisper large-v3-turbo · 42%" while any local model is
+    /// downloading, else nil. Whole percents, so the menu rebuilds at most
+    /// 100 times per download.
+    nonisolated static func modelDownloadMenuTitle(
+        progress: [LocalModel: Double],
+        state: [LocalModel: ModelDownloadState]
+    ) -> String? {
+        guard let model = LocalModel.allCases.first(where: { state[$0] == .downloading }) else { return nil }
+        let percent = Int((min(max(progress[model] ?? 0, 0), 1) * 100).rounded(.down))
+        return "Downloading \(model.displayName) · \(percent)%"
     }
 
     static func makeStatusMenu(
@@ -507,7 +541,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updatesEnabled: Bool,
         target: AnyObject?,
         updater: AnyObject?,
-        outage: ProviderNotice? = nil
+        outage: ProviderNotice? = nil,
+        downloadTitle: String? = nil
     ) -> NSMenu {
         let menu = NSMenu()
         if let outage, let title = outage.menuTitle {
@@ -520,6 +555,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(.separator())
         }
         menu.addItem(withTitle: versionTitle, action: nil, keyEquivalent: "").isEnabled = false
+        if let downloadTitle {
+            menu.addItem(withTitle: downloadTitle, action: nil, keyEquivalent: "").isEnabled = false
+        }
         menu.addItem(.separator())
         let open = menu.addItem(withTitle: "Open Murmur", action: #selector(openVoiceMenuItemClicked), keyEquivalent: "")
         open.target = target
@@ -623,15 +661,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Onboarding
 
     private func showOnboarding() {
-        let hosting = NSHostingController(rootView: OnboardingView(onComplete: { [weak self] in
-            self?.onboardingWindow?.close()
-            self?.onboardingWindow = nil
-            self?.openMainWindow()
-        }))
+        if let existing = onboardingWindow {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let initialStep = OnboardingStore.resumeStep ?? .engine
+        OnboardingStore.clearResumeStep()
+        let hosting = NSHostingController(rootView: OnboardingView(
+            onComplete: { [weak self] in
+                self?.onboardingWindow?.close()
+                self?.onboardingWindow = nil
+                self?.openMainWindow()
+                // Skipped or finished with a dead push-to-talk key: say so now.
+                self?.activationController?.presentInputMonitoringNoticeIfNeeded()
+            },
+            settingsStore: settingsStore,
+            modelManager: modelManager,
+            historyStore: historyStore,
+            isHotkeyListening: { [weak self] in self?.activationController?.isListening ?? false },
+            initialStep: initialStep
+        ))
         let window = NSWindow(contentViewController: hosting)
         window.title = "Welcome to Murmur"
         window.styleMask = [.titled, .closable]
-        window.setContentSize(NSSize(width: 480, height: 340))
+        window.setContentSize(NSSize(width: 520, height: 500))
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.center()

@@ -35,9 +35,12 @@ feature — the palette and Liquid Glass surfaces are tuned for a single look.
 
 Prefer a signed build from the Sparkle feed or a notarized DMG when available. After install:
 
-1. Open **Murmur** from Applications (menu-bar mic icon).
-2. Grant **Input Monitoring**, **Microphone**, and **Accessibility** when prompted (see [Permissions](#permissions) below).
-3. Hold **fn / Globe** (or your configured key), speak, and release.
+1. Open **Murmur** from Applications (menu-bar mic icon). Setup opens on first launch:
+   1. **Engine:** a local model (downloads once, keeps downloading in the background; progress shows in the menu-bar menu) or a cloud provider with your API key.
+   2. **Permissions:** Input Monitoring, Microphone and Accessibility on one screen (see [Permissions](#permissions) below). Input Monitoring needs a restart, offered in place.
+   3. **Key and language:** fn / Globe or Right Option, dictation language, open at login, sounds.
+   4. **Try it:** a test box to confirm dictation works.
+2. Hold **fn / Globe** (or your configured key), speak, and release. Replay setup any time from Settings.
 
 Updates install in-app via **Check for Updates…** when enabled.
 
