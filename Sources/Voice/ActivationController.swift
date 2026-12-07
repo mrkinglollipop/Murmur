@@ -446,7 +446,9 @@ final class ActivationController {
             }
             if rightOptionRecording {
                 let sessionFlags = CGEventSource.flagsState(.combinedSessionState)
-                if !sessionFlags.contains(.maskAlternate) {
+                // Device-dependent right-Option bit; `.maskAlternate` alone stays
+                // set while Left Option is held.
+                if sessionFlags.rawValue & 0x40 == 0 {
                     rightOptionRecording = false
                     logger.warning("Resync after tap re-enable: Right Option not held — stopping stuck recording.")
                     recorder.stopRecording()
