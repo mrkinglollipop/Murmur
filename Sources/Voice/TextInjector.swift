@@ -54,6 +54,9 @@ final class TextInjector {
 
     private let hooks: Hooks?
     private var preparedPasteboardChangeCount: Int?
+    /// Set once `tryPasteLane` posts a Cmd-V; a later secure-input abort must
+    /// not rewrite the clipboard under a target that may still be pasting.
+    private var pasteChordPostedThisLane = false
     /// Accessed only while the global insertion lock is held. Never hops to main.
     private var selectionValidation: (() -> Bool)?
     private var fieldValidation: (() -> Bool?)?
@@ -935,7 +938,9 @@ final class TextInjector {
 
         if lanes == [.pasteOnce] {
             let savedPasteboard = Self.pasteboardBaselineSnapshot(from: pasteboard)
-            let pasteSucceeded = try tryPasteLane(trimmed, observer: observer, retryOnAmbiguous: false, targetPID: target.pid)
+            let pasteSucceeded = try tryPasteLaneRestoringOnSecureAbort(
+                trimmed, observer: observer, retryOnAmbiguous: false, targetPID: target.pid, savedPasteboard: savedPasteboard
+            )
             if pasteSucceeded {
                 Thread.sleep(forTimeInterval: Self.pasteConsumerDelay)
                 Self.scheduleDeferredPasteboardRestore(
@@ -1003,7 +1008,9 @@ final class TextInjector {
         // Paste fallback (Wispr-style). Touches the pasteboard; restore prior
         // after pasteboardRestoreDelay so Electron/Cursor can still consume.
         let savedPasteboard = Self.pasteboardBaselineSnapshot(from: pasteboard)
-        let pasteSucceeded = try tryPasteLane(trimmed, observer: observer, retryOnAmbiguous: true, targetPID: target.pid)
+        let pasteSucceeded = try tryPasteLaneRestoringOnSecureAbort(
+            trimmed, observer: observer, retryOnAmbiguous: true, targetPID: target.pid, savedPasteboard: savedPasteboard
+        )
         if pasteSucceeded {
             Thread.sleep(forTimeInterval: Self.pasteConsumerDelay)
             switch Self.resolveSavedPasteboardRestore(
@@ -1076,6 +1083,35 @@ final class TextInjector {
         return true
     }
 
+    /// `tryPasteLane` writes the transcript to the pasteboard before it can
+    /// throw. A secure-input abort never posted a chord and never leaves the
+    /// transcript on the clipboard on purpose, so put the user's clipboard
+    /// back (only while our transcript is still what's there) and rethrow.
+    private func tryPasteLaneRestoringOnSecureAbort(
+        _ text: String,
+        observer: TextInjectionObserver,
+        retryOnAmbiguous: Bool,
+        targetPID: pid_t?,
+        savedPasteboard: PasteboardSnapshot
+    ) throws -> Bool {
+        do {
+            return try tryPasteLane(text, observer: observer, retryOnAmbiguous: retryOnAmbiguous, targetPID: targetPID)
+        } catch InjectionAbort.secureInput {
+            // Once a chord was posted the target may still be reading the
+            // transcript; rewriting the clipboard now could race it.
+            if !pasteChordPostedThisLane,
+               Self.shouldRestoreSavedPasteboard(injectedText: text, on: pasteboard),
+               Self.restorePasteboardSnapshot(
+                   savedPasteboard,
+                   on: pasteboard,
+                   ifChangeCountIs: preparedPasteboardChangeCount ?? pasteboard.changeCount
+               ) {
+                Self.log("secure-input abort — restored prior pasteboard")
+            }
+            throw InjectionAbort.secureInput
+        }
+    }
+
     /// Returns true when a Cmd-V chord is observed *and* the pasteboard still
     /// holds our transcript. Chord-only confirmation previously let Universal
     /// Clipboard win the race and paste stale iPhone copy.
@@ -1085,6 +1121,7 @@ final class TextInjector {
         retryOnAmbiguous: Bool,
         targetPID: pid_t?
     ) throws -> Bool {
+        pasteChordPostedThisLane = false
         guard try preparePasteboard(text, targetPID: targetPID) else {
             Self.log("paste lane aborted — could not stabilize pasteboard")
             return false
@@ -1107,6 +1144,7 @@ final class TextInjector {
                 observer.resetObservedCount()
                 return true
             }
+            if posted { pasteChordPostedThisLane = true }
             guard posted else {
                 let chordObserved = observer.observedPasteChordCount >= Self.pasteChordTarget
                 // Late chord evidence blocks retry; it cannot prove which
