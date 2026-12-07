@@ -96,6 +96,12 @@ async def health():
             "keep_warm": KEEP_WARM}
 
 
+@app.get("/v1/check", dependencies=[Depends(check_auth)])
+async def check():
+    """Authenticated ping: lets Murmur's Test button verify the token."""
+    return {"ok": True}
+
+
 def _to_wav16k(src: str, dst: str) -> str:
     """Convert to 16 kHz mono WAV (Murmur sends CAF/WAV; the model wants 16k mono)."""
     ff = shutil.which("ffmpeg")

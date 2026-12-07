@@ -36,3 +36,12 @@ final class SelfHostedConnectionTests: XCTestCase {
         XCTAssertEqual(EngineDisplayName.displayName(for: "server:cohere"), "My Mac server")
     }
 }
+
+final class SelfHostedFallbackTests: XCTestCase {
+    func testFallbackDefaultsOn() {
+        let d = UserDefaults(suiteName: "SelfHostedFallback.\(UUID().uuidString)")!
+        XCTAssertTrue(SelfHostedConnection.fallbackEnabled(d))
+        d.set(false, forKey: SelfHostedConnection.fallbackKey)
+        XCTAssertFalse(SelfHostedConnection.fallbackEnabled(d))
+    }
+}

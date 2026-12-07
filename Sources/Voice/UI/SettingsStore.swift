@@ -1000,6 +1000,7 @@ final class SettingsStore: ObservableObject {
     func applySelfHostedSettings() {
         asrEngineSelector?.selfHostedConfig = SelfHostedConnection.current(
             defaults: defaults, readToken: readAPIKey)
+        asrEngineSelector?.selfHostedFallbackToLocal = SelfHostedConnection.fallbackEnabled(defaults)
     }
 
     private func applyLocalModel() {

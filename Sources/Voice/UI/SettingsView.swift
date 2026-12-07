@@ -16,7 +16,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     static func contains(_ card: String, in section: SettingsSection) -> Bool {
         switch section {
         case .general: return ["Activation", "System", "Voice"].contains(card)
-        case .engine: return ["Transcription Engine", "Language", "Local Model", "Cloud Model"].contains(card)
+        case .engine: return ["Transcription Engine", "My Mac Server", "Language", "Local Model", "Cloud Model"].contains(card)
         case .text: return ["Cleanup", "Dictation text"].contains(card)
         case .storage: return ["Storage", "Clipboard"].contains(card)
         case .permissions: return card == "Permissions"
@@ -153,6 +153,12 @@ struct SettingsView: View {
                     .labelsHidden()
                 }
 
+                }
+
+                if shows("My Mac Server") {
+                section(title: "My Mac Server") {
+                    ServerConnectionView(settingsStore: settingsStore)
+                }
                 }
 
                 if shows("Activation") {

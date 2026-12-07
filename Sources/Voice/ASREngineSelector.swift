@@ -55,6 +55,9 @@ final class ASREngineSelector {
     /// precedence. Pushed by `SettingsStore`.
     var selfHostedConfig: SelfHostedConfig?
 
+    /// When true, a failed server request is retried on the local model.
+    var selfHostedFallbackToLocal = true
+
     /// Resolves the stored API key for a given cloud provider. Wired by
     /// `SettingsStore` to `KeychainStore.key(for:)`. If this returns nil or
     /// empty for the selected provider, `transcribeAndLog` falls back to the
@@ -312,9 +315,15 @@ final class ASREngineSelector {
             return SelfHostedEngine(
                 config: config,
                 language: selectedLanguage,
-                removeFillers: removeFillerWordsEnabled
+                removeFillers: removeFillerWordsEnabled,
+                fallback: selfHostedFallbackToLocal ? { [unowned self] in self.localEngine() } : nil
             )
         }
+        return localEngine()
+    }
+
+    /// The engine for the selected LOCAL model (cached per model).
+    private func localEngine() -> any ASREngine {
         if let cached = engineCache[selectedModel] {
             if let wk = cached as? WhisperKitEngine {
                 wk.language = selectedLanguage

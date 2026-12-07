@@ -32,13 +32,24 @@ final class SelfHostedTranscriptionService {
 
     init(config: SelfHostedConfig) { self.config = config }
 
-    /// `GET /health`; used by the Settings "Test" button.
-    func checkHealth() async throws {
-        var req = URLRequest(url: config.baseURL.appendingPathComponent("health"))
+    /// `GET /v1/check` (needs the token); used by the Settings and onboarding "Test" buttons.
+    func checkConnection() async throws {
+        var req = URLRequest(url: config.baseURL.appendingPathComponent("v1/check"))
         req.timeoutInterval = 8
-        let (_, resp) = try await HTTPClient.session.data(for: req)
-        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
-            throw SelfHostedError(message: "server did not answer /health")
+        if !config.token.isEmpty {
+            req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
+        }
+        let status: Int
+        do {
+            let (_, resp) = try await HTTPClient.session.data(for: req)
+            status = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        } catch {
+            throw SelfHostedError(message: "can't reach the server (\(error.localizedDescription))")
+        }
+        switch status {
+        case 200: return
+        case 401: throw SelfHostedError(message: "token rejected")
+        default: throw SelfHostedError(message: "unexpected answer (HTTP \(status))")
         }
     }
 
@@ -78,25 +89,47 @@ final class SelfHostedEngine: ASREngine {
     var language: String
     var removeFillers: Bool
     private let service: SelfHostedTranscriptionService
+    /// Local engine to use when the server can't be reached (nil = no fallback).
+    private let fallback: (() -> any ASREngine)?
 
-    init(config: SelfHostedConfig, language: String, removeFillers: Bool) {
+    init(config: SelfHostedConfig, language: String, removeFillers: Bool,
+         fallback: (() -> any ASREngine)? = nil) {
         self.service = SelfHostedTranscriptionService(config: config)
         self.language = language
         self.removeFillers = removeFillers
+        self.fallback = fallback
     }
 
     func transcribe(audioURL: URL) async throws -> String {
-        try await service.transcribe(
-            audioURL: audioURL,
-            language: CohereEngine.workerLanguage(for: language),
-            transcriptMode: CohereEngine.transcriptMode(removeFillers: removeFillers))
+        do {
+            return try await service.transcribe(
+                audioURL: audioURL,
+                language: CohereEngine.workerLanguage(for: language),
+                transcriptMode: CohereEngine.transcriptMode(removeFillers: removeFillers))
+        } catch {
+            guard let fallback else { throw error }
+            vlog("self-hosted server failed (\(error.localizedDescription)) — falling back to local model")
+            NotificationCenter.default.post(name: .murmurServerFellBack, object: nil)
+            do { return try await fallback().transcribe(audioURL: audioURL) }
+            catch { throw SelfHostedError(message: "server unreachable and the local model is not available (\(error.localizedDescription))") }
+        }
     }
 }
 
 /// Reads the connection saved by onboarding / Settings:
 /// defaults `voice.settings.useSelfHostedServer` and `voice.settings.selfHostedAddress`,
 /// token in the Keychain under account `selfHostedServer`.
+extension Notification.Name {
+    /// Posted when a dictation used the local model because the server failed.
+    static let murmurServerFellBack = Notification.Name("MurmurServerFellBack")
+}
+
 enum SelfHostedConnection {
+    static let fallbackKey = "voice.settings.selfHostedFallbackLocal"
+    /// On unless the user turned it off.
+    static func fallbackEnabled(_ defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: fallbackKey) as? Bool ?? true
+    }
     static let useKey = "voice.settings.useSelfHostedServer"
     static let addressKey = "voice.settings.selfHostedAddress"
     static let tokenAccount = "selfHostedServer"
