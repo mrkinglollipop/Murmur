@@ -46,8 +46,7 @@ struct OnboardingLocalOption: Identifiable, Equatable {
     var id: String { model.rawValue }
 }
 
-/// What onboarding offers. One place to change when engines change; the
-/// self-hosted server work flips `SelfHostedServerSetup.isEngineAvailable`.
+/// What onboarding offers. One place to change when engines change.
 enum OnboardingEngineCatalog {
     /// Cohere Transcribe 2 first (Large on 16 GB or more, else Nano), then
     /// the other Cohere size, then Whisper for anyone who prefers it.
@@ -120,40 +119,11 @@ enum OnboardingEngineCatalog {
     }
 }
 
-/// Address and token for a self-hosted Murmur server (see the server PR's
-/// `server/README.md`). Onboarding writes these; the engine reads them.
+/// The self-hosted Murmur server engine (PR #120). Its address, token and
+/// on/off live in `SelfHostedConnection`; onboarding embeds the shared
+/// `ServerConnectionView` to edit them.
 enum SelfHostedServerSetup {
-    /// Off until the server engine is wired into `ASREngineSelector`; while
-    /// off, onboarding does not offer the server card, so nobody picks an
-    /// engine that would not be used.
-    static let isEngineAvailable = false
-
-    static let addressDefaultsKey = "voice.settings.selfHostedAddress"
-    static let useServerDefaultsKey = "voice.settings.useSelfHostedServer"
-    static let tokenKeychainAccount = "selfHostedServer"
-
-    /// Accepts "mini.local:8787", "http://host:8787/" and similar; defaults
-    /// to http (a LAN server). Returns nil for anything that is not a usable
-    /// http(s) address.
-    static func normalizedBaseURL(_ address: String) -> URL? {
-        var text = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
-        if !text.contains("://") { text = "http://" + text }
-        while text.hasSuffix("/") { text.removeLast() }
-        guard let url = URL(string: text),
-              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = url.host, !host.isEmpty else { return nil }
-        return url
-    }
-
-    static func healthURL(for baseURL: URL) -> URL {
-        baseURL.appendingPathComponent("health")
-    }
-
-    /// The token travels in plain text over http.
-    static func sendsTokenInClear(_ address: String) -> Bool {
-        normalizedBaseURL(address)?.scheme?.lowercased() == "http"
-    }
+    static let isEngineAvailable = true
 }
 
 /// Download state for the chosen engine, reduced to what onboarding shows.
@@ -202,7 +172,7 @@ enum OnboardingEngineValidation {
     static func canContinue(
         kind: OnboardingEngineKind,
         cloudKeyPresent: Bool,
-        serverAddress: String
+        serverEnabled: Bool
     ) -> Bool {
         switch kind {
         case .local:
@@ -211,7 +181,8 @@ enum OnboardingEngineValidation {
             // A missing key would silently fall back to local; insist on it.
             return cloudKeyPresent
         case .server:
-            return SelfHostedServerSetup.normalizedBaseURL(serverAddress) != nil
+            // ServerConnectionView only turns the server on with a valid address.
+            return serverEnabled
         }
     }
 
@@ -231,5 +202,12 @@ enum OnboardingEngineValidation {
 enum OnboardingPermissions {
     static func needsRelaunchForHotkey(inputMonitoringGranted: Bool, hotkeyListening: Bool) -> Bool {
         inputMonitoringGranted && !hotkeyListening
+    }
+
+    /// Cohere keeps its partial files and resumes; Whisper's partial folder
+    /// is removed when Murmur quits, so its download begins again.
+    static func restartNotice(downloadResumes: Bool) -> String {
+        "macOS applies Input Monitoring after Murmur restarts. The model download "
+            + (downloadResumes ? "carries on after the restart." : "starts over after the restart.")
     }
 }

@@ -34,7 +34,8 @@ enum LocalModel: String, CaseIterable, Identifiable, Codable {
     /// Cohere Transcribe 2 is the default local engine: Large on Macs with
     /// 16 GB of memory or more, Nano below that.
     static func recommended(physicalMemory: UInt64) -> LocalModel {
-        // 15.5 GiB, so a 16 GB Mac that reports a little under still counts.
+        // 15,500 MiB (about 15.1 GiB), so a 16 GB Mac that reports a little
+        // under 16 GiB still counts.
         physicalMemory >= 15_500 * 1_024 * 1_024 ? .cohereTranscribe2 : .cohereTranscribe2Nano
     }
 

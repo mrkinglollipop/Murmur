@@ -49,6 +49,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var clipboardSettingCancellable: AnyCancellable?
     private var modelDownloadMenuCancellable: AnyCancellable?
     private var modelDownloadMenuTitle: String?
+    /// Set when a dictation fell back from the Mac server to this Mac;
+    /// cleared when the server answers again.
+    private var serverFallbackMenuTitle: String?
+    private var serverFallbackObservers: [NSObjectProtocol] = []
     private let settingsStore = SettingsStore()
     private let correctionWatcher = CorrectionWatcher()
     private let learnToast = LearnToastHUD()
@@ -153,6 +157,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.modelDownloadMenuTitle = title
                 self?.rebuildStatusMenu()
             }
+
+        serverFallbackObservers = [
+            NotificationCenter.default.addObserver(forName: .murmurServerFellBack, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.activationController?.audioRecorder.hud.noteServerFellBack()
+                    self.serverFallbackMenuTitle = Self.serverFallbackMenuLine
+                    self.rebuildStatusMenu()
+                }
+            },
+            NotificationCenter.default.addObserver(forName: .murmurServerAnswered, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.clearServerFallbackMenuLine() }
+            },
+            // New server settings start fresh (and switching it off hides the line).
+            NotificationCenter.default.addObserver(forName: .murmurServerSettingsChanged, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.clearServerFallbackMenuLine() }
+            },
+        ]
 
         clipboardSettingCancellable = settingsStore.$clipboardHistoryEnabled
             .removeDuplicates()
@@ -518,9 +540,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             target: self,
             updater: updaterController,
             outage: outageNotice,
-            downloadTitle: modelDownloadMenuTitle
+            downloadTitle: modelDownloadMenuTitle,
+            serverFallbackTitle: serverFallbackMenuTitle
         )
     }
+
+    private func clearServerFallbackMenuLine() {
+        guard serverFallbackMenuTitle != nil else { return }
+        serverFallbackMenuTitle = nil
+        rebuildStatusMenu()
+    }
+
+    nonisolated static let serverFallbackMenuLine = "Mac server unreachable · using this Mac"
 
     /// "Downloading Whisper large-v3-turbo · 42%" while any local model is
     /// downloading, else nil. Whole percents, so the menu rebuilds at most
@@ -542,7 +573,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         target: AnyObject?,
         updater: AnyObject?,
         outage: ProviderNotice? = nil,
-        downloadTitle: String? = nil
+        downloadTitle: String? = nil,
+        serverFallbackTitle: String? = nil
     ) -> NSMenu {
         let menu = NSMenu()
         if let outage, let title = outage.menuTitle {
@@ -557,6 +589,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: versionTitle, action: nil, keyEquivalent: "").isEnabled = false
         if let downloadTitle {
             menu.addItem(withTitle: downloadTitle, action: nil, keyEquivalent: "").isEnabled = false
+        }
+        if let serverFallbackTitle {
+            menu.addItem(withTitle: serverFallbackTitle, action: nil, keyEquivalent: "").isEnabled = false
         }
         menu.addItem(.separator())
         let open = menu.addItem(withTitle: "Open Murmur", action: #selector(openVoiceMenuItemClicked), keyEquivalent: "")

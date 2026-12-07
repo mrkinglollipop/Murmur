@@ -5,6 +5,9 @@ import SwiftUI
 /// defaults keys and Keychain account the engine uses (`SelfHostedConnection`).
 struct ServerConnectionView: View {
     @ObservedObject var settingsStore: SettingsStore
+    /// Called with the saved on/off after each change (onboarding gates
+    /// Continue on it).
+    var onEnabledChange: ((Bool) -> Void)? = nil
 
     private enum Check: Equatable { case idle, testing, ok, failed(String) }
 
@@ -68,6 +71,8 @@ struct ServerConnectionView: View {
             savedToken = trimmed
         }
         settingsStore.applySelfHostedSettings()
+        NotificationCenter.default.post(name: .murmurServerSettingsChanged, object: nil)
+        onEnabledChange?(enabled && config != nil)
     }
 
     private func runTest() {

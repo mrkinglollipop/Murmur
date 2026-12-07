@@ -223,7 +223,9 @@ final class RecordingHUD {
     func show() {
         _ = beginTransition()
         pendingCorrectionCount = 0
+        pendingLocalFallback = false
         waveformView.setCorrectionCount(0)
+        waveformView.setUsedLocalFallback(false)
         clearInterimText()
         let initialState: State = shouldShowEditingSelection ? .editingSelection : .listening
         shouldShowEditingSelection = false
@@ -396,21 +398,54 @@ final class RecordingHUD {
         pendingCorrectionCount = count
     }
 
+    /// This take's Mac server was unreachable and the local model
+    /// transcribed it; the success pill says so (neutral, not a warning).
+    private var pendingLocalFallback = false
+
+    func noteServerFellBack() {
+        pendingLocalFallback = true
+    }
+
+    static let localFallbackCaption = "Used this Mac · server unreachable"
+    static let localFallbackAnnouncement = "Used this Mac because the server was unreachable."
+
+    /// "Dictation complete", plus the fix count and the fallback when present.
+    static func successAnnouncement(correctionCount: Int, usedLocalFallback: Bool) -> String {
+        var parts = ["Dictation complete."]
+        if correctionCount > 0 { parts.append("\(correctionCount) corrected.") }
+        if usedLocalFallback { parts.append(localFallbackAnnouncement) }
+        return parts.joined(separator: " ")
+    }
+
+    /// Caption beside the success check: the fix count and/or the fallback.
+    static func successCaption(correctionCount: Int, usedLocalFallback: Bool) -> String? {
+        switch (correctionCount > 0, usedLocalFallback) {
+        case (true, true):   return "\(correctionCount) corrected · used this Mac"
+        case (true, false):  return "\(correctionCount) corrected"
+        case (false, true):  return localFallbackCaption
+        case (false, false): return nil
+        }
+    }
+
     func showSuccessThenHide(correctionCount: Int = 0) {
         let generation = beginTransition()
         let count = correctionCount > 0 ? correctionCount : pendingCorrectionCount
+        let fellBack = pendingLocalFallback
         pendingCorrectionCount = 0
+        pendingLocalFallback = false
         guard isVisible else {
             hide()
             return
         }
         waveformView.setCorrectionCount(count)
-        applyState(.success)
+        waveformView.setUsedLocalFallback(fellBack)
+        applyState(.success, announcement: count > 0 || fellBack
+            ? Self.successAnnouncement(correctionCount: count, usedLocalFallback: fellBack) : nil)
         collapseToCompactPill()
         waveformView.startAnimating()
-        // Plain success is a quick flash; a fix count is information the
-        // user should actually get to read before the pill fades.
-        scheduleAutoHide(after: count > 0 ? 2.0 : 0.6, generation: generation)
+        // Plain success is a quick flash; a fix count or the fallback line is
+        // information the user should actually get to read before it fades.
+        scheduleAutoHide(after: count > 0 || fellBack ? 2.0 : 0.6, generation: generation)
     }
 
     /// Flashes a clipboard icon briefly, then runs the normal hide animation.
@@ -420,7 +455,10 @@ final class RecordingHUD {
             hide()
             return
         }
-        applyState(.clipboardFlash)
+        let fellBack = pendingLocalFallback
+        pendingLocalFallback = false
+        applyState(.clipboardFlash, announcement: fellBack
+            ? "\(State.clipboardFlash.accessibilityAnnouncement). \(Self.localFallbackAnnouncement)" : nil)
         collapseToCompactPill()
         waveformView.startAnimating()
         // "Left on clipboard" means the text did NOT inject — give the cue
@@ -443,6 +481,7 @@ final class RecordingHUD {
     func hide() {
         let generation = beginTransition()
         pendingCorrectionCount = 0
+        pendingLocalFallback = false
         panel.ignoresMouseEvents = true
         guard isVisible else {
             waveformView.setInterimText(nil)
@@ -507,9 +546,10 @@ final class RecordingHUD {
         }
     }
 
-    private func applyState(_ newState: State) {
+    /// One VoiceOver message: two back-to-back posts cut each other off.
+    private func applyState(_ newState: State, announcement: String? = nil) {
         if presentsWindows && (currentState != newState || !isVisible) {
-            AccessibilityAnnouncement.post(newState.accessibilityAnnouncement, element: panel)
+            AccessibilityAnnouncement.post(announcement ?? newState.accessibilityAnnouncement, element: panel)
         }
         currentState = newState
         waveformView.setState(newState)
@@ -599,6 +639,11 @@ private final class WaveformView: NSView {
     private(set) var hasProviderNotice = false
     private var providerNotice: ProviderNotice?
     private(set) var correctionCount: Int = 0
+    private(set) var usedLocalFallback = false
+
+    private var successCaption: String? {
+        RecordingHUD.successCaption(correctionCount: correctionCount, usedLocalFallback: usedLocalFallback)
+    }
 
     var onErrorDismiss: (() -> Void)?
 
@@ -672,6 +717,7 @@ private final class WaveformView: NSView {
         correction.font = NSFont.systemFont(ofSize: 10, weight: .regular)
         correction.textColor = NSColor(calibratedRed: 0.75, green: 0.78, blue: 0.84, alpha: 1.0)
         correction.alignment = .center
+        correction.lineBreakMode = .byTruncatingTail
         correction.isHidden = true
         self.correctionLabel = correction
 
@@ -758,10 +804,11 @@ private final class WaveformView: NSView {
         fnChipBackground.frame = CGRect(x: chipX, y: midY - chipHeight / 2, width: chipWidth, height: chipHeight)
         fnLabel.frame = CGRect(x: chipX, y: midY - 7, width: chipWidth, height: 14)
         errorLabel.frame = bounds.insetBy(dx: 16, dy: 0)
-        if state == .success && correctionCount > 0 {
+        if state == .success, successCaption != nil {
             let iconSize: CGFloat = 20
             let gap: CGFloat = 6
-            let labelWidth: CGFloat = 90
+            let maxLabelWidth = bounds.width - 32 - iconSize - gap
+            let labelWidth = min(maxLabelWidth, max(90, ceil(correctionLabel.intrinsicContentSize.width) + 2))
             let groupWidth = iconSize + gap + labelWidth
             let groupX = bounds.midX - groupWidth / 2
             successIcon.frame = CGRect(x: groupX, y: midY - iconSize / 2, width: iconSize, height: iconSize)
@@ -820,8 +867,8 @@ private final class WaveformView: NSView {
             fnLabel.isHidden = true
             for barLayer in barLayers { barLayer.isHidden = true }
             interimLabel.isHidden = true
-            if correctionCount > 0 {
-                correctionLabel.stringValue = "\(correctionCount) corrected"
+            if let caption = successCaption {
+                correctionLabel.stringValue = caption
                 correctionLabel.isHidden = false
             } else {
                 correctionLabel.isHidden = true
@@ -1023,8 +1070,18 @@ private final class WaveformView: NSView {
 
     func setCorrectionCount(_ count: Int) {
         correctionCount = max(0, count)
-        correctionLabel.isHidden = state != .success || correctionCount == 0
-        if correctionCount == 0 { correctionLabel.stringValue = "" }
+        refreshCaption()
+    }
+
+    func setUsedLocalFallback(_ value: Bool) {
+        usedLocalFallback = value
+        refreshCaption()
+    }
+
+    private func refreshCaption() {
+        let caption = successCaption
+        correctionLabel.stringValue = caption ?? ""
+        correctionLabel.isHidden = state != .success || caption == nil
         needsLayout = true
     }
 
