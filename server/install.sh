@@ -30,7 +30,11 @@ cat > "$PLIST" <<PL
 </dict></plist>
 PL
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+for _ in 1 2 3 4 5 6 7 8 9 10; do  # bootout is async; retry until the old job is gone
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break
+  sleep 1
+done
+launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || { echo "launchd could not start the server"; exit 1; }
 echo; echo "Murmur server starting (first run downloads the model; watch $DIR/server.log)."
 echo "In Murmur: Settings -> Server"
 echo "  Address: http://$(scutil --get LocalHostName 2>/dev/null || hostname).local:$PORT"
