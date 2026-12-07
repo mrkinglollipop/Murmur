@@ -23,7 +23,7 @@ feature — the palette and Liquid Glass surfaces are tuned for a single look.
 - **Push-to-talk** — global activation (fn / Globe or Right Option) via a HID-level event tap
 - **Toggle-lock** — double-tap fn for hands-free recording
 - **Live HUD** — waveform feedback while you hold the key
-- **Local or cloud ASR** — WhisperKit on-device by default; optional BYO cloud keys (xAI, ElevenLabs, Gemini, Meta Muse)
+- **Local or cloud ASR** — Cohere Transcribe 2 on-device by default (Large with 16 GB or more, Nano below), WhisperKit also available; optional BYO cloud keys (xAI, ElevenLabs, Gemini, Meta Muse)
 - **Cleanup** — optional grammar / filler cleanup (on-device Apple Intelligence or cloud LLM)
 - **Dictionary & snippets** — corrections learned from edits; spoken phrase expansion
 - **History & Insights** — searchable dictation log, exports, and usage stats
@@ -101,15 +101,15 @@ Grant under **System Settings → Privacy & Security**. Quit and relaunch Murmur
 
 | Model | Engine | Notes |
 |-------|--------|-------|
-| Whisper large-v3-turbo | WhisperKit (CoreML) | Default; downloads on first use |
+| Cohere Transcribe 2 (MLX) | Python worker (`mlx-audio`) | Default on Macs with 16 GB or more. 2B, 14 languages; ~2.6 GB download |
+| Cohere Transcribe 2 Nano (MLX) | Python worker (`mlx-audio`) | Default below 16 GB. 450M, 14 languages; ~0.6 GB |
+| Whisper large-v3-turbo | WhisperKit (CoreML) | ~1.6 GB |
 | Whisper large-v3 | WhisperKit | |
 | distil-whisper large-v3 | WhisperKit | |
 | Whisper base | WhisperKit | Smaller / faster |
-| Cohere Transcribe 2 Nano (MLX) | Python worker (`mlx-audio`) | 450M, 14 languages; ~0.6 GB plus one-time runtime setup |
-| Cohere Transcribe 2 (MLX) | Python worker (`mlx-audio`) | 2B, 14 languages; ~2.6 GB download |
 | Parakeet TDT 0.6B v3 | Python sidecar | Requires `pip install parakeet-mlx` |
 
-Manage models in **Settings → Local Model**. Model files live under `~/Library/Application Support/Voice/Models/`.
+The first Cohere download also sets up a one-time ~150 MB runtime. Setup offers the default and lets you pick another; manage models in **Settings → Local Model**. Model files live under `~/Library/Application Support/Voice/Models/`.
 
 ### Cloud (bring your own key)
 

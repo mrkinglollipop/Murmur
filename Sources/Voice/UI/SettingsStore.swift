@@ -1261,21 +1261,23 @@ final class SettingsStore: ObservableObject {
     }
 
     /// Preserves an existing local selection or the actual cached model.
-    /// Without prior cloud setup or a usable cache, fall back to Apple.
+    /// Without prior cloud setup or a usable cache, fall back to Apple until
+    /// onboarding picks (and downloads) the recommended Cohere model.
     nonisolated static func initialLocalModel(
         storedRawValue: String?,
         hasStoredCloudSelection: Bool,
         hasCloudKey: Bool,
-        downloadedLocalModel: LocalModel?
+        downloadedLocalModel: LocalModel?,
+        recommended: LocalModel = LocalModel.recommendedForThisMac
     ) -> LocalModel {
         if let storedRawValue {
-            return LocalModel(rawValue: storedRawValue) ?? .default
+            return LocalModel(rawValue: storedRawValue) ?? recommended
         }
         if let downloadedLocalModel { return downloadedLocalModel }
         if !hasStoredCloudSelection && !hasCloudKey {
             return .appleSpeech
         }
-        return .default
+        return recommended
     }
 
     /// Registers/unregisters `SMAppService.mainApp` to match `launchAtLogin`.
