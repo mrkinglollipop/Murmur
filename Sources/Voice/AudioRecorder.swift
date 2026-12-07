@@ -1075,6 +1075,16 @@ final class AudioRecorder {
         return boundID == persistedExclude ? persistedExclude : nil
     }
 
+    /// Zero candidates after applying a *persisted* (not explicit watchdog)
+    /// exclude: retry once without it so a single-input Mac never gets stuck.
+    static func shouldRetryBindIgnoringPersistedExclude(
+        boundID: AudioDeviceID?,
+        explicitExclude: AudioDeviceID?,
+        hadPersistedExclude: Bool
+    ) -> Bool {
+        boundID == nil && explicitExclude == nil && hadPersistedExclude
+    }
+
     /// Fail-closed persist: keep a known ghost ID for the next hold's bind.
     /// A nil candidate must not wipe an existing persist (timeout / abandon
     /// may already have recorded one). Format-dead rebuild can nil
@@ -1156,6 +1166,44 @@ final class AudioRecorder {
     /// tap. Measured before the post-release capture grace, which would
     /// otherwise inflate buffered audio past the silence guard's floor.
     static let accidentalTapMaxHoldSeconds: TimeInterval = 0.3
+
+    /// Upper bound on one hold. A stuck key, forgotten toggle-lock, or lost
+    /// key-up would otherwise record forever (~11.5 MB/min of PCM).
+    static let maxHoldSeconds: TimeInterval = 15 * 60
+
+    /// Max `lowLevelFrames` retained for mic-health stats (nominal 100 ms
+    /// each, so ~2 min). Trimmed to `levelFrameWindowKeep` when exceeded.
+    static let levelFrameWindowLimit = 1200
+    static let levelFrameWindowKeep = 600
+
+    static func shouldAutoStopHold(
+        wantsRecording: Bool,
+        scheduledGeneration: UInt64,
+        currentGeneration: UInt64
+    ) -> Bool {
+        wantsRecording && scheduledGeneration == currentGeneration
+    }
+
+    private var maxHoldWork: DispatchWorkItem?
+
+    private func scheduleMaxHoldTimer(generation: UInt64) {
+        maxHoldWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, Self.shouldAutoStopHold(
+                wantsRecording: self.wantsRecording,
+                scheduledGeneration: generation,
+                currentGeneration: self.recordingStartGeneration
+            ) else { return }
+            self.logger.warning("Hold exceeded max length — auto-stopping")
+            vlog("hold exceeded \(Self.maxHoldSeconds)s — auto-stop")
+            self.stopRecording()
+            // Release the activation latch (toggle-lock / held fn) so the
+            // next press starts a fresh hold instead of being swallowed.
+            self.onTerminalCaptureFailure?()
+        }
+        maxHoldWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.maxHoldSeconds, execute: work)
+    }
 
     /// Discard the hold outright (no transcription, no injection, no history
     /// row). Unknown duration (mic never started) is left to the existing
@@ -1880,6 +1928,7 @@ final class AudioRecorder {
         }
         wantsRecording = true
         isStopping = false
+        scheduleMaxHoldTimer(generation: generation)
         pcmBuffersLock.lock()
         micCaptureBeganThisHold = false
         pcmBuffersLock.unlock()
@@ -1909,6 +1958,8 @@ final class AudioRecorder {
 
     func stopRecording() {
         wantsRecording = false
+        maxHoldWork?.cancel()
+        maxHoldWork = nil
         stopGeneration &+= 1
         let generation = stopGeneration
         // Release is the targeting gesture: read frontmost here, not in the
@@ -2133,7 +2184,8 @@ final class AudioRecorder {
         // engine the re-press just started. Tear down / invalidate first.
         if engineStartInFlight {
             vlog("startMicCapture — abandoning in-flight engine.start before a new start()")
-            excludeOnNextStartDeviceID = lastBoundInputDeviceID
+            // A re-press is not a ghost-device signal: do not persist an
+            // exclude here (it would poison a healthy sole input mic).
             teardownMicEngine()
             engineNeedsRebuild = true
         }
@@ -2170,7 +2222,11 @@ final class AudioRecorder {
 
         // Heal a stale AU CurrentDevice *before* probing format / start.
         // Rebuild-alone is not enough when HAL's default is still the ghost ID.
-        let boundID: AudioDeviceID?
+        // The persisted exclude is single-use: it applies to this bind only.
+        // Fail-closed paths below re-persist a real ghost.
+        let hadPersistedExclude = excludeOnNextStartDeviceID != nil
+        excludeOnNextStartDeviceID = nil
+        var boundID: AudioDeviceID?
         if engineNeedsRebuild {
             vlog("mic engine flagged stale — rebuilding before capture")
             teardownMicEngine()
@@ -2178,11 +2234,16 @@ final class AudioRecorder {
         } else {
             boundID = bindAliveInputDevice(excluding: exclude)
         }
-        if let boundID {
-            excludeOnNextStartDeviceID = Self.persistedExcludeAfterBind(
-                boundID: boundID,
-                persistedExclude: excludeOnNextStartDeviceID
-            )
+        // Excluding the only input leaves zero candidates; a stale persisted
+        // exclude must not strand the user. Retry once ignoring it.
+        if Self.shouldRetryBindIgnoringPersistedExclude(
+            boundID: boundID,
+            explicitExclude: failedDeviceID,
+            hadPersistedExclude: hadPersistedExclude
+        ) {
+            vlog("no input after persisted exclude \(exclude ?? 0) — retrying without it")
+            teardownMicEngine()
+            boundID = rebuildEngine(excluding: nil)
         }
         if Self.shouldFailClosedWithoutBoundInput(boundID) {
             failMicStart(reason: "no alive input device to bind")
@@ -2795,7 +2856,9 @@ final class AudioRecorder {
         // another `engine.start()`. Do not run the stop pipeline while
         // re-armed — that would sample/clear the newer hold's caret.
         if engineStartInFlight {
-            excludeOnNextStartDeviceID = lastBoundInputDeviceID
+            // A quick fn tap releasing mid-start is user intent, not a ghost
+            // signal. Only a start timeout (see startEngine timeout) persists
+            // an exclude; here just force a clean engine for the next hold.
             teardownMicEngine()
             engineNeedsRebuild = true
             if activeHeldCaretToken == nil { discardUnpromotedCapture() }
@@ -3511,6 +3574,11 @@ final class AudioRecorder {
         levelLock.lock()
         lowLevelDeliveredSeconds += duration
         lowLevelFrames.append(.init(rms: rawRMS, duration: duration))
+        // Bound the mic-health window: the monitor copies and sorts this
+        // array on every buffer, so an unbounded hold goes quadratic.
+        if lowLevelFrames.count > Self.levelFrameWindowLimit {
+            lowLevelFrames.removeFirst(lowLevelFrames.count - Self.levelFrameWindowKeep)
+        }
         // Track the loudest raw buffer of the recording for the silence gate
         // (see maxLevelObserved) — done here under the same lock so the audio
         // thread never takes a second lock.

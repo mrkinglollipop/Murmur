@@ -1050,4 +1050,15 @@ final class StreamingSenderOrderingTests: XCTestCase {
         await barrier.open()
         try await starting.value
     }
+
+    func testStreamEpochRejectsPreviousHoldInterims() {
+        let coordinator = StreamingCoordinator()
+        coordinator.resetStreamTextLatch()
+        let holdOne = coordinator.currentStreamEpoch()
+        XCTAssertTrue(coordinator.isCurrentStreamEpoch(holdOne))
+        coordinator.resetStreamTextLatch() // next hold begins
+        XCTAssertFalse(coordinator.isCurrentStreamEpoch(holdOne),
+                       "A late partial from the previous hold's stream must be dropped")
+        XCTAssertTrue(coordinator.isCurrentStreamEpoch(coordinator.currentStreamEpoch()))
+    }
 }

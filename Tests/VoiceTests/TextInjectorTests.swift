@@ -489,6 +489,24 @@ final class TextInjectorTests: XCTestCase {
         XCTAssertEqual(harness.pastePosts, 0)
     }
 
+    func testInsert_secureInputAfterPasteboardPrepareRestoresPriorClipboard() {
+        let harness = InjectionHarness(pasteboard: testPasteboard)
+        harness.unicodeResult = 0
+        testPasteboard.clearContents()
+        testPasteboard.setString("user's prior copy", forType: .string)
+        harness.beforeTargetRead = {
+            if self.testPasteboard.string(forType: .string) == "text" {
+                harness.secureInput = true
+            }
+        }
+        XCTAssertEqual(harness.injector().insert("text"), .failed)
+        XCTAssertEqual(harness.pastePosts, 0)
+        XCTAssertEqual(
+            testPasteboard.string(forType: .string), "user's prior copy",
+            "A secure-input abort must put the user's clipboard back, not leave the transcript"
+        )
+    }
+
     func testInsert_appSwitchAfterPasteboardPrepareBlocksChord() {
         let harness = InjectionHarness(pasteboard: testPasteboard)
         harness.unicodeResult = 0

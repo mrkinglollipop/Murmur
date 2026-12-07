@@ -15,6 +15,9 @@ tooling and frameworks:
   TCC / Accessibility
 - Parakeet sidecar (`Resources/parakeet_transcribe.py`) via `parakeet-mlx`
   (Apple MLX / Metal)
+- Cohere worker (`Resources/cohere_worker.py`) via a pinned `mlx-audio` in a
+  private venv (Apple MLX / Metal). Its JSON protocol is covered by
+  `CohereEngineTests` against a stub `mlx_audio`, which runs without MLX.
 
 This clone also contains **`ios/`** (Murmur iOS keyboard). Same rule: do **not**
 attempt `xcodegen` / `xcodebuild` / simulator / device work on Linux. iOS verify

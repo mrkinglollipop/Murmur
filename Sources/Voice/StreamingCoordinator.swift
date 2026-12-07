@@ -421,7 +421,20 @@ final class StreamingCoordinator {
 #if os(macOS)
     /// Clears per-hold stream-text latch. Call at the start of each new capture.
     func resetStreamTextLatch() {
+        epochLock.withLock { streamEpoch &+= 1 }
         coordinatorEverHadStreamText = false
+    }
+
+    /// Bumped at the start of every capture. Interim callbacks compare the
+    /// epoch their session was created in, so late partials from an earlier
+    /// hold's stream are dropped instead of leaking into the next hold.
+    private let epochLock = NSLock()
+    private var streamEpoch: UInt64 = 0
+
+    func currentStreamEpoch() -> UInt64 { epochLock.withLock { streamEpoch } }
+
+    func isCurrentStreamEpoch(_ epoch: UInt64) -> Bool {
+        epochLock.withLock { streamEpoch == epoch }
     }
 
     private func noteInterimText(_ text: String) {
@@ -441,8 +454,12 @@ final class StreamingCoordinator {
     ) -> Bool {
         guard let session = asrSelector.makeXAIStreamingSession() else { return false }
 
+        let epoch = currentStreamEpoch()
         session.onInterim = { [weak self] text in
-            self?.noteInterimText(text)
+            // A previous hold's session can still emit a late partial after
+            // the next hold began; it must not latch or caption this one.
+            guard let self, self.isCurrentStreamEpoch(epoch) else { return }
+            self.noteInterimText(text)
             asrSelector.onInterimTranscript?(text)
         }
         xaiSession = session
@@ -475,8 +492,12 @@ final class StreamingCoordinator {
     ) -> Bool {
         guard let session = asrSelector.makeElevenLabsStreamingSession() else { return false }
 
+        let epoch = currentStreamEpoch()
         session.onInterim = { [weak self] text in
-            self?.noteInterimText(text)
+            // A previous hold's session can still emit a late partial after
+            // the next hold began; it must not latch or caption this one.
+            guard let self, self.isCurrentStreamEpoch(epoch) else { return }
+            self.noteInterimText(text)
             asrSelector.onInterimTranscript?(text)
         }
         elevenLabsSession = session
@@ -508,8 +529,12 @@ final class StreamingCoordinator {
     ) -> Bool {
         guard let session = asrSelector.makeGeminiStreamingSession() else { return false }
 
+        let epoch = currentStreamEpoch()
         session.onInterim = { [weak self] text in
-            self?.noteInterimText(text)
+            // A previous hold's session can still emit a late partial after
+            // the next hold began; it must not latch or caption this one.
+            guard let self, self.isCurrentStreamEpoch(epoch) else { return }
+            self.noteInterimText(text)
             asrSelector.onInterimTranscript?(text)
         }
         geminiSession = session
@@ -539,8 +564,12 @@ final class StreamingCoordinator {
     ) -> Bool {
         guard let session = asrSelector.makeMuseStreamingSession() else { return false }
 
+        let epoch = currentStreamEpoch()
         session.onInterim = { [weak self] text in
-            self?.noteInterimText(text)
+            // A previous hold's session can still emit a late partial after
+            // the next hold began; it must not latch or caption this one.
+            guard let self, self.isCurrentStreamEpoch(epoch) else { return }
+            self.noteInterimText(text)
             asrSelector.onInterimTranscript?(text)
         }
         museSession = session
