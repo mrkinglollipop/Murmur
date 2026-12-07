@@ -261,6 +261,7 @@ struct SnippetsView: View {
     }
 
     private func cancelEdit() {
+        addError = nil
         editingID = nil
         focusedEditID = nil
     }
@@ -271,14 +272,14 @@ struct SnippetsView: View {
         let trigger = editTrigger.trimmingCharacters(in: .whitespaces)
         let expansion = editExpansion.trimmingCharacters(in: .whitespaces)
         guard !trigger.isEmpty, !expansion.isEmpty else { return }
-        guard !store.hasTrigger(trigger, excluding: snippet.id) else {
+        var updated = snippet
+        updated.trigger = trigger
+        updated.expansion = expansion
+        guard !store.triggerChangedToDuplicate(updated) else {
             addError = "Another snippet already uses that trigger."
             return
         }
         addError = nil
-        var updated = snippet
-        updated.trigger = trigger
-        updated.expansion = expansion
         store.update(updated)
         editingID = nil
         focusedEditID = nil

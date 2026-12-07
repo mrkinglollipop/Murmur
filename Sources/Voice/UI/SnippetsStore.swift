@@ -151,6 +151,17 @@ final class SnippetsStore: ObservableObject {
         }
     }
 
+    /// True when an edit moves this snippet's trigger onto another snippet's.
+    /// Keeping an existing (legacy) duplicate trigger unchanged stays editable.
+    func triggerChangedToDuplicate(_ snippet: Snippet) -> Bool {
+        func norm(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        if let existing = snippets.first(where: { $0.id == snippet.id }),
+           norm(existing.trigger) == norm(snippet.trigger) {
+            return false
+        }
+        return hasTrigger(snippet.trigger, excluding: snippet.id)
+    }
+
     func add(trigger: String, expansion: String) {
         let cleanTrigger = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanExpansion = expansion.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -170,7 +181,7 @@ final class SnippetsStore: ObservableObject {
         // deleter (trigger replaced with ""). The edit UI guards this too.
         guard !snippet.trigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !snippet.expansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        guard !hasTrigger(snippet.trigger, excluding: snippet.id) else { return }
+        guard !triggerChangedToDuplicate(snippet) else { return }
         let mutate = {
             guard let idx = self.snippets.firstIndex(where: { $0.id == snippet.id }) else { return }
             self.snippets[idx] = snippet
