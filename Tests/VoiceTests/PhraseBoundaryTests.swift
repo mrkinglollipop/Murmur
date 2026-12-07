@@ -107,6 +107,18 @@ final class PhraseBoundaryTests: XCTestCase {
         XCTAssertFalse(store.hasTrigger("my phone"))
     }
 
+    func testSnippetStoreRejectsDuplicateOnAddAndUpdate() throws {
+        let store = SnippetsStore(fileURL: tempFile("snippets-dup2"))
+        store.add(trigger: "one", expansion: "1")
+        store.add(trigger: "ONE", expansion: "dup")
+        XCTAssertEqual(store.snippets.count, 1)
+        store.add(trigger: "two", expansion: "2")
+        var second = try XCTUnwrap(store.snippets.last)
+        second.trigger = "One"
+        store.update(second)
+        XCTAssertEqual(store.snippets.last?.trigger, "two")
+    }
+
     // MARK: - DictionaryStore.correct
 
     func testDictionaryCorrectsPunctuationEdgedVariant() {

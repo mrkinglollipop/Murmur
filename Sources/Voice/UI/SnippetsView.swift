@@ -271,6 +271,11 @@ struct SnippetsView: View {
         let trigger = editTrigger.trimmingCharacters(in: .whitespaces)
         let expansion = editExpansion.trimmingCharacters(in: .whitespaces)
         guard !trigger.isEmpty, !expansion.isEmpty else { return }
+        guard !store.hasTrigger(trigger, excluding: snippet.id) else {
+            addError = "Another snippet already uses that trigger."
+            return
+        }
+        addError = nil
         var updated = snippet
         updated.trigger = trigger
         updated.expansion = expansion

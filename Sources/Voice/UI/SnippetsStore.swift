@@ -143,9 +143,10 @@ final class SnippetsStore: ObservableObject {
     // MARK: - CRUD
 
     /// Whether a snippet already uses this trigger (case-insensitive).
-    func hasTrigger(_ trigger: String) -> Bool {
+    func hasTrigger(_ trigger: String, excluding id: UUID? = nil) -> Bool {
         let wanted = trigger.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return snippets.contains {
+            $0.id != id &&
             $0.trigger.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wanted
         }
     }
@@ -154,6 +155,8 @@ final class SnippetsStore: ObservableObject {
         let cleanTrigger = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanExpansion = expansion.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTrigger.isEmpty, !cleanExpansion.isEmpty else { return }
+        // Backstop: a second snippet with the same trigger would never fire.
+        guard !hasTrigger(cleanTrigger) else { return }
         let newSnippet = Snippet(trigger: cleanTrigger, expansion: cleanExpansion)
         let mutate = {
             self.snippets.append(newSnippet)
@@ -167,6 +170,7 @@ final class SnippetsStore: ObservableObject {
         // deleter (trigger replaced with ""). The edit UI guards this too.
         guard !snippet.trigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !snippet.expansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !hasTrigger(snippet.trigger, excluding: snippet.id) else { return }
         let mutate = {
             guard let idx = self.snippets.firstIndex(where: { $0.id == snippet.id }) else { return }
             self.snippets[idx] = snippet
