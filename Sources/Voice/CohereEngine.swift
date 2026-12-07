@@ -1,0 +1,908 @@
+import AVFoundation
+import Darwin
+import Foundation
+import os.log
+
+// MARK: - Errors
+
+enum CohereError: Error, LocalizedError, Equatable {
+    case pythonNotFound
+    case runtimeInstallFailed(String)
+    case runtimeNotInstalled
+    case modelNotDownloaded(String)
+    case scriptNotFound
+    case workerLaunchFailed(String)
+    case workerExited(String)
+    case workerError(String)
+    case downloadFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .pythonNotFound:
+            return "Cohere Transcribe needs Python 3.10 or newer. Install it with `brew install python`, then press Download again."
+        case .runtimeInstallFailed(let detail):
+            return "Setting up the Cohere runtime failed: \(detail)"
+        case .runtimeNotInstalled:
+            return "The Cohere runtime is not installed yet. Open Settings → Models and press Download for the Cohere model."
+        case .modelNotDownloaded(let name):
+            return "\(name) is not downloaded. Open Settings → Models and press Download."
+        case .scriptNotFound:
+            return "The Cohere worker script (cohere_worker.py) is missing from the app bundle."
+        case .workerLaunchFailed(let detail):
+            return "Could not start the Cohere worker: \(detail)"
+        case .workerExited(let detail):
+            return "The Cohere worker stopped unexpectedly\(detail.isEmpty ? "." : ": \(detail)")"
+        case .workerError(let detail):
+            return "Cohere transcription failed: \(detail)"
+        case .downloadFailed(let detail):
+            return "Cohere model download failed: \(detail)"
+        }
+    }
+}
+
+// MARK: - Runtime (private venv + paths)
+
+/// Everything Murmur needs on disk to run Cohere Transcribe 2 through MLX:
+/// a private Python venv containing a pinned `mlx-audio`, plus an isolated
+/// Hugging Face cache for the model weights. Nothing here touches the user's
+/// own Python packages or `~/.cache/huggingface`.
+enum CohereRuntime {
+
+    /// `mlx-audio` commit that contains the `cohere_asr_v2` model
+    /// (Blaizzy/mlx-audio PR #1281, merged 2026-12-07). Pinned — not a branch —
+    /// so a bad upstream push can never break dictation. PyPI releases do not
+    /// include Cohere Transcribe 2 yet; once one does, swap this for a version
+    /// pin and bump `installMarkerVersion`.
+    static let mlxAudioCommit = "41fef3e98702bf59c75f2994a6227afdffefa62d"
+    static let pipRequirement = "mlx-audio @ git+https://github.com/Blaizzy/mlx-audio.git@\(mlxAudioCommit)"
+    /// Bump when the pinned requirement changes so existing venvs reinstall.
+    static let installMarkerVersion = mlxAudioCommit
+
+    static let minimumPython = (major: 3, minor: 10)
+
+    // MARK: Paths
+
+    static var rootDirectory: URL {
+        VoicePaths.applicationSupportVoiceDirectory.appendingPathComponent("Cohere", isDirectory: true)
+    }
+    static var venvDirectory: URL { rootDirectory.appendingPathComponent("venv", isDirectory: true) }
+    static var venvPython: URL { venvDirectory.appendingPathComponent("bin/python3") }
+    static var hubDirectory: URL { rootDirectory.appendingPathComponent("hub", isDirectory: true) }
+    static var installMarker: URL { rootDirectory.appendingPathComponent(".installed-\(installMarkerVersion)") }
+
+    static var isInstalled: Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: installMarker.path) && fm.isExecutableFile(atPath: venvPython.path)
+    }
+
+    static func resolveScriptURL(bundledURL: URL?, appBundleURL: URL) -> URL? {
+        if let bundledURL { return bundledURL }
+        #if DEBUG
+        let devScriptURL = appBundleURL.deletingLastPathComponent()
+            .appendingPathComponent("cohere_worker.py")
+        if FileManager.default.fileExists(atPath: devScriptURL.path) {
+            return devScriptURL
+        }
+        #endif
+        return nil
+    }
+
+    static func scriptURL() -> URL? {
+        resolveScriptURL(
+            bundledURL: Bundle.main.url(forResource: "cohere_worker", withExtension: "py"),
+            appBundleURL: Bundle.main.bundleURL
+        )
+    }
+
+    /// Environment shared by the worker and the downloader.
+    static func environment(offline: Bool) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["HF_HUB_CACHE"] = hubDirectory.path
+        env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+        env["TOKENIZERS_PARALLELISM"] = "false"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONNOUSERSITE"] = "1"
+        if offline { env["HF_HUB_OFFLINE"] = "1" } else { env.removeValue(forKey: "HF_HUB_OFFLINE") }
+        return env
+    }
+
+    // MARK: Pure helpers (unit-tested)
+
+    /// Parses `3.12.4`, `Python 3.12.4` or `(3, 12)` style interpreter output.
+    static func parsePythonVersion(_ output: String) -> (major: Int, minor: Int)? {
+        let digits = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "Python", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = digits.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        guard parts.count >= 2 else { return nil }
+        return (parts[0], parts[1])
+    }
+
+    static func isSupportedPython(major: Int, minor: Int) -> Bool {
+        major > minimumPython.major || (major == minimumPython.major && minor >= minimumPython.minor)
+    }
+
+    /// Interpreters probed (in order) when creating the venv. The system
+    /// `/usr/bin/python3` is last: it is 3.9 on current macOS and is rejected
+    /// by the version check, but is kept in case a future OS ships newer.
+    static func pythonCandidates(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [String] {
+        var paths: [String] = []
+        for prefix in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            for minor in [14, 13, 12, 11, 10] {
+                paths.append("\(prefix)/python3.\(minor)")
+            }
+            paths.append("\(prefix)/python3")
+        }
+        paths.append(home.appendingPathComponent(".pyenv/shims/python3").path)
+        paths.append(home.appendingPathComponent(".local/bin/python3").path)
+        paths.append("/usr/bin/python3")
+        return paths
+    }
+
+    /// `models--<org>--<name>` folder name Hugging Face uses in its hub cache.
+    static func hubFolderName(forRepo repo: String) -> String {
+        "models--" + repo.replacingOccurrences(of: "/", with: "--")
+    }
+
+    /// Whether `repo` has a complete snapshot in `hub` (refs/main resolves to a
+    /// snapshot whose config, tokenizer and weights are all non-empty regular
+    /// files). Returns total on-disk bytes of that repo's cache folder.
+    static func snapshotInfo(repo: String, hub: URL) -> (complete: Bool, bytes: Int64?) {
+        let fm = FileManager.default
+        let repoDir = hub.appendingPathComponent(hubFolderName(forRepo: repo), isDirectory: true)
+        guard let ref = try? String(contentsOf: repoDir.appendingPathComponent("refs/main"), encoding: .utf8) else {
+            return (false, nil)
+        }
+        let revision = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard revision.count == 40, revision.allSatisfy({ "0123456789abcdef".contains($0) }) else {
+            return (false, nil)
+        }
+        let snapshot = repoDir.appendingPathComponent("snapshots/\(revision)", isDirectory: true)
+        for name in ["config.json", "tokenizer.json", "model.safetensors"] {
+            // Snapshots symlink into blobs/; resolve so broken links and
+            // unfinished downloads never count as payload.
+            let file = snapshot.appendingPathComponent(name).resolvingSymlinksInPath()
+            guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true, (values.fileSize ?? 0) > 0,
+                  fm.isReadableFile(atPath: file.path) else {
+                return (false, nil)
+            }
+        }
+        guard let config = try? Data(contentsOf: snapshot.appendingPathComponent("config.json")),
+              (try? JSONSerialization.jsonObject(with: config)) is [String: Any] else {
+            return (false, nil)
+        }
+        return (true, directorySize(repoDir))
+    }
+
+    static func directorySize(_ url: URL) -> Int64 {
+        var total: Int64 = 0
+        guard let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: []
+        ) else { return 0 }
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  values.isRegularFile == true, let size = values.fileSize else { continue }
+            total += Int64(size)
+        }
+        return total
+    }
+
+    /// True when the runtime AND `model`'s weights are both ready to use.
+    static func isReady(_ model: LocalModel) -> (ready: Bool, bytes: Int64?) {
+        guard let repo = model.cohereRepoID else { return (false, nil) }
+        let info = snapshotInfo(repo: repo, hub: hubDirectory)
+        return (isInstalled && info.complete, info.complete ? info.bytes : nil)
+    }
+
+    /// Deletes one model's cached weights. Never touches the venv or other models.
+    static func deleteModel(_ model: LocalModel) {
+        guard let repo = model.cohereRepoID else { return }
+        let dir = hubDirectory.appendingPathComponent(hubFolderName(forRepo: repo), isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    // MARK: Install
+
+    /// Creates the private venv and installs the pinned `mlx-audio`. Serialized
+    /// and idempotent: concurrent callers share one install.
+    static func ensureInstalled() async throws {
+        try await CohereInstaller.shared.ensureInstalled()
+    }
+
+    fileprivate static func performInstall() async throws {
+        if isInstalled { return }
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: rootDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        // Keep model weights out of Time Machine / iCloud-style backups.
+        var root = rootDirectory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? root.setResourceValues(values)
+
+        let python = try await findPython()
+        try? fm.removeItem(at: venvDirectory)
+        // A stale marker from an older pin must not survive a rebuilt venv.
+        if let stale = try? fm.contentsOfDirectory(atPath: rootDirectory.path) {
+            for name in stale where name.hasPrefix(".installed-") {
+                try? fm.removeItem(at: rootDirectory.appendingPathComponent(name))
+            }
+        }
+
+        let venv = try await CohereProcess.run(
+            executable: python,
+            arguments: ["-m", "venv", venvDirectory.path],
+            timeout: 120
+        )
+        guard venv.status == 0 else {
+            throw CohereError.runtimeInstallFailed("could not create a Python environment (\(venv.errorTail))")
+        }
+
+        let pip = try await CohereProcess.run(
+            executable: venvPython,
+            arguments: ["-m", "pip", "install", "--disable-pip-version-check", "--no-input", pipRequirement],
+            timeout: 1200
+        )
+        guard pip.status == 0 else {
+            let hint = pip.errorTail.contains("git")
+                ? " Make sure git is available (run `xcode-select --install`)."
+                : ""
+            throw CohereError.runtimeInstallFailed("pip install failed (\(pip.errorTail)).\(hint)")
+        }
+
+        let check = try await CohereProcess.run(
+            executable: venvPython,
+            arguments: ["-c", "import mlx_audio.stt.models.cohere_asr_v2"],
+            timeout: 120
+        )
+        guard check.status == 0 else {
+            throw CohereError.runtimeInstallFailed("installed mlx-audio does not include Cohere Transcribe 2 (\(check.errorTail))")
+        }
+
+        guard fm.createFile(atPath: installMarker.path, contents: Data(pipRequirement.utf8)) else {
+            throw CohereError.runtimeInstallFailed("could not write the install marker")
+        }
+    }
+
+    private static func findPython() async throws -> URL {
+        let fm = FileManager.default
+        for path in pythonCandidates() where fm.isExecutableFile(atPath: path) {
+            let url = URL(fileURLWithPath: path)
+            guard let result = try? await CohereProcess.run(
+                executable: url,
+                arguments: ["-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+                timeout: 15
+            ), result.status == 0,
+               let version = parsePythonVersion(result.stdout),
+               isSupportedPython(major: version.major, minor: version.minor) else { continue }
+            return url
+        }
+        throw CohereError.pythonNotFound
+    }
+
+    // MARK: Download
+
+    /// Downloads `model`'s weights into the private hub cache, reporting 0…1.
+    /// Resumable: a cancelled or failed download keeps its partial blobs.
+    static func downloadModel(
+        _ model: LocalModel,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        guard let repo = model.cohereRepoID else { return }
+        guard let script = scriptURL() else { throw CohereError.scriptNotFound }
+        try FileManager.default.createDirectory(at: hubDirectory, withIntermediateDirectories: true)
+
+        let outcome = CohereDownloadOutcome()
+        let reader = CohereLineReader { line in
+            guard let data = line.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            if let fraction = object["progress"] as? Double { progress(min(max(fraction, 0), 1)) }
+            if object["done"] as? Bool == true { outcome.markDone() }
+            if let error = object["error"] as? String { outcome.setError(error) }
+        }
+
+        let process = Process()
+        process.executableURL = venvPython
+        process.arguments = [script.path, "download", repo]
+        process.environment = environment(offline: false)
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        let stderrTail = CohereTail()
+        stderr.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil } else { stderrTail.append(data) }
+        }
+        stdout.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil } else { reader.feed(data) }
+        }
+
+        let box = CohereProcessBox()
+        let status: Int32 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
+                process.terminationHandler = { finished in
+                    stdout.fileHandleForReading.readabilityHandler = nil
+                    if let rest = try? stdout.fileHandleForReading.readToEnd() { reader.feed(rest) }
+                    reader.flush()
+                    continuation.resume(returning: finished.terminationStatus)
+                }
+                do {
+                    try process.run()
+                    box.set(process)
+                    if Task.isCancelled { box.terminate() }
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        } onCancel: {
+            box.terminate()
+        }
+        try Task.checkCancellation()
+
+        if let message = outcome.error { throw CohereError.downloadFailed(message) }
+        guard status == 0, outcome.isDone else {
+            throw CohereError.downloadFailed(stderrTail.text.isEmpty ? "exit code \(status)" : stderrTail.text)
+        }
+    }
+}
+
+// MARK: - Installer (serialized)
+
+private actor CohereInstaller {
+    static let shared = CohereInstaller()
+    private var inFlight: Task<Void, Error>?
+
+    func ensureInstalled() async throws {
+        if CohereRuntime.isInstalled { return }
+        if let inFlight {
+            try await inFlight.value
+            return
+        }
+        let task = Task { try await CohereRuntime.performInstall() }
+        inFlight = task
+        defer { inFlight = nil }
+        try await task.value
+    }
+}
+
+// MARK: - Small process helpers
+
+private final class CohereProcessBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var terminateRequested = false
+
+    func set(_ process: Process) {
+        lock.lock()
+        self.process = process
+        let shouldTerminate = terminateRequested
+        lock.unlock()
+        if shouldTerminate { terminate() }
+    }
+
+    func terminate() {
+        lock.lock()
+        terminateRequested = true
+        let process = self.process
+        lock.unlock()
+        guard let process, process.isRunning else { return }
+        CohereProcessSignal.terminate(process)
+    }
+}
+
+enum CohereProcessSignal {
+    /// SIGTERM, then SIGKILL after a short grace. Signals the child's own
+    /// process group only when the child owns it (the worker calls
+    /// `setpgid(0, 0)`), never the app's group.
+    static func terminate(_ process: Process, grace: TimeInterval = 0.5) {
+        send(SIGTERM, to: process)
+        DispatchQueue.global().asyncAfter(deadline: .now() + grace) {
+            if process.isRunning { send(SIGKILL, to: process) }
+        }
+    }
+
+    private static func send(_ signal: Int32, to process: Process) {
+        let pid = process.processIdentifier
+        guard pid > 0 else { return }
+        if Darwin.getpgid(pid) == pid {
+            _ = Darwin.kill(-pid, signal)
+        } else {
+            _ = Darwin.kill(pid, signal)
+        }
+    }
+}
+
+private final class CohereDownloadOutcome: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private var message: String?
+    func markDone() { lock.lock(); done = true; lock.unlock() }
+    func setError(_ text: String) { lock.lock(); message = text; lock.unlock() }
+    var isDone: Bool { lock.lock(); defer { lock.unlock() }; return done }
+    var error: String? { lock.lock(); defer { lock.unlock() }; return message }
+}
+
+/// Bounded tail of a process's stderr, for error messages.
+final class CohereTail: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    private let limit: Int
+    init(limit: Int = 2048) { self.limit = limit }
+    func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        if data.count > limit { data = data.suffix(limit) }
+        lock.unlock()
+    }
+    var text: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Splits a byte stream into newline-terminated lines.
+final class CohereLineReader: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+    private let onLine: @Sendable (String) -> Void
+
+    init(onLine: @escaping @Sendable (String) -> Void) {
+        self.onLine = onLine
+    }
+
+    func feed(_ data: Data) {
+        var lines: [String] = []
+        lock.lock()
+        buffer.append(data)
+        while let newline = buffer.firstIndex(of: 0x0A) {
+            let lineData = buffer[buffer.startIndex..<newline]
+            buffer = Data(buffer[buffer.index(after: newline)...])
+            let line = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty { lines.append(line) }
+        }
+        lock.unlock()
+        lines.forEach(onLine)
+    }
+
+    /// Emits any trailing unterminated line.
+    func flush() {
+        lock.lock()
+        let rest = String(decoding: buffer, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        buffer = Data()
+        lock.unlock()
+        if !rest.isEmpty { onLine(rest) }
+    }
+}
+
+struct CohereProcessResult {
+    let status: Int32
+    let stdout: String
+    let stderr: String
+
+    /// Last few hundred characters of output, for error messages.
+    var errorTail: String {
+        let text = (stderr.isEmpty ? stdout : stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(text.suffix(600))
+    }
+}
+
+enum CohereProcess {
+    /// Runs a short-lived tool to completion with a hard timeout.
+    static func run(
+        executable: URL,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        timeout: TimeInterval
+    ) async throws -> CohereProcessResult {
+        let box = CohereProcessBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CohereProcessResult, Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let process = Process()
+                    process.executableURL = executable
+                    process.arguments = arguments
+                    if let environment { process.environment = environment }
+                    let out = Pipe()
+                    let err = Pipe()
+                    process.standardOutput = out
+                    process.standardError = err
+                    do {
+                        try process.run()
+                    } catch {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    box.set(process)
+                    let timer = DispatchWorkItem { box.terminate() }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+
+                    let group = DispatchGroup()
+                    let outBox = CohereTail(limit: 64 * 1024)
+                    let errBox = CohereTail(limit: 64 * 1024)
+                    group.enter()
+                    DispatchQueue.global().async {
+                        outBox.append(out.fileHandleForReading.readDataToEndOfFile())
+                        group.leave()
+                    }
+                    group.enter()
+                    DispatchQueue.global().async {
+                        errBox.append(err.fileHandleForReading.readDataToEndOfFile())
+                        group.leave()
+                    }
+                    process.waitUntilExit()
+                    group.wait()
+                    timer.cancel()
+                    continuation.resume(returning: CohereProcessResult(
+                        status: process.terminationStatus,
+                        stdout: outBox.text,
+                        stderr: errBox.text
+                    ))
+                }
+            }
+        } onCancel: {
+            box.terminate()
+        }
+    }
+}
+
+// MARK: - Worker protocol
+
+struct CohereWorkerRequest: Encodable, Sendable {
+    var id: Int
+    var op: String
+    var repo: String?
+    var audio: String?
+    var language: String?
+    var mode: String?
+}
+
+struct CohereWorkerReply: Decodable, Sendable, Equatable {
+    var id: Int?
+    var ok: Bool?
+    var text: String?
+    var error: String?
+    var event: String?
+
+    static func parse(_ line: String) -> CohereWorkerReply? {
+        guard let data = line.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(CohereWorkerReply.self, from: data)
+    }
+}
+
+// MARK: - Worker host
+
+/// One long-lived Python process holding the loaded model. Shared by every
+/// Cohere `LocalModel`: switching models reloads in place, so only one set of
+/// weights is ever resident. Shuts itself down after a quiet period to give
+/// the memory back; the next dictation relaunches and reloads it.
+actor CohereWorker {
+    static let shared = CohereWorker()
+
+    static let idleShutdownSeconds: TimeInterval = 15 * 60
+    static let loadTimeoutSeconds: TimeInterval = 180
+    static let transcribeTimeoutSeconds: TimeInterval = 180
+
+    private let logger = Logger(subsystem: "com.matt.voice-dictation", category: "cohere")
+
+    private var process: Process?
+    private var stdinHandle: FileHandle?
+    private var generation = 0
+    private var nextID = 1
+    private var loadedRepo: String?
+    private var pending: [Int: CheckedContinuation<CohereWorkerReply, Error>] = [:]
+    private var timeouts: [Int: Task<Void, Never>] = [:]
+    private var idleTask: Task<Void, Never>?
+    private var stderrTail = CohereTail()
+    private var fatalMessage: String?
+
+    // MARK: Public API
+
+    /// Loads `model` if it is not already resident. Used for prewarming.
+    func load(_ model: LocalModel) async throws {
+        guard let repo = model.cohereRepoID else { return }
+        try await ensureLoaded(repo: repo)
+        scheduleIdleShutdown()
+    }
+
+    func transcribe(
+        model: LocalModel,
+        audioURL: URL,
+        language: String,
+        mode: String
+    ) async throws -> String {
+        guard let repo = model.cohereRepoID else { return "" }
+        var lastError: Error = CohereError.workerExited("")
+        // One automatic retry if the worker dies mid-request (crash, OOM kill).
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
+            do {
+                try await ensureLoaded(repo: repo)
+                let reply = try await send(
+                    CohereWorkerRequest(
+                        id: 0, op: "transcribe", audio: audioURL.path, language: language, mode: mode
+                    ),
+                    timeout: Self.transcribeTimeoutSeconds
+                )
+                scheduleIdleShutdown()
+                guard reply.ok == true else {
+                    throw CohereError.workerError(reply.error ?? "unknown error")
+                }
+                return reply.text ?? ""
+            } catch let error as CohereError {
+                if case .workerExited = error, attempt == 0 {
+                    lastError = error
+                    continue
+                }
+                scheduleIdleShutdown()
+                throw error
+            }
+        }
+        throw lastError
+    }
+
+    /// Stops the worker and frees the model. Safe to call at any time.
+    func shutdown() {
+        idleTask?.cancel()
+        idleTask = nil
+        stopProcess(failPendingWith: CancellationError())
+    }
+
+    // MARK: Loading
+
+    private func ensureLoaded(repo: String) async throws {
+        try launchIfNeeded()
+        if loadedRepo == repo { return }
+        let reply = try await send(
+            CohereWorkerRequest(id: 0, op: "load", repo: repo),
+            timeout: Self.loadTimeoutSeconds
+        )
+        guard reply.ok == true else {
+            throw CohereError.workerError(reply.error ?? "could not load \(repo)")
+        }
+        loadedRepo = repo
+    }
+
+    // MARK: Process lifecycle
+
+    private func launchIfNeeded() throws {
+        if let process, process.isRunning { return }
+        guard CohereRuntime.isInstalled else { throw CohereError.runtimeNotInstalled }
+        guard let script = CohereRuntime.scriptURL() else { throw CohereError.scriptNotFound }
+
+        // Writing to a worker that has just died would otherwise raise SIGPIPE
+        // and take the whole app down; with it ignored the write throws EPIPE.
+        signal(SIGPIPE, SIG_IGN)
+
+        generation += 1
+        let myGeneration = generation
+        loadedRepo = nil
+        fatalMessage = nil
+        stderrTail = CohereTail()
+        let tail = stderrTail
+
+        let process = Process()
+        process.executableURL = CohereRuntime.venvPython
+        process.arguments = [script.path, "serve"]
+        process.environment = CohereRuntime.environment(offline: true)
+        let stdin = Pipe()
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = stderr
+
+        let reader = CohereLineReader { [weak self] line in
+            guard let reply = CohereWorkerReply.parse(line) else { return }
+            Task { await self?.handle(reply, generation: myGeneration) }
+        }
+        stdout.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil } else { reader.feed(data) }
+        }
+        stderr.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil } else { tail.append(data) }
+        }
+        process.terminationHandler = { [weak self] finished in
+            stdout.fileHandleForReading.readabilityHandler = nil
+            if let rest = try? stdout.fileHandleForReading.readToEnd() { reader.feed(rest) }
+            reader.flush()
+            let status = finished.terminationStatus
+            Task { await self?.processExited(generation: myGeneration, status: status) }
+        }
+
+        do {
+            try process.run()
+        } catch {
+            throw CohereError.workerLaunchFailed(error.localizedDescription)
+        }
+        self.process = process
+        self.stdinHandle = stdin.fileHandleForWriting
+        logger.info("Cohere worker launched (pid \(process.processIdentifier))")
+    }
+
+    private func processExited(generation exited: Int, status: Int32) {
+        guard exited == generation else { return }
+        logger.info("Cohere worker exited (status \(status))")
+        let detail = fatalMessage ?? stderrTail.text.split(separator: "\n").last.map(String.init) ?? ""
+        process = nil
+        stdinHandle = nil
+        loadedRepo = nil
+        failAllPending(CohereError.workerExited(String(detail.suffix(300))))
+    }
+
+    private func stopProcess(failPendingWith error: Error) {
+        let running = process
+        process = nil
+        stdinHandle = nil
+        loadedRepo = nil
+        generation += 1  // Ignore callbacks from the process being stopped.
+        if let running, running.isRunning { CohereProcessSignal.terminate(running) }
+        failAllPending(error)
+    }
+
+    // MARK: Requests
+
+    private func send(_ template: CohereWorkerRequest, timeout: TimeInterval) async throws -> CohereWorkerReply {
+        try Task.checkCancellation()
+        try launchIfNeeded()
+        let id = nextID
+        nextID += 1
+        var request = template
+        request.id = id
+        guard let stdinHandle else { throw CohereError.workerExited("") }
+        var line = try JSONEncoder().encode(request)
+        line.append(0x0A)
+
+        idleTask?.cancel()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CohereWorkerReply, Error>) in
+                pending[id] = continuation
+                do {
+                    try stdinHandle.write(contentsOf: line)
+                } catch {
+                    pending[id] = nil
+                    continuation.resume(throwing: CohereError.workerExited(error.localizedDescription))
+                    return
+                }
+                timeouts[id] = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    await self?.requestTimedOut(id)
+                }
+            }
+        } onCancel: {
+            Task { await self.requestCancelled(id) }
+        }
+    }
+
+    private func handle(_ reply: CohereWorkerReply, generation replyGeneration: Int) {
+        guard replyGeneration == generation else { return }
+        if reply.event == "fatal" {
+            fatalMessage = reply.error
+            return
+        }
+        guard let id = reply.id, let continuation = pending.removeValue(forKey: id) else { return }
+        timeouts.removeValue(forKey: id)?.cancel()
+        continuation.resume(returning: reply)
+    }
+
+    private func requestTimedOut(_ id: Int) {
+        guard pending[id] != nil else { return }
+        logger.error("Cohere worker request \(id) timed out; restarting worker")
+        // The worker is single-threaded and wedged — a restart is the only recovery.
+        stopProcess(failPendingWith: CohereError.workerError("timed out; the worker was restarted"))
+    }
+
+    private func requestCancelled(_ id: Int) {
+        guard pending[id] != nil else { return }
+        // Cannot interrupt a running decode; restart so the next dictation is clean.
+        stopProcess(failPendingWith: CancellationError())
+    }
+
+    private func failAllPending(_ error: Error) {
+        let waiting = pending
+        pending.removeAll()
+        timeouts.values.forEach { $0.cancel() }
+        timeouts.removeAll()
+        for continuation in waiting.values { continuation.resume(throwing: error) }
+    }
+
+    private func scheduleIdleShutdown() {
+        idleTask?.cancel()
+        idleTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.idleShutdownSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.idleShutdown()
+        }
+    }
+
+    private func idleShutdown() {
+        guard pending.isEmpty else { return }
+        logger.info("Cohere worker idle; releasing model memory")
+        stopProcess(failPendingWith: CancellationError())
+    }
+}
+
+// MARK: - Engine
+
+/// Local Cohere Transcribe 2 / Nano via MLX (Python worker). Implements the
+/// same file-based `ASREngine` contract as the other local engines.
+final class CohereEngine: ASREngine {
+
+    let model: LocalModel
+    var language: String
+    /// `true` → Cohere "clean" transcripts (no fillers/repeats); `false` → "verbatim".
+    var removeFillers: Bool
+
+    var id: String { "cohere:\(model.cohereModelName ?? model.rawValue)" }
+    var displayName: String { model.displayName }
+
+    private let worker: CohereWorker
+
+    init(
+        model: LocalModel,
+        language: String = "en",
+        removeFillers: Bool = true,
+        worker: CohereWorker = .shared
+    ) {
+        self.model = model
+        self.language = language
+        self.removeFillers = removeFillers
+        self.worker = worker
+    }
+
+    func transcribe(audioURL: URL) async throws -> String {
+        let ready = CohereRuntime.isReady(model)
+        guard CohereRuntime.isInstalled else { throw CohereError.runtimeNotInstalled }
+        guard ready.ready else { throw CohereError.modelNotDownloaded(model.displayName) }
+
+        let language = Self.workerLanguage(for: language)
+        let mode = Self.transcriptMode(removeFillers: removeFillers)
+        let seconds: TimeInterval
+        if let file = try? AVAudioFile(forReading: audioURL) {
+            seconds = LocalTranscriptionDeadline.seconds(for: file)
+        } else {
+            seconds = LocalTranscriptionDeadline.minimumTimeout
+        }
+        let worker = worker
+        let model = model
+        return try await LocalTranscriptionDeadline.run(seconds: seconds, engineName: displayName) {
+            try await worker.transcribe(model: model, audioURL: audioURL, language: language, mode: mode)
+        }
+    }
+
+    /// Loads the model into the worker ahead of the first dictation.
+    func prewarm() async {
+        guard CohereRuntime.isReady(model).ready else { return }
+        try? await worker.load(model)
+    }
+
+    // MARK: Pure helpers (unit-tested)
+
+    static let supportedLanguages: Set<String> = [
+        "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+    ]
+
+    /// Maps Murmur's stored language (ISO 639-1, possibly a regional tag) to a
+    /// code Cohere accepts, or "auto" so the model detects it.
+    static func workerLanguage(for stored: String) -> String {
+        let base = stored.lowercased()
+            .split(whereSeparator: { $0 == "-" || $0 == "_" })
+            .first.map(String.init) ?? ""
+        return supportedLanguages.contains(base) ? base : "auto"
+    }
+
+    static func transcriptMode(removeFillers: Bool) -> String {
+        removeFillers ? "clean" : "verbatim"
+    }
+}

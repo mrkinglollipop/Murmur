@@ -5,8 +5,8 @@ import Foundation
 /// The on-device speech-recognition models the user can select, ordered
 /// best-first (used as the `CaseIterable` / picker order).
 ///
-/// Each case owns both "which engine family" (WhisperKit vs the Parakeet MLX
-/// sidecar) and, for WhisperKit cases, the exact model repo identifier passed
+/// Each case owns both "which engine family" (WhisperKit, the Parakeet MLX
+/// sidecar, or the Cohere MLX worker) and, for WhisperKit cases, the exact model repo identifier passed
 /// to `WhisperKit(model:)`. WhisperKit resolves these against its Hugging
 /// Face model repo (argmaxinc/whisperkit-coreml) and downloads on first use.
 ///
@@ -18,6 +18,8 @@ import Foundation
 enum LocalModel: String, CaseIterable, Identifiable, Codable {
     case appleSpeech          = "appleSpeech"
     case whisperLargeV3Turbo = "whisperLargeV3Turbo"
+    case cohereTranscribe2   = "cohereTranscribe2"
+    case cohereTranscribe2Nano = "cohereTranscribe2Nano"
     case parakeetTDT06BV3    = "parakeetTDT06BV3"
     case whisperLargeV3      = "whisperLargeV3"
     case distilWhisperLargeV3 = "distilWhisperLargeV3"
@@ -32,6 +34,8 @@ enum LocalModel: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .appleSpeech:           return "Apple (built in)"
         case .whisperLargeV3Turbo:  return "Whisper large-v3-turbo"
+        case .cohereTranscribe2:    return "Cohere Transcribe 2 (MLX)"
+        case .cohereTranscribe2Nano: return "Cohere Transcribe 2 Nano (MLX)"
         case .parakeetTDT06BV3:     return "Parakeet TDT 0.6B v3"
         case .whisperLargeV3:       return "Whisper large-v3"
         case .distilWhisperLargeV3: return "distil-whisper large-v3"
@@ -46,6 +50,8 @@ enum LocalModel: String, CaseIterable, Identifiable, Codable {
             return .appleSpeech
         case .parakeetTDT06BV3:
             return .parakeet
+        case .cohereTranscribe2, .cohereTranscribe2Nano:
+            return .cohere
         default:
             return .whisperKit
         }
@@ -66,6 +72,31 @@ enum LocalModel: String, CaseIterable, Identifiable, Codable {
         case .whisperBase:          return "openai_whisper-base"
         case .parakeetTDT06BV3:     return nil
         case .appleSpeech:           return nil
+        case .cohereTranscribe2, .cohereTranscribe2Nano: return nil
+        }
+    }
+
+    /// Hugging Face repo the MLX worker loads for the Cohere models (`nil`
+    /// for every other engine). 8-bit affine conversions published by
+    /// mlx-community on 2026-12-07: their card reports transcripts identical
+    /// to the transformers reference on 54/56 clips, same as the bf16 weights,
+    /// at roughly 60% of the disk and memory. Stored as a plain string so a
+    /// repo rename is a one-line fix here.
+    var cohereRepoID: String? {
+        switch self {
+        case .cohereTranscribe2:     return "mlx-community/cohere-transcribe-2.0-8bit"
+        case .cohereTranscribe2Nano: return "mlx-community/cohere-transcribe-2.0-nano-8bit"
+        default:                     return nil
+        }
+    }
+
+    /// Upstream model name, used in the stored history engine tag
+    /// (`cohere:<name>`) so history keeps meaning if the quantized repo changes.
+    var cohereModelName: String? {
+        switch self {
+        case .cohereTranscribe2:     return "cohere-transcribe-2.0"
+        case .cohereTranscribe2Nano: return "cohere-transcribe-2.0-nano"
+        default:                     return nil
         }
     }
 }

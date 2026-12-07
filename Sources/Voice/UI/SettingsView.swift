@@ -1407,7 +1407,9 @@ struct SettingsView: View {
         } else {
             switch modelManager.state[model] ?? .idle {
             case .downloading:
-                Text("Downloading…")
+                Text(model.engineID == .cohere && !CohereRuntime.isInstalled
+                     ? "Setting up runtime, then downloading…"
+                     : "Downloading…")
                     .font(Theme.body(10))
                     .foregroundColor(Theme.textSecondary)
             case .failed:

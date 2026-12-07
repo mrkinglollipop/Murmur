@@ -1,0 +1,385 @@
+import XCTest
+@testable import Voice
+
+final class CohereEngineTests: XCTestCase {
+
+    // MARK: - Model catalogue
+
+    func testCohereModelsMapToCohereEngineAndRepos() {
+        XCTAssertEqual(LocalModel.cohereTranscribe2.engineID, .cohere)
+        XCTAssertEqual(LocalModel.cohereTranscribe2Nano.engineID, .cohere)
+        XCTAssertEqual(LocalModel.cohereTranscribe2.cohereRepoID, "mlx-community/cohere-transcribe-2.0-8bit")
+        XCTAssertEqual(LocalModel.cohereTranscribe2Nano.cohereRepoID, "mlx-community/cohere-transcribe-2.0-nano-8bit")
+        XCTAssertEqual(LocalModel.cohereTranscribe2.cohereModelName, "cohere-transcribe-2.0")
+        XCTAssertEqual(LocalModel.cohereTranscribe2Nano.cohereModelName, "cohere-transcribe-2.0-nano")
+        XCTAssertNil(LocalModel.cohereTranscribe2.whisperKitModelID)
+        XCTAssertNil(LocalModel.cohereTranscribe2Nano.whisperKitModelID)
+    }
+
+    func testOnlyCohereModelsHaveCohereRepos() {
+        for model in LocalModel.allCases where model.engineID != .cohere {
+            XCTAssertNil(model.cohereRepoID, "\(model)")
+            XCTAssertNil(model.cohereModelName, "\(model)")
+        }
+    }
+
+    func testCohereModelsAreSelectableAndRoundTrip() throws {
+        XCTAssertTrue(LocalModel.allCases.contains(.cohereTranscribe2))
+        XCTAssertTrue(LocalModel.allCases.contains(.cohereTranscribe2Nano))
+        for model in [LocalModel.cohereTranscribe2, .cohereTranscribe2Nano] {
+            let data = try JSONEncoder().encode(model)
+            XCTAssertEqual(try JSONDecoder().decode(LocalModel.self, from: data), model)
+            XCTAssertFalse(model.displayName.isEmpty)
+        }
+    }
+
+    func testDefaultModelIsUnchanged() {
+        XCTAssertEqual(LocalModel.default, .whisperLargeV3Turbo)
+    }
+
+    // MARK: - Engine identity and options
+
+    func testEngineIDAndDisplayNameRoundTripThroughHistoryNames() {
+        for model in [LocalModel.cohereTranscribe2, .cohereTranscribe2Nano] {
+            let engine = CohereEngine(model: model)
+            XCTAssertTrue(engine.id.hasPrefix("cohere:"))
+            XCTAssertEqual(EngineDisplayName.displayName(for: engine.id), model.displayName)
+        }
+        XCTAssertEqual(EngineDisplayName.displayName(for: "cohere:future-model"), "Cohere (future-model)")
+    }
+
+    func testWorkerLanguageMapping() {
+        XCTAssertEqual(CohereEngine.workerLanguage(for: "en"), "en")
+        XCTAssertEqual(CohereEngine.workerLanguage(for: "EN"), "en")
+        XCTAssertEqual(CohereEngine.workerLanguage(for: "pt-BR"), "pt")
+        XCTAssertEqual(CohereEngine.workerLanguage(for: "zh_CN"), "zh")
+        // Not one of Cohere's 14 languages → let the model detect it.
+        XCTAssertEqual(CohereEngine.workerLanguage(for: "hi"), "auto")
+        XCTAssertEqual(CohereEngine.workerLanguage(for: ""), "auto")
+        for code in CohereEngine.supportedLanguages {
+            XCTAssertEqual(CohereEngine.workerLanguage(for: code), code)
+        }
+        XCTAssertEqual(CohereEngine.supportedLanguages.count, 14)
+    }
+
+    func testTranscriptModeFollowsFillerRemoval() {
+        XCTAssertEqual(CohereEngine.transcriptMode(removeFillers: true), "clean")
+        XCTAssertEqual(CohereEngine.transcriptMode(removeFillers: false), "verbatim")
+    }
+
+    func testSelectorBuildsCohereEngineAndRefreshesOptions() {
+        let selector = ASREngineSelector()
+        selector.selectedModel = .cohereTranscribe2Nano
+        selector.selectedLanguage = "de"
+        selector.removeFillerWordsEnabled = true
+        let first = selector.makeEngine() as? CohereEngine
+        XCTAssertEqual(first?.model, .cohereTranscribe2Nano)
+        XCTAssertEqual(first?.language, "de")
+        XCTAssertEqual(first?.removeFillers, true)
+
+        selector.selectedLanguage = "fr"
+        selector.removeFillerWordsEnabled = false
+        let second = selector.makeEngine() as? CohereEngine
+        XCTAssertTrue(first === second, "engine is cached per model")
+        XCTAssertEqual(second?.language, "fr")
+        XCTAssertEqual(second?.removeFillers, false)
+    }
+
+    func testTranscribeWithoutRuntimeFailsWithActionableError() async throws {
+        // Test host never has the private venv, so this must fail before any
+        // process is launched.
+        let engine = CohereEngine(model: .cohereTranscribe2Nano)
+        do {
+            _ = try await engine.transcribe(audioURL: URL(fileURLWithPath: "/nonexistent.caf"))
+            XCTFail("expected an error")
+        } catch let error as CohereError {
+            XCTAssertEqual(error, .runtimeNotInstalled)
+            XCTAssertTrue(error.localizedDescription.contains("Settings"))
+        }
+    }
+
+    // MARK: - Python discovery
+
+    func testPythonVersionParsing() {
+        XCTAssertEqual(CohereRuntime.parsePythonVersion("3.12")?.minor, 12)
+        XCTAssertEqual(CohereRuntime.parsePythonVersion("Python 3.11.9\n")?.minor, 11)
+        XCTAssertEqual(CohereRuntime.parsePythonVersion("3.9")?.major, 3)
+        XCTAssertNil(CohereRuntime.parsePythonVersion("garbage"))
+        XCTAssertNil(CohereRuntime.parsePythonVersion(""))
+    }
+
+    func testSupportedPythonFloorIs310() {
+        XCTAssertFalse(CohereRuntime.isSupportedPython(major: 3, minor: 9))
+        XCTAssertTrue(CohereRuntime.isSupportedPython(major: 3, minor: 10))
+        XCTAssertTrue(CohereRuntime.isSupportedPython(major: 3, minor: 13))
+        XCTAssertTrue(CohereRuntime.isSupportedPython(major: 4, minor: 0))
+        XCTAssertFalse(CohereRuntime.isSupportedPython(major: 2, minor: 7))
+    }
+
+    func testPythonCandidatesPreferNewestHomebrewAndEndWithSystem() {
+        let home = URL(fileURLWithPath: "/Users/test")
+        let candidates = CohereRuntime.pythonCandidates(home: home)
+        XCTAssertEqual(candidates.first, "/opt/homebrew/bin/python3.14")
+        XCTAssertTrue(candidates.contains("/Users/test/.pyenv/shims/python3"))
+        XCTAssertEqual(candidates.last, "/usr/bin/python3")
+        XCTAssertEqual(Set(candidates).count, candidates.count)
+    }
+
+    func testPinnedRequirementIsAnImmutableCommit() {
+        XCTAssertEqual(CohereRuntime.mlxAudioCommit.count, 40)
+        XCTAssertTrue(CohereRuntime.mlxAudioCommit.allSatisfy { "0123456789abcdef".contains($0) })
+        XCTAssertTrue(CohereRuntime.pipRequirement.hasSuffix("@\(CohereRuntime.mlxAudioCommit)"))
+    }
+
+    // MARK: - HF cache validation
+
+    func testSnapshotInfoRequiresCompleteSnapshot() throws {
+        let hub = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: hub) }
+        let repo = "mlx-community/cohere-transcribe-2.0-nano-8bit"
+
+        XCTAssertFalse(CohereRuntime.snapshotInfo(repo: repo, hub: hub).complete)
+
+        let revision = String(repeating: "a", count: 40)
+        let snapshot = try writeSnapshot(in: hub, repo: repo, revision: revision, files: [
+            "config.json": #"{"model_type": "cohere_asr_v2"}"#,
+            "tokenizer.json": "{}",
+        ])
+        // Weights missing → incomplete.
+        XCTAssertFalse(CohereRuntime.snapshotInfo(repo: repo, hub: hub).complete)
+
+        try Data(count: 1024).write(to: snapshot.appendingPathComponent("model.safetensors"))
+        let info = CohereRuntime.snapshotInfo(repo: repo, hub: hub)
+        XCTAssertTrue(info.complete)
+        XCTAssertGreaterThanOrEqual(info.bytes ?? 0, 1024)
+    }
+
+    func testSnapshotInfoRejectsEmptyWeightsBadConfigAndBadRevision() throws {
+        let hub = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: hub) }
+        let repo = "mlx-community/cohere-transcribe-2.0-8bit"
+
+        let snapshot = try writeSnapshot(in: hub, repo: repo, revision: String(repeating: "b", count: 40), files: [
+            "config.json": #"{"model_type": "cohere_asr_v2"}"#,
+            "tokenizer.json": "{}",
+            "model.safetensors": "",
+        ])
+        XCTAssertFalse(CohereRuntime.snapshotInfo(repo: repo, hub: hub).complete, "empty weights")
+
+        try Data(count: 16).write(to: snapshot.appendingPathComponent("model.safetensors"))
+        try "not json".write(to: snapshot.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        XCTAssertFalse(CohereRuntime.snapshotInfo(repo: repo, hub: hub).complete, "unparseable config")
+
+        let other = "mlx-community/cohere-transcribe-2.0-6bit"
+        _ = try writeSnapshot(in: hub, repo: other, revision: "short", files: [:])
+        XCTAssertFalse(CohereRuntime.snapshotInfo(repo: other, hub: hub).complete, "malformed revision")
+    }
+
+    func testSnapshotInfoIgnoresOtherRepos() throws {
+        let hub = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: hub) }
+        let snapshot = try writeSnapshot(
+            in: hub,
+            repo: "mlx-community/cohere-transcribe-2.0-nano-8bit",
+            revision: String(repeating: "c", count: 40),
+            files: ["config.json": "{}", "tokenizer.json": "{}"]
+        )
+        try Data(count: 8).write(to: snapshot.appendingPathComponent("model.safetensors"))
+        XCTAssertFalse(
+            CohereRuntime.snapshotInfo(repo: "mlx-community/cohere-transcribe-2.0-8bit", hub: hub).complete
+        )
+    }
+
+    func testHubFolderNameMatchesHuggingFaceLayout() {
+        XCTAssertEqual(
+            CohereRuntime.hubFolderName(forRepo: "mlx-community/cohere-transcribe-2.0-nano-8bit"),
+            "models--mlx-community--cohere-transcribe-2.0-nano-8bit"
+        )
+    }
+
+    // MARK: - Worker protocol plumbing
+
+    func testLineReaderSplitsAcrossChunksAndFlushesTail() {
+        let lock = NSLock()
+        var lines: [String] = []
+        let reader = CohereLineReader { line in
+            lock.lock(); lines.append(line); lock.unlock()
+        }
+        reader.feed(Data("{\"a\":1}\n{\"b\"".utf8))
+        reader.feed(Data(":2}\n\n{\"c\":3}".utf8))
+        lock.lock(); XCTAssertEqual(lines, ["{\"a\":1}", "{\"b\":2}"]); lock.unlock()
+        reader.flush()
+        lock.lock(); XCTAssertEqual(lines.last, "{\"c\":3}"); lock.unlock()
+    }
+
+    func testReplyParsing() {
+        let ok = CohereWorkerReply.parse(#"{"id": 3, "ok": true, "text": "hello"}"#)
+        XCTAssertEqual(ok?.id, 3)
+        XCTAssertEqual(ok?.ok, true)
+        XCTAssertEqual(ok?.text, "hello")
+        XCTAssertEqual(CohereWorkerReply.parse(#"{"event": "ready"}"#)?.event, "ready")
+        XCTAssertNil(CohereWorkerReply.parse("not json"))
+    }
+
+    func testRequestEncodingOmitsNilFields() throws {
+        let data = try JSONEncoder().encode(CohereWorkerRequest(id: 7, op: "ping"))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(object["id"] as? Int, 7)
+        XCTAssertEqual(object["op"] as? String, "ping")
+        XCTAssertNil(object["audio"])
+        XCTAssertNil(object["repo"])
+    }
+
+    // MARK: - cohere_worker.py against a stub mlx_audio
+
+    /// Drives the real worker script end to end with a stub `mlx_audio` so the
+    /// JSON protocol, language/mode normalisation and stdout hygiene are
+    /// covered without MLX or model weights.
+    func testWorkerScriptProtocolWithStubModel() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let stub = directory.appendingPathComponent("stub/mlx_audio/stt", isDirectory: true)
+        try FileManager.default.createDirectory(at: stub, withIntermediateDirectories: true)
+        try "".write(
+            to: directory.appendingPathComponent("stub/mlx_audio/__init__.py"), atomically: true, encoding: .utf8)
+        try """
+        class _Result:
+            def __init__(self, text):
+                self.text = text
+
+        class _Model:
+            def generate(self, path, language=None, transcript_mode=None, **kwargs):
+                return _Result("  " + str(language) + "|" + str(transcript_mode) + "  ")
+
+        def load(repo):
+            print("stray stdout from a library")  # must never reach the protocol channel
+            return _Model()
+        """.write(to: stub.appendingPathComponent("__init__.py"), atomically: true, encoding: .utf8)
+
+        let audio = directory.appendingPathComponent("clip.wav")
+        try Data(count: 64).write(to: audio)
+
+        let requests = [
+            #"{"id": 1, "op": "ping"}"#,
+            #"{"id": 2, "op": "transcribe", "audio": "\#(audio.path)", "language": "en", "mode": "clean"}"#,
+            #"{"id": 3, "op": "load", "repo": "stub/repo"}"#,
+            #"{"id": 4, "op": "transcribe", "audio": "\#(audio.path)", "language": "en", "mode": "verbatim"}"#,
+            #"{"id": 5, "op": "transcribe", "audio": "\#(audio.path)", "language": "xx", "mode": "bogus"}"#,
+            #"{"id": 6, "op": "transcribe", "audio": "/does/not/exist.wav"}"#,
+            #"{"id": 7, "op": "frobnicate"}"#,
+            "this is not json",
+            #"{"id": 8, "op": "unload"}"#,
+            #"{"id": 9, "op": "transcribe", "audio": "\#(audio.path)"}"#,
+        ]
+        let output = try runWorker(
+            arguments: ["serve"],
+            stdin: requests.joined(separator: "\n") + "\n",
+            pythonPath: directory.appendingPathComponent("stub").path
+        )
+        let replies = try output.split(separator: "\n").map { line -> [String: Any] in
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                          "protocol line was not JSON: \(line)")
+        }
+
+        func reply(_ id: Int) -> [String: Any]? { replies.first { $0["id"] as? Int == id } }
+
+        XCTAssertEqual(replies.first?["event"] as? String, "ready")
+        XCTAssertEqual(reply(1)?["ok"] as? Bool, true)
+        // Transcribe before load is an error, not a crash.
+        XCTAssertEqual(reply(2)?["ok"] as? Bool, false)
+        XCTAssertEqual(reply(3)?["ok"] as? Bool, true)
+        XCTAssertEqual(reply(4)?["text"] as? String, "en|verbatim")
+        // Unsupported language → auto; unknown mode → clean.
+        XCTAssertEqual(reply(5)?["text"] as? String, "auto|clean")
+        XCTAssertEqual(reply(6)?["ok"] as? Bool, false)
+        XCTAssertEqual(reply(7)?["ok"] as? Bool, false)
+        XCTAssertEqual(reply(8)?["ok"] as? Bool, true)
+        // Unloaded → transcribe errors again.
+        XCTAssertEqual(reply(9)?["ok"] as? Bool, false)
+        XCTAssertTrue(replies.contains { $0["ok"] as? Bool == false && $0["id"] == nil }, "malformed line reported")
+    }
+
+    func testWorkerScriptWithoutMLXAudioReportsFatalAndExits() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let output = try runWorker(arguments: ["serve"], stdin: "", pythonPath: directory.path)
+        let first = try XCTUnwrap(output.split(separator: "\n").first)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(first.utf8)) as? [String: Any])
+        XCTAssertEqual(object["event"] as? String, "fatal")
+        XCTAssertNotNil(object["error"] as? String)
+    }
+
+    func testWorkerScriptRejectsUnknownMode() throws {
+        let process = try makeWorkerProcess(arguments: ["bogus"])
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 2)
+    }
+
+    // MARK: - Helpers
+
+    private var workerScript: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()  // VoiceTests
+            .deletingLastPathComponent()  // Tests
+            .deletingLastPathComponent()  // repo root
+            .appendingPathComponent("Resources/cohere_worker.py")
+    }
+
+    private func makeWorkerProcess(arguments: [String]) throws -> Process {
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workerScript.path), "missing \(workerScript.path)")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = [workerScript.path] + arguments
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        return process
+    }
+
+    /// Runs the worker with `pythonPath` first on sys.path (via a tiny runner
+    /// so the script itself is exercised unmodified) and returns its stdout.
+    private func runWorker(arguments: [String], stdin: String, pythonPath: String) throws -> String {
+        let runner = """
+        import runpy, sys
+        sys.path.insert(0, sys.argv[1])
+        sys.argv = [sys.argv[2]] + sys.argv[3:]
+        runpy.run_path(sys.argv[0], run_name="__main__")
+        """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = ["-c", runner, pythonPath, workerScript.path] + arguments
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        process.standardInput = stdinPipe
+        process.standardOutput = stdoutPipe
+        process.standardError = Pipe()
+        try process.run()
+        stdinPipe.fileHandleForWriting.write(Data(stdin.utf8))
+        try stdinPipe.fileHandleForWriting.close()
+        let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func makeTemporaryDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("murmur-cohere-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    @discardableResult
+    private func writeSnapshot(in hub: URL, repo: String, revision: String, files: [String: String]) throws -> URL {
+        let repoDir = hub.appendingPathComponent(CohereRuntime.hubFolderName(forRepo: repo), isDirectory: true)
+        let refs = repoDir.appendingPathComponent("refs", isDirectory: true)
+        let snapshot = repoDir.appendingPathComponent("snapshots/\(revision)", isDirectory: true)
+        try FileManager.default.createDirectory(at: refs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try revision.write(to: refs.appendingPathComponent("main"), atomically: true, encoding: .utf8)
+        for (name, contents) in files {
+            try contents.write(to: snapshot.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        return snapshot
+    }
+}

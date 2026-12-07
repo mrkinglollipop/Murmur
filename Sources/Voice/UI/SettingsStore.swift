@@ -985,6 +985,12 @@ final class SettingsStore: ObservableObject {
     /// cloud mode is on but no key is available.
     private func applyLocalModel() {
         asrEngineSelector?.selectedModel = selectedLocalModel
+        // Cohere keeps its model in a worker process: load it now so the next
+        // hold doesn't pay the load. No-op for other engines and for models
+        // that are not downloaded yet.
+        if selectedLocalModel.engineID == .cohere {
+            asrEngineSelector?.prewarmSelectedModelIfLocal()
+        }
     }
 
     /// Pushes the cloud engine choice + Keychain lookup closure onto the

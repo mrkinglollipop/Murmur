@@ -451,6 +451,9 @@ final class ModelManager: ObservableObject {
 
     /// Filesystem scan, off the main actor. Returns (present, totalBytes).
     private nonisolated static func scanDisk(for model: LocalModel) async -> (Bool, Int64?) {
+        if model.engineID == .cohere {
+            return CohereRuntime.isReady(model)
+        }
         guard let folder = modelFolderURL(for: model) else {
             // Parakeet — not a WhisperKit folder; validate its HF snapshot.
             return parakeetCacheInfo()
@@ -582,6 +585,7 @@ final class ModelManager: ObservableObject {
             if let variant = model.whisperKitModelID {
                 return variantFolderHasModelPayload(whisperRepo.appendingPathComponent(variant, isDirectory: true))
             }
+            if model.engineID == .cohere { return CohereRuntime.isReady(model).ready }
             return parakeetCacheInfo().0
         }
     }
@@ -733,6 +737,10 @@ final class ModelManager: ObservableObject {
             return
         }
         guard !isSidecarManaged(model) else { return }
+        if model.engineID == .cohere {
+            downloadCohere(model)
+            return
+        }
         guard let variant = model.whisperKitModelID else { return }
 
         if downloadTasks[model] != nil { return }  // already downloading
@@ -786,6 +794,66 @@ final class ModelManager: ObservableObject {
         downloadTasks[model] = task
     }
 
+    /// Share of the progress bar given to the one-time runtime install
+    /// (private Python venv + pinned `mlx-audio`). The rest is the weights.
+    nonisolated static let cohereRuntimeProgressShare = 0.15
+
+    /// Cohere download: installs the private runtime when missing, then
+    /// fetches the model weights through the worker's resumable downloader.
+    /// Re-pressing Download on a model whose runtime was removed repairs it
+    /// without re-fetching weights (the snapshot download is a no-op).
+    private func downloadCohere(_ model: LocalModel) {
+        if downloadTasks[model] != nil { return }  // already downloading
+
+        state[model] = .downloading
+        downloadProgress[model] = 0
+        let ticket = downloadTickets.issue(for: model)
+        let share = Self.cohereRuntimeProgressShare
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let needsRuntime = !CohereRuntime.isInstalled
+                if needsRuntime {
+                    try await CohereRuntime.ensureInstalled()
+                    try Task.checkCancellation()
+                    await MainActor.run {
+                        guard self.downloadTickets.isCurrent(ticket, for: model) else { return }
+                        self.downloadProgress[model] = share
+                    }
+                }
+                let base = needsRuntime ? share : 0
+                try await CohereRuntime.downloadModel(model) { fraction in
+                    Task { @MainActor in
+                        guard self.downloadTickets.isCurrent(ticket, for: model) else { return }
+                        self.downloadProgress[model] = base + (1 - base) * fraction
+                    }
+                }
+                try Task.checkCancellation()
+                await MainActor.run {
+                    guard self.downloadTickets.retire(ticket, for: model) else { return }
+                    self.state[model] = .idle
+                    self.downloadProgress[model] = 1.0
+                    self.downloadTasks[model] = nil
+                }
+                self.refreshStatus(model)
+                self.logger.info("ModelManager: download complete for \(model.rawValue, privacy: .public)")
+            } catch {
+                let cancelled = Task.isCancelled || error is CancellationError
+                self.logger.error("ModelManager: download failed for \(model.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                await MainActor.run {
+                    guard self.downloadTickets.retire(ticket, for: model) else { return }
+                    // Partial blobs are kept: Hugging Face resumes them on retry.
+                    self.state[model] = Self.downloadFailureState(cancelled: cancelled, message: error.localizedDescription)
+                    self.downloadProgress[model] = nil
+                    self.downloadTasks[model] = nil
+                }
+                self.refreshStatus(model)
+            }
+        }
+        downloadTasks[model] = task
+    }
+
     /// Removes a failed/partial download's folder. Safe to call even if
     /// nothing exists yet. Scoped to exactly this model's folder — never
     /// touches sibling model folders or the shared repo directory.
@@ -822,6 +890,10 @@ final class ModelManager: ObservableObject {
     func delete(_ model: LocalModel) {
         guard model != .appleSpeech else { return }
         guard !isSidecarManaged(model) else { return }
+        if model.engineID == .cohere {
+            deleteCohere(model)
+            return
+        }
         guard let folder = Self.modelFolderURL(for: model) else { return }
 
         // Don't delete out from under an in-flight download.
@@ -834,6 +906,26 @@ final class ModelManager: ObservableObject {
         Task {
             await Task.detached {
                 try? FileManager.default.removeItem(at: folder)
+            }.value
+            self.refreshStatus(model)
+            self.logger.info("ModelManager: deleted \(model.rawValue, privacy: .public)")
+        }
+    }
+
+    /// Deletes only this Cohere model's cached weights (never the shared
+    /// runtime or the other Cohere model), after stopping the worker so no
+    /// process is left holding the files.
+    private func deleteCohere(_ model: LocalModel) {
+        cancelDownload(model)
+        downloadTasks[model] = nil
+        downloadTickets.revoke(for: model)
+        state[model] = .idle
+        downloadProgress[model] = nil
+
+        Task {
+            await CohereWorker.shared.shutdown()
+            await Task.detached {
+                CohereRuntime.deleteModel(model)
             }.value
             self.refreshStatus(model)
             self.logger.info("ModelManager: deleted \(model.rawValue, privacy: .public)")
