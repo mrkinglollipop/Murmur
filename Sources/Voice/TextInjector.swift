@@ -54,6 +54,9 @@ final class TextInjector {
 
     private let hooks: Hooks?
     private var preparedPasteboardChangeCount: Int?
+    /// Set once `tryPasteLane` posts a Cmd-V; a later secure-input abort must
+    /// not rewrite the clipboard under a target that may still be pasting.
+    private var pasteChordPostedThisLane = false
     /// Accessed only while the global insertion lock is held. Never hops to main.
     private var selectionValidation: (() -> Bool)?
     private var fieldValidation: (() -> Bool?)?
@@ -1094,7 +1097,10 @@ final class TextInjector {
         do {
             return try tryPasteLane(text, observer: observer, retryOnAmbiguous: retryOnAmbiguous, targetPID: targetPID)
         } catch InjectionAbort.secureInput {
-            if Self.shouldRestoreSavedPasteboard(injectedText: text, on: pasteboard),
+            // Once a chord was posted the target may still be reading the
+            // transcript; rewriting the clipboard now could race it.
+            if !pasteChordPostedThisLane,
+               Self.shouldRestoreSavedPasteboard(injectedText: text, on: pasteboard),
                Self.restorePasteboardSnapshot(
                    savedPasteboard,
                    on: pasteboard,
@@ -1115,6 +1121,7 @@ final class TextInjector {
         retryOnAmbiguous: Bool,
         targetPID: pid_t?
     ) throws -> Bool {
+        pasteChordPostedThisLane = false
         guard try preparePasteboard(text, targetPID: targetPID) else {
             Self.log("paste lane aborted — could not stabilize pasteboard")
             return false
@@ -1137,6 +1144,7 @@ final class TextInjector {
                 observer.resetObservedCount()
                 return true
             }
+            if posted { pasteChordPostedThisLane = true }
             guard posted else {
                 let chordObserved = observer.observedPasteChordCount >= Self.pasteChordTarget
                 // Late chord evidence blocks retry; it cannot prove which
