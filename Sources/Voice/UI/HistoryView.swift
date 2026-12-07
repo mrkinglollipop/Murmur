@@ -338,22 +338,6 @@ struct HistoryView: View {
                     .help("Copy")
                     .accessibilityLabel(copiedID == entry.id ? "Copied" : "Copy")
 
-                    if !entry.failed {
-                        Button {
-                            let text = entry.text
-                            DispatchQueue.global(qos: .utility).async {
-                                _ = TextInjector().insert(text)
-                            }
-                        } label: {
-                            Image(systemName: "arrow.turn.down.left")
-                                .font(.system(size: 12))
-                                .foregroundColor(Theme.textSecondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Re-inject")
-                        .accessibilityLabel("Re-inject")
-                    }
-
                     Button {
                         pendingDeleteID = entry.id
                         showDeleteConfirmation = true
@@ -375,14 +359,6 @@ struct HistoryView: View {
             if editingID != entry.id {
                 Button("Edit") { beginEdit(entry) }
                 Button("Copy") { copyEntry(entry) }
-                if !entry.failed {
-                    Button("Re-inject") {
-                        let text = entry.text
-                        DispatchQueue.global(qos: .utility).async {
-                            _ = TextInjector().insert(text)
-                        }
-                    }
-                }
                 if entry.audioPath != nil {
                     Button("Retry") { retryEntry(entry) }
                         .disabled(retries.contains(entry.id))

@@ -258,7 +258,7 @@ struct OnboardingView: View {
                 }
             }
 
-            Text("Hold your push-to-talk key to dictate anywhere. Your transcriptions land in Recent activity — nothing gets lost.")
+            Text("Hold your push-to-talk key to dictate anywhere. Your latest 1,000 transcriptions are kept in Recent activity; lifetime totals in Insights keep counting beyond that.")
                 .font(Theme.body(13))
                 .foregroundColor(Theme.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)

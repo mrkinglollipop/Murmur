@@ -260,15 +260,6 @@ struct SettingsView: View {
                         if settingsStore.selectedCloudModel.provider == .elevenLabs {
                             Divider().overlay(Theme.hairline)
 
-                            Toggle("Remove filler words", isOn: $settingsStore.removeFillerWords)
-                                .toggleStyle(.switch)
-                                .font(Theme.body(12))
-                                .foregroundColor(Theme.textPrimary)
-
-                            Text("Removes unquoted hesitation sounds like ‘um’ and ‘uh’ from prose. Keeps deliberate corrections and adds no AI cleanup delay.")
-                                .font(Theme.body(10))
-                                .foregroundColor(Theme.textSecondary)
-
                             CloudEngineAdvancedView(settingsStore: settingsStore)
                         }
 
@@ -280,15 +271,6 @@ struct SettingsView: View {
                                 .foregroundColor(Theme.textSecondary)
 
                             Text(geminiLanguageCaption)
-                                .font(Theme.body(10))
-                                .foregroundColor(Theme.textSecondary)
-
-                            Toggle("Remove filler words", isOn: $settingsStore.removeFillerWords)
-                                .toggleStyle(.switch)
-                                .font(Theme.body(12))
-                                .foregroundColor(Theme.textPrimary)
-
-                            Text("Smart mode strips filler words and disfluencies; verbatim keeps them. Same toggle applies to ElevenLabs when that engine is selected.")
                                 .font(Theme.body(10))
                                 .foregroundColor(Theme.textSecondary)
 
@@ -371,6 +353,17 @@ struct SettingsView: View {
                             .foregroundColor(Theme.textPrimary)
 
                         Text("Hold ⇧ with the dictation key to dictate over a selection instead.")
+                            .font(Theme.body(10))
+                            .foregroundColor(Theme.textSecondary)
+
+                        Divider().overlay(Theme.hairline)
+
+                        Toggle("Remove filler words", isOn: $settingsStore.removeFillerWords)
+                            .toggleStyle(.switch)
+                            .font(Theme.body(12))
+                            .foregroundColor(Theme.textPrimary)
+
+                        Text("Removes unquoted hesitation sounds like ‘um’ and ‘uh’ from prose, for every engine. Gemini also uses it to pick smart or verbatim mode. Keeps deliberate corrections and adds no AI cleanup delay.")
                             .font(Theme.body(10))
                             .foregroundColor(Theme.textSecondary)
 

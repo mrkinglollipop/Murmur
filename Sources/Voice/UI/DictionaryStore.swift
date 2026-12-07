@@ -283,7 +283,13 @@ final class DictionaryStore: ObservableObject {
             return
         }
         do {
-            let decoded = try JSONDecoder().decode([DictionaryEntry].self, from: data)
+            let lossy = try JSONDecoder().decode(LossyArray<DictionaryEntry>.self, from: data)
+            let decoded = lossy.elements
+            if lossy.skippedCount > 0 {
+                let backup = StoreRecovery.preserveCopy(of: fileURL)
+                saveFailure.announce(StoreRecovery.message(singular: "dictionary entry", plural: "dictionary entries", skipped: lossy.skippedCount, backupName: backup))
+                logger.error("dictionary.json: skipped \(lossy.skippedCount) unreadable records")
+            }
             let cleaned = decoded.filter { entry in
                 !entry.isAutoLearned || entry.variants.isEmpty || !entry.variants.allSatisfy {
                     CorrectionExtractor.normalizingTypography($0) == CorrectionExtractor.normalizingTypography(entry.term)
@@ -291,7 +297,7 @@ final class DictionaryStore: ObservableObject {
             }
             let merged = Self.mergingDuplicateTerms(cleaned)
             entries = merged
-            if merged != decoded {
+            if merged != decoded || lossy.skippedCount > 0 {
                 save()
             }
         } catch {
@@ -370,6 +376,7 @@ final class DictionaryStore: ObservableObject {
             }
             try FileManager.default.moveItem(at: url, to: bak)
             logger.error("Quarantined corrupt \(label) → \(bak.lastPathComponent): \(error.localizedDescription)")
+            saveFailure.announce("\(label) couldn't be read. The original file was kept as \(bak.lastPathComponent) in the Murmur data folder.")
         } catch {
             blockSaves()
             reportSaveFailure()

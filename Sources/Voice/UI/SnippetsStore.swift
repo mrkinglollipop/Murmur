@@ -62,7 +62,13 @@ final class SnippetsStore: ObservableObject {
             return
         }
         do {
-            snippets = try JSONDecoder().decode([Snippet].self, from: data)
+            let lossy = try JSONDecoder().decode(LossyArray<Snippet>.self, from: data)
+            snippets = lossy.elements
+            if lossy.skippedCount > 0 {
+                let backup = StoreRecovery.preserveCopy(of: fileURL)
+                saveFailure.announce(StoreRecovery.message(singular: "snippet", plural: "snippets", skipped: lossy.skippedCount, backupName: backup))
+                logger.error("snippets.json: skipped \(lossy.skippedCount) unreadable records")
+            }
         } catch {
             quarantineCorruptFile(error: error)
         }
@@ -76,6 +82,7 @@ final class SnippetsStore: ObservableObject {
             }
             try FileManager.default.moveItem(at: fileURL, to: bak)
             logger.error("Quarantined corrupt snippets.json → \(bak.lastPathComponent): \(error.localizedDescription)")
+            saveFailure.announce("Snippets couldn't be read. The original file was kept as \(bak.lastPathComponent) in the Murmur data folder.")
         } catch {
             savesBlocked = true
             reportSaveFailure()
