@@ -34,7 +34,7 @@ struct OnboardingView: View {
         self.isHotkeyListening = isHotkeyListening
         self.permissionOverride = permissionOverride
         _step = State(initialValue: initialStep)
-        let serverSelected = VoiceDefaults.shared.bool(forKey: SelfHostedServerSetup.useServerDefaultsKey)
+        let serverSelected = VoiceDefaults.shared.bool(forKey: SelfHostedConnection.useKey)
         _engineKind = State(initialValue: OnboardingEngineCatalog.initialKind(
             useCloudEngine: settingsStore.useCloudEngine, serverSelected: serverSelected))
         let current = settingsStore.selectedLocalModel
@@ -44,8 +44,6 @@ struct OnboardingView: View {
         _localModel = State(initialValue: initialModel)
         _localChoices = State(initialValue: OnboardingEngineCatalog.options(current: initialModel))
         _cloudModel = State(initialValue: CloudModel.selectableOrFallback(settingsStore.selectedCloudModel))
-        _serverAddress = State(initialValue:
-            VoiceDefaults.shared.string(forKey: SelfHostedServerSetup.addressDefaultsKey) ?? "")
     }
 
     @State private var step: OnboardingStep
@@ -54,9 +52,10 @@ struct OnboardingView: View {
     @State private var cloudModel: CloudModel
     @State private var cloudKeyDraft = ""
     @State private var cloudCheck: CheckState = .idle
-    @State private var serverAddress: String
-    @State private var serverToken = ""
-    @State private var serverCheck: CheckState = .idle
+    /// Mirrors ServerConnectionView's on/off, which it only turns on with a
+    /// valid address.
+    @AppStorage(SelfHostedConnection.useKey, store: VoiceDefaults.shared)
+    private var serverEnabled = false
     @State private var localChoices: [OnboardingLocalOption]
     @State private var testText = ""
     /// Newest History entry when Try it opened; a newer dictation proves
@@ -289,7 +288,8 @@ struct OnboardingView: View {
                     .accessibilityAddTraits(on ? [.isSelected] : [])
                 }
             }
-            if localModel.engineID == .cohere, !modelManager.isDownloaded(localModel) {
+            if localModel.engineID == .cohere, !modelManager.isDownloaded(localModel),
+               !CohereRuntime.isInstalled {
                 Text(OnboardingEngineCatalog.cohereRuntimeNote)
                     .font(Theme.body(10.5))
                     .foregroundColor(Theme.textSecondary)
@@ -352,27 +352,16 @@ struct OnboardingView: View {
     }
 
     private var serverFields: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TextField("Address, e.g. mac-mini.local:8787", text: $serverAddress)
-                .textFieldStyle(.roundedBorder)
-                .font(Theme.body(12))
-                .onChange(of: serverAddress) { _, _ in serverCheck = .idle }
-            HStack(spacing: 8) {
-                SecureField("Token", text: $serverToken)
-                    .textFieldStyle(.roundedBorder)
-                    .font(Theme.body(12))
-                    .onChange(of: serverToken) { _, _ in serverCheck = .idle }
-                checkButton(state: serverCheck) { checkServer() }
-                    .disabled(SelfHostedServerSetup.normalizedBaseURL(serverAddress) == nil)
-            }
-            if SelfHostedServerSetup.sendsTokenInClear(serverAddress) {
-                Text("Over http the token is sent unencrypted. Use it only on your own network, or use https.")
+        VStack(alignment: .leading, spacing: 6) {
+            ServerConnectionView(settingsStore: settingsStore)
+            if !serverEnabled {
+                Text("Enter the address, then turn on \u{201C}Use my Mac server\u{201D} to continue.")
                     .font(Theme.body(10.5))
                     .foregroundColor(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            checkStatusLine(serverCheck)
         }
+        .padding(.top, 4)
     }
 
     private func checkButton(state: CheckState, action: @escaping () -> Void) -> some View {
@@ -463,7 +452,7 @@ struct OnboardingView: View {
 
     private var restartNoticeText: String {
         if case .downloading = modelStatus {
-            return "macOS applies Input Monitoring after Murmur restarts. The model download carries on after the restart."
+            return OnboardingPermissions.restartNotice(downloadResumes: localModel.engineID == .cohere)
         }
         return "macOS applies Input Monitoring after Murmur restarts."
     }
@@ -696,7 +685,7 @@ struct OnboardingView: View {
             .disabled(!OnboardingEngineValidation.canContinue(
                 kind: engineKind,
                 cloudKeyPresent: settingsStore.hasAPIKey(for: cloudProvider),
-                serverAddress: serverAddress))
+                serverEnabled: serverEnabled))
         case .permissions, .basics:
             Button("Continue") {
                 if let next = step.next { step = next }
@@ -737,25 +726,26 @@ struct OnboardingView: View {
     private func applyEngineChoice() {
         switch engineKind {
         case .local:
-            VoiceDefaults.shared.set(false, forKey: SelfHostedServerSetup.useServerDefaultsKey)
+            turnOffServer()
             settingsStore.useCloudEngine = false
             // didSet persists, applies and starts the download if needed.
             settingsStore.selectedLocalModel = localModel
         case .cloud:
-            VoiceDefaults.shared.set(false, forKey: SelfHostedServerSetup.useServerDefaultsKey)
+            turnOffServer()
             settingsStore.selectedCloudModel = cloudModel
             settingsStore.useCloudEngine = true
         case .server:
-            if let url = SelfHostedServerSetup.normalizedBaseURL(serverAddress) {
-                VoiceDefaults.shared.set(url.absoluteString, forKey: SelfHostedServerSetup.addressDefaultsKey)
-            }
-            let token = serverToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !token.isEmpty {
-                KeychainStore().setKey(token, for: SelfHostedServerSetup.tokenKeychainAccount)
-            }
-            VoiceDefaults.shared.set(true, forKey: SelfHostedServerSetup.useServerDefaultsKey)
+            // ServerConnectionView already saved address, token and fallback.
             settingsStore.useCloudEngine = false
+            settingsStore.applySelfHostedSettings()
         }
+    }
+
+    /// Onboarding picks one engine, so local or cloud turns the server off.
+    private func turnOffServer() {
+        guard serverEnabled else { return }
+        serverEnabled = false
+        settingsStore.applySelfHostedSettings()
     }
 
     private func saveCloudKey() {
@@ -778,26 +768,6 @@ struct OnboardingView: View {
             case .noKey:              cloudCheck = .failed("No key saved yet.")
             case .rejected:           cloudCheck = .failed("\(provider.shortName) refused this key. Check it and your billing.")
             case .failed(let reason): cloudCheck = .failed(reason)
-            }
-        }
-    }
-
-    private func checkServer() {
-        guard let base = SelfHostedServerSetup.normalizedBaseURL(serverAddress) else { return }
-        serverCheck = .checking
-        var request = URLRequest(url: SelfHostedServerSetup.healthURL(for: base))
-        request.timeoutInterval = 8
-        let token = serverToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-        Task { @MainActor in
-            do {
-                let (_, response) = try await HTTPClient.session.data(for: request)
-                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                serverCheck = status == 200 ? .ok : .failed("The server answered HTTP \(status).")
-            } catch {
-                serverCheck = .failed("Couldn't reach the server. Is it on the same network?")
             }
         }
     }

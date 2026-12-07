@@ -107,10 +107,12 @@ final class SelfHostedEngine: ASREngine {
 
     func transcribe(audioURL: URL) async throws -> String {
         do {
-            return try await service.transcribe(
+            let text = try await service.transcribe(
                 audioURL: audioURL,
                 language: CohereEngine.workerLanguage(for: language),
                 transcriptMode: CohereEngine.transcriptMode(removeFillers: removeFillers))
+            NotificationCenter.default.post(name: .murmurServerAnswered, object: nil)
+            return text
         } catch {
             if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
             guard let fallback else { throw error }
@@ -133,6 +135,9 @@ final class SelfHostedEngine: ASREngine {
 extension Notification.Name {
     /// Posted when a dictation used the local model because the server failed.
     static let murmurServerFellBack = Notification.Name("MurmurServerFellBack")
+    /// Posted when a dictation was transcribed by the server (clears the
+    /// menu-bar fallback line).
+    static let murmurServerAnswered = Notification.Name("MurmurServerAnswered")
 }
 
 enum SelfHostedConnection {

@@ -31,6 +31,10 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertEqual(LocalModel.recommended(physicalMemory: 16 * gib), .cohereTranscribe2)
         XCTAssertEqual(LocalModel.recommended(physicalMemory: 64 * gib), .cohereTranscribe2)
         XCTAssertEqual(LocalModel.recommended(physicalMemory: 8 * gib), .cohereTranscribe2Nano)
+        // The cut is 15,500 MiB, so a 16 GB Mac reporting a little under 16 GiB still gets Large.
+        let mib: UInt64 = 1_024 * 1_024
+        XCTAssertEqual(LocalModel.recommended(physicalMemory: 15_500 * mib), .cohereTranscribe2)
+        XCTAssertEqual(LocalModel.recommended(physicalMemory: 15_500 * mib - 1), .cohereTranscribe2Nano)
 
         let big = OnboardingEngineCatalog.localOptions(forPhysicalMemory: 32 * gib)
         XCTAssertEqual(big.map(\.model), [.cohereTranscribe2, .cohereTranscribe2Nano, .whisperLargeV3Turbo])
@@ -56,11 +60,9 @@ final class OnboardingFlowTests: XCTestCase {
             .cohereTranscribe2)
     }
 
-    func testServerCardHiddenUntilServerEngineIsWired() {
-        XCTAssertEqual(
-            OnboardingEngineCatalog.availableKinds.contains(.server),
-            SelfHostedServerSetup.isEngineAvailable
-        )
+    func testOnboardingOffersAllThreeEngines() {
+        XCTAssertTrue(SelfHostedServerSetup.isEngineAvailable)
+        XCTAssertEqual(OnboardingEngineCatalog.availableKinds, [.local, .server, .cloud])
         XCTAssertTrue(OnboardingEngineCatalog.availableKinds.contains(.local))
         XCTAssertTrue(OnboardingEngineCatalog.availableKinds.contains(.cloud))
     }
@@ -69,7 +71,7 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertEqual(OnboardingEngineCatalog.initialKind(useCloudEngine: true, serverSelected: false), .cloud)
         XCTAssertEqual(OnboardingEngineCatalog.initialKind(useCloudEngine: false, serverSelected: false), .local)
         let serverKind = OnboardingEngineCatalog.initialKind(useCloudEngine: false, serverSelected: true)
-        XCTAssertEqual(serverKind, SelfHostedServerSetup.isEngineAvailable ? .server : .local)
+        XCTAssertEqual(serverKind, .server)
     }
 
     func testInitialLocalModelKeepsChosenModelElseRecommended() {
@@ -93,24 +95,6 @@ final class OnboardingFlowTests: XCTestCase {
         let options = OnboardingEngineCatalog.options(current: notOffered)
         XCTAssertEqual(options.first?.model, notOffered)
         XCTAssertEqual(Array(options.dropFirst()), offered)
-    }
-
-    func testHTTPServerAddressIsFlaggedForCleartextToken() {
-        XCTAssertTrue(SelfHostedServerSetup.sendsTokenInClear("mini.local:8787"))
-        XCTAssertFalse(SelfHostedServerSetup.sendsTokenInClear("https://mini.example.com"))
-        XCTAssertFalse(SelfHostedServerSetup.sendsTokenInClear(""))
-    }
-
-    // MARK: Server address
-
-    func testServerAddressNormalization() {
-        XCTAssertEqual(SelfHostedServerSetup.normalizedBaseURL(" mac-mini.local:8787/ ")?.absoluteString,
-                       "http://mac-mini.local:8787")
-        XCTAssertEqual(SelfHostedServerSetup.normalizedBaseURL("https://x.example.com")?.scheme, "https")
-        XCTAssertNil(SelfHostedServerSetup.normalizedBaseURL("   "))
-        XCTAssertNil(SelfHostedServerSetup.normalizedBaseURL("ftp://x"))
-        let base = SelfHostedServerSetup.normalizedBaseURL("10.0.0.5:8787")!
-        XCTAssertEqual(SelfHostedServerSetup.healthURL(for: base).absoluteString, "http://10.0.0.5:8787/health")
     }
 
     // MARK: Model status
@@ -139,12 +123,12 @@ final class OnboardingFlowTests: XCTestCase {
 
     // MARK: Engine validation
 
-    func testCloudNeedsAKeyAndServerNeedsAnAddress() {
-        XCTAssertTrue(OnboardingEngineValidation.canContinue(kind: .local, cloudKeyPresent: false, serverAddress: ""))
-        XCTAssertFalse(OnboardingEngineValidation.canContinue(kind: .cloud, cloudKeyPresent: false, serverAddress: ""))
-        XCTAssertTrue(OnboardingEngineValidation.canContinue(kind: .cloud, cloudKeyPresent: true, serverAddress: ""))
-        XCTAssertFalse(OnboardingEngineValidation.canContinue(kind: .server, cloudKeyPresent: true, serverAddress: " "))
-        XCTAssertTrue(OnboardingEngineValidation.canContinue(kind: .server, cloudKeyPresent: false, serverAddress: "mini.local:8787"))
+    func testCloudNeedsAKeyAndServerNeedsToBeOn() {
+        XCTAssertTrue(OnboardingEngineValidation.canContinue(kind: .local, cloudKeyPresent: false, serverEnabled: false))
+        XCTAssertFalse(OnboardingEngineValidation.canContinue(kind: .cloud, cloudKeyPresent: false, serverEnabled: true))
+        XCTAssertTrue(OnboardingEngineValidation.canContinue(kind: .cloud, cloudKeyPresent: true, serverEnabled: false))
+        XCTAssertFalse(OnboardingEngineValidation.canContinue(kind: .server, cloudKeyPresent: true, serverEnabled: false))
+        XCTAssertTrue(OnboardingEngineValidation.canContinue(kind: .server, cloudKeyPresent: false, serverEnabled: true))
     }
 
     func testPrimaryButtonSaysDownloadOnlyWhenADownloadWillStart() {
@@ -161,6 +145,11 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertTrue(OnboardingPermissions.needsRelaunchForHotkey(inputMonitoringGranted: true, hotkeyListening: false))
         XCTAssertFalse(OnboardingPermissions.needsRelaunchForHotkey(inputMonitoringGranted: true, hotkeyListening: true))
         XCTAssertFalse(OnboardingPermissions.needsRelaunchForHotkey(inputMonitoringGranted: false, hotkeyListening: false))
+    }
+
+    func testRestartNoticePromisesResumeOnlyWhenTheDownloadResumes() {
+        XCTAssertTrue(OnboardingPermissions.restartNotice(downloadResumes: true).hasSuffix("carries on after the restart."))
+        XCTAssertTrue(OnboardingPermissions.restartNotice(downloadResumes: false).hasSuffix("starts over after the restart."))
     }
 
     func testResumeStepRoundTrips() {
@@ -189,5 +178,21 @@ final class OnboardingFlowTests: XCTestCase {
     func testPendingBannerTitlePluralizes() {
         XCTAssertEqual(PendingSuggestionsCopy.title(count: 1), "1 word learned from your corrections")
         XCTAssertEqual(PendingSuggestionsCopy.title(count: 3), "3 words learned from your corrections")
+    }
+
+    // MARK: Mac server fallback notice
+
+    func testSuccessCaptionSaysWhenThisMacStoodInForTheServer() {
+        XCTAssertNil(RecordingHUD.successCaption(correctionCount: 0, usedLocalFallback: false))
+        XCTAssertEqual(RecordingHUD.successCaption(correctionCount: 2, usedLocalFallback: false), "2 corrected")
+        XCTAssertEqual(RecordingHUD.successCaption(correctionCount: 0, usedLocalFallback: true),
+                       RecordingHUD.localFallbackCaption)
+        XCTAssertEqual(RecordingHUD.successCaption(correctionCount: 3, usedLocalFallback: true),
+                       "3 corrected · used this Mac")
+    }
+
+    func testFallbackMenuLineIsNeutral() {
+        XCTAssertEqual(AppDelegate.serverFallbackMenuLine, "Mac server unreachable · using this Mac")
+        XCTAssertFalse(AppDelegate.serverFallbackMenuLine.localizedCaseInsensitiveContains("error"))
     }
 }
