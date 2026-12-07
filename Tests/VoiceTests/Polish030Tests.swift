@@ -79,7 +79,7 @@ final class Polish030Tests: XCTestCase {
         var notice = SaveFailureNotice()
         notice.report("First failure")
         notice.report("Second failure")
-        XCTAssertEqual(notice.message, "First failure")
+        XCTAssertEqual(notice.message, "Second failure")
         notice.dismiss()
         notice.report("First failure")
         XCTAssertNil(notice.message)
