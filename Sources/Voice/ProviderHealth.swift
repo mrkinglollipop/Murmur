@@ -27,7 +27,16 @@ enum CloudFailureClassifier {
     /// body when available. Pure: no logging, nothing retained.
     static func classify(status: Int?, body: String?) -> CloudFailureKind {
         guard let status else { return .transient }
-        if status == 429 { return .rateLimited }
+        if status == 429 {
+            // OpenAI-style "insufficient_quota" arrives as a 429 but needs the
+            // user to add credit, not to wait.
+            if let lowered = body?.lowercased(),
+               ["insufficient_quota", "insufficient quota"]
+                .contains(where: { lowered.contains($0) }) {
+                return .billing
+            }
+            return .rateLimited
+        }
         if status == 402 { return .billing }
         guard status == 401 || status == 403 else { return .transient }
         // A 403 from an edge proxy (xAI sits behind a bot challenge) is an HTML
