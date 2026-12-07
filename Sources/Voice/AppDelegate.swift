@@ -139,8 +139,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     }
 
     /// Polls until no take is in flight (or `TakeQuitGate.timeout` passes),
-    /// then runs `completion` once on main.
+    /// then runs every queued completion once on main. The first check is
+    /// deferred a turn: `stopRecording()` queues `doStop`, which is what moves
+    /// the HUD to processing, so checking immediately would see "idle".
+    /// Quit and update requests that overlap share one wait.
     private func waitForTakeToFinish(_ completion: @escaping () -> Void) {
+        takeWaitCompletions.append(completion)
+        guard !isWaitingForTake else { return }
+        isWaitingForTake = true
         let start = Date()
         func poll() {
             let busy = activationController?.audioRecorder.hasTakeInFlight ?? false
@@ -149,11 +155,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                     MainActor.assumeIsolated { poll() }
                 }
             } else {
-                completion()
+                let done = takeWaitCompletions
+                takeWaitCompletions = []
+                isWaitingForTake = false
+                done.forEach { $0() }
             }
         }
-        poll()
+        DispatchQueue.main.async { MainActor.assumeIsolated { poll() } }
     }
+
+    private var takeWaitCompletions: [() -> Void] = []
+    private var isWaitingForTake = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         FontRegistrar.registerBundledFonts()
@@ -889,7 +901,7 @@ enum QuitRequest {
 
 /// Quit and update wait for the current take, but never forever.
 enum TakeQuitGate {
-    static let timeout: TimeInterval = 45
+    static let timeout: TimeInterval = 60
     static let pollInterval: TimeInterval = 0.25
 
     static func shouldKeepWaiting(takeInFlight: Bool, elapsed: TimeInterval) -> Bool {
