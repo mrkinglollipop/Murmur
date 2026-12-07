@@ -8,7 +8,7 @@ import Sparkle
 /// (`SettingsStore`, `ModelManager`) as stored properties — annotating the
 /// whole delegate keeps that consistent instead of sprinkling `MainActor.run`.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
 
     private var statusItem: NSStatusItem?
     var menuBarButton: NSStatusBarButton?
@@ -113,7 +113,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        .terminateNow
+        guard let recorder = activationController?.audioRecorder, recorder.hasTakeInFlight else {
+            return .terminateNow
+        }
+        // A hold still being captured is released so it becomes a take.
+        recorder.stopRecording()
+        waitForTakeToFinish { NSApp.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+
+    /// Sparkle: hold the relaunch until the current take is saved.
+    nonisolated func updater(
+        _ updater: SPUUpdater,
+        shouldPostponeRelaunchForUpdate item: SUAppcastItem,
+        untilInvokingBlock installHandler: @escaping () -> Void
+    ) -> Bool {
+        MainActor.assumeIsolated {
+            guard let recorder = activationController?.audioRecorder, recorder.hasTakeInFlight else {
+                return false
+            }
+            recorder.stopRecording()
+            waitForTakeToFinish { installHandler() }
+            return true
+        }
+    }
+
+    /// Polls until no take is in flight (or `TakeQuitGate.timeout` passes),
+    /// then runs `completion` once on main.
+    private func waitForTakeToFinish(_ completion: @escaping () -> Void) {
+        let start = Date()
+        func poll() {
+            let busy = activationController?.audioRecorder.hasTakeInFlight ?? false
+            if TakeQuitGate.shouldKeepWaiting(takeInFlight: busy, elapsed: Date().timeIntervalSince(start)) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + TakeQuitGate.pollInterval) {
+                    MainActor.assumeIsolated { poll() }
+                }
+            } else {
+                completion()
+            }
+        }
+        poll()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -125,7 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if SparkleSupport.isEnabled {
             updaterController = SPUStandardUpdaterController(
                 startingUpdater: true,
-                updaterDelegate: nil,
+                updaterDelegate: self,
                 userDriverDelegate: nil
             )
         }
@@ -845,5 +884,15 @@ enum QuitRequest {
         if NSApp.modalWindow != nil {
             NSApp.abortModal()
         }
+    }
+}
+
+/// Quit and update wait for the current take, but never forever.
+enum TakeQuitGate {
+    static let timeout: TimeInterval = 45
+    static let pollInterval: TimeInterval = 0.25
+
+    static func shouldKeepWaiting(takeInFlight: Bool, elapsed: TimeInterval) -> Bool {
+        takeInFlight && elapsed < timeout
     }
 }

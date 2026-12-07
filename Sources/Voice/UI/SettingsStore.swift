@@ -19,6 +19,14 @@ enum ActivationKeyOption: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Key name used in sentences ("double-tap fn", "double-tap Right Option").
+    var shortKeyName: String {
+        switch self {
+        case .fnGlobe: return "fn"
+        case .rightOption: return "Right Option"
+        }
+    }
+
     /// Short label shown in the recording HUD key chip.
     var hudLabel: String {
         switch self {
