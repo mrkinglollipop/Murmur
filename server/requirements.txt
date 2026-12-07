@@ -1,0 +1,5 @@
+fastapi~=0.115
+uvicorn~=0.30
+python-multipart~=0.0.9
+mlx-audio @ git+https://github.com/Blaizzy/mlx-audio.git@41fef3e98702bf59c75f2994a6227afdffefa62d
+mlx-metal==0.32.5

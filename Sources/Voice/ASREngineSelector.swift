@@ -50,6 +50,14 @@ final class ASREngineSelector {
     /// `SettingsStore` from the persisted Local/Cloud toggle.
     var cloudModel: CloudModel?
 
+    /// Non-nil routes local-path transcription to the user's Murmur server
+    /// (see `server/README.md`). Cloud mode, when selected, still takes
+    /// precedence. Pushed by `SettingsStore`.
+    var selfHostedConfig: SelfHostedConfig?
+
+    /// When true, a failed server request is retried on the local model.
+    var selfHostedFallbackToLocal = true
+
     /// Resolves the stored API key for a given cloud provider. Wired by
     /// `SettingsStore` to `KeychainStore.key(for:)`. If this returns nil or
     /// empty for the selected provider, `transcribeAndLog` falls back to the
@@ -303,6 +311,19 @@ final class ASREngineSelector {
     /// Refreshes WhisperKit language on cache hit so a Settings language
     /// change applies without rebuilding the CoreML engine.
     func makeEngine() -> any ASREngine {
+        if let config = selfHostedConfig {
+            return SelfHostedEngine(
+                config: config,
+                language: selectedLanguage,
+                removeFillers: removeFillerWordsEnabled,
+                fallback: selfHostedFallbackToLocal ? { [unowned self] in self.localEngine() } : nil
+            )
+        }
+        return localEngine()
+    }
+
+    /// The engine for the selected LOCAL model (cached per model).
+    private func localEngine() -> any ASREngine {
         if let cached = engineCache[selectedModel] {
             if let wk = cached as? WhisperKitEngine {
                 wk.language = selectedLanguage
@@ -431,7 +452,7 @@ final class ASREngineSelector {
     /// for engines that don't need warming. Called once at launch by
     /// `AppDelegate` after settings are applied.
     func prewarmSelectedModelIfLocal() {
-        guard cloudModel == nil else { return }
+        guard cloudModel == nil, selfHostedConfig == nil else { return }
         let engine = makeEngine()
         if let wk = engine as? WhisperKitEngine {
             Task.detached(priority: .utility) { await wk.prewarm() }

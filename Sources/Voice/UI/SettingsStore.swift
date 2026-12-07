@@ -995,7 +995,16 @@ final class SettingsStore: ObservableObject {
     /// The local model is always kept current on the selector — it's the
     /// active engine when cloud mode is off, and the fallback engine when
     /// cloud mode is on but no key is available.
+    /// Re-reads the saved Murmur server connection (address, token, on/off) and
+    /// pushes it onto the selector. Call after onboarding or Settings change it.
+    func applySelfHostedSettings() {
+        asrEngineSelector?.selfHostedConfig = SelfHostedConnection.current(
+            defaults: defaults, readToken: readAPIKey)
+        asrEngineSelector?.selfHostedFallbackToLocal = SelfHostedConnection.fallbackEnabled(defaults)
+    }
+
     private func applyLocalModel() {
+        applySelfHostedSettings()
         asrEngineSelector?.selectedModel = selectedLocalModel
         // Cohere loads on demand; only prewarm when the user opted into
         // keeping it loaded.

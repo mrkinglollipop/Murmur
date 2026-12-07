@@ -28,6 +28,10 @@ enum EngineDisplayName {
             break
         }
 
+        if storedID == "server:cohere" {
+            return "My Mac server"
+        }
+
         if storedID.hasPrefix("cohere:") {
             let name = String(storedID.dropFirst("cohere:".count))
             if let local = LocalModel.allCases.first(where: { $0.cohereModelName == name }) {

@@ -92,6 +92,13 @@ targets:
         # running and quits with Cmd-Q / Dock → Quit, like Wispr. It still
         # installs a menu-bar status item and the floating HUD pill.
         NSMicrophoneUsageDescription: "Murmur uses the microphone to capture audio while you hold the push-to-talk key."
+        NSLocalNetworkUsageDescription: "Murmur connects to your own Murmur server on your local network when you turn on My Mac Server."
+        # Plain http to a Tailscale MagicDNS name (WireGuard already encrypts it).
+        NSAppTransportSecurity:
+          NSExceptionDomains:
+            ts.net:
+              NSIncludesSubdomains: true
+              NSExceptionAllowsInsecureHTTPLoads: true
         NSAccessibilityUsageDescription: "Murmur uses Accessibility to inject transcribed text at your cursor and suppress the emoji picker while the push-to-talk key is held."
         # Sparkle auto-update — public feed on Murmur-updates (source stays private)
         SUFeedURL: "https://github.com/mrkinglollipop/Murmur-updates/releases/download/appcast/appcast.xml"
