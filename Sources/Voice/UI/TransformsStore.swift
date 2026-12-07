@@ -89,6 +89,7 @@ final class TransformsStore: ObservableObject {
                 let backup = StoreRecovery.preserveCopy(of: fileURL)
                 saveFailure.announce(StoreRecovery.message(singular: "transform", plural: "transforms", skipped: lossy.skippedCount, backupName: backup))
                 logger.error("transforms.json: skipped \(lossy.skippedCount) unreadable records")
+                save()
             }
         } catch {
             quarantineCorruptFile(error: error)

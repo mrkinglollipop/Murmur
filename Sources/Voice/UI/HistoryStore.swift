@@ -150,6 +150,9 @@ final class HistoryStore: ObservableObject {
                 let backup = StoreRecovery.preserveCopy(of: fileURL)
                 saveFailure.announce(StoreRecovery.message(singular: "history entry", plural: "history entries", skipped: lossy.skippedCount, backupName: backup))
                 logger.error("history.json: skipped \(lossy.skippedCount) unreadable entries")
+                // Rewrite without the bad records so the next launch is clean
+                // and does not keep making new backup copies.
+                save()
             }
             clearMissingAudioPathsSync()
         } catch {
@@ -180,10 +183,16 @@ final class HistoryStore: ObservableObject {
     }
 
     private func loadUsage() {
-        if let data = try? Data(contentsOf: usageFileURL),
-           let stored = try? JSONDecoder().decode(UsageStats.self, from: data) {
-            usage = stored
-            return
+        if FileManager.default.fileExists(atPath: usageFileURL.path) {
+            if let data = try? Data(contentsOf: usageFileURL),
+               let stored = try? JSONDecoder().decode(UsageStats.self, from: data) {
+                usage = stored
+                return
+            }
+            // Unreadable counters hold lifetime totals the capped history
+            // cannot rebuild: keep a copy before reseeding over them.
+            let backup = StoreRecovery.preserveCopy(of: usageFileURL)
+            saveFailure.announce("Lifetime Insights totals couldn't be read and were rebuilt from recent history. The original file was kept as \(backup ?? "(copy failed)") in the Murmur data folder.")
         }
         // First run with counters (or an unreadable counter file): rebuild
         // from whatever history still holds.
