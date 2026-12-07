@@ -98,6 +98,11 @@ final class HistoryStore: ObservableObject {
     private let protectedPathsLock = NSLock()
     private var protectedPaths: [String] = []
 
+    /// Lifetime counters for Insights. Unlike `entries` these are not capped
+    /// and do not shrink when rows are deleted or roll off.
+    @Published private(set) var usage = UsageStats()
+    private let usageFileURL: URL
+
     /// Cap on retained entries — oldest are dropped past this count.
     private let maxEntries = 1000
 
@@ -111,9 +116,17 @@ final class HistoryStore: ObservableObject {
     /// so writes stay off for the rest of the session.
     private var savesBlocked = false
 
+    /// False when history.json could not be read or was quarantined. Counters
+    /// seeded from the then-empty list must not be persisted, or lifetime
+    /// totals would be fixed at zero.
+    private var historyLoadedCleanly = true
+
     init(fileURL: URL? = nil) {
-        self.fileURL = fileURL ?? HistoryStore.defaultFileURL()
+        let resolved = fileURL ?? HistoryStore.defaultFileURL()
+        self.fileURL = resolved
+        self.usageFileURL = resolved.deletingPathExtension().appendingPathExtension("usage.json")
         load()
+        loadUsage()
     }
 
     // MARK: - Paths
@@ -129,6 +142,7 @@ final class HistoryStore: ObservableObject {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
         guard let data = try? Data(contentsOf: fileURL) else {
             savesBlocked = true
+            historyLoadedCleanly = false
             reportSaveFailure()
             logger.error("history.json exists but is unreadable — saves disabled this session")
             return
@@ -136,7 +150,17 @@ final class HistoryStore: ObservableObject {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         do {
-            entries = try decoder.decode([HistoryEntry].self, from: data)
+            let lossy = try decoder.decode(LossyArray<HistoryEntry>.self, from: data)
+            entries = lossy.elements
+            if lossy.skippedCount > 0 {
+                let backup = StoreRecovery.preserveCopy(of: fileURL)
+                saveFailure.announce(StoreRecovery.message(singular: "history entry", plural: "history entries", skipped: lossy.skippedCount, backupName: backup))
+                logger.error("history.json: skipped \(lossy.skippedCount) unreadable entries")
+                // Rewrite without the bad records so the next launch is clean
+                // and does not keep making new backup copies.
+                // Only rewrite when the original is safely copied aside.
+                if backup != nil { save() } else { savesBlocked = true }
+            }
             clearMissingAudioPathsSync()
         } catch {
             quarantineCorruptFile(error: error)
@@ -153,6 +177,7 @@ final class HistoryStore: ObservableObject {
             }
             try FileManager.default.moveItem(at: fileURL, to: bak)
             logger.error("Quarantined corrupt history.json → \(bak.lastPathComponent): \(decodeError.localizedDescription)")
+            saveFailure.announce("History couldn't be read. The original file was kept as \(bak.lastPathComponent) in the Murmur data folder.")
         } catch {
             // `decodeError` is deliberately named: an unqualified `error` here
             // binds to the move failure and shadows the decode failure, which is
@@ -162,6 +187,41 @@ final class HistoryStore: ObservableObject {
             logger.error("Failed to quarantine corrupt history.json: \(error.localizedDescription); original decode error: \(decodeError.localizedDescription)")
         }
         entries = []
+        historyLoadedCleanly = false
+    }
+
+    private func loadUsage() {
+        if FileManager.default.fileExists(atPath: usageFileURL.path) {
+            if let data = try? Data(contentsOf: usageFileURL),
+               let stored = try? JSONDecoder().decode(UsageStats.self, from: data) {
+                usage = stored
+                return
+            }
+            // Unreadable counters hold lifetime totals the capped history
+            // cannot rebuild: keep a copy before reseeding over them.
+            let backup = StoreRecovery.preserveCopy(of: usageFileURL)
+            saveFailure.announce("Lifetime Insights totals couldn't be read and were rebuilt from recent history. The original file was kept as \(backup ?? "(copy failed)") in the Murmur data folder.")
+        }
+        // First run with counters (or an unreadable counter file): rebuild
+        // from whatever history still holds.
+        usage = UsageStats.seeded(from: entries)
+        saveUsage()
+    }
+
+    private func saveUsage() {
+        // Never create the counter file from an unreadable-history reseed.
+        guard historyLoadedCleanly || FileManager.default.fileExists(atPath: usageFileURL.path) else { return }
+        do {
+            try JSONEncoder().encode(usage).write(to: usageFileURL, options: .atomic)
+        } catch {
+            logger.error("usage stats could not be saved: \(error.localizedDescription)")
+        }
+    }
+
+    private func recordUsage(for entry: HistoryEntry) {
+        guard entry.kind == .dictation, !entry.failed else { return }
+        usage.record(text: entry.text, date: entry.date)
+        saveUsage()
     }
 
     private func reportSaveFailure() {
@@ -244,6 +304,7 @@ final class HistoryStore: ObservableObject {
                 instruction: instruction
             )
             self.entries.insert(entry, at: 0)
+            self.recordUsage(for: entry)
             if self.entries.count > self.maxEntries {
                 let droppedPaths = Set(self.entries.suffix(self.entries.count - self.maxEntries).compactMap(\.audioPath))
                 self.entries.removeLast(self.entries.count - self.maxEntries)
@@ -301,12 +362,16 @@ final class HistoryStore: ObservableObject {
             if entries[idx].failed { entries[idx].engine = engine }
             if let audioPath { entries[idx].audioPath = audioPath }
         } else {
+            let wasFailed = entries[idx].failed
             entries[idx].text = text
             entries[idx].engine = engine
             entries[idx].injected = injected
             entries[idx].failed = false
             entries[idx].savedWithoutInsertion = !injected
             entries[idx].audioPath = audioPath ?? entries[idx].audioPath
+            // A failed row that now has text is a dictation that finally
+            // succeeded; count it once.
+            if wasFailed { recordUsage(for: entries[idx]) }
         }
         save()
     }

@@ -9,12 +9,12 @@ struct InsightsView: View {
     ]
 
     var body: some View {
-        if historyStore.entries.isEmpty {
+        if historyStore.usage.dictations == 0 {
             emptyState
         } else {
             let calendar = Calendar.current
             let today = calendar.startOfDay(for: Date())
-            let dailyWords = wordsByDay
+            let dailyWords = historyStore.usage.wordsByDay(calendar: calendar)
             let totalWords = dailyWords.values.reduce(0, +)
             let cutoff = calendar.date(byAdding: .day, value: -7, to: today) ?? today
             let wordsThisWeek = dailyWords.filter { $0.key >= cutoff }.values.reduce(0, +)
@@ -25,7 +25,7 @@ struct InsightsView: View {
                         MetricCard(label: "Words dictated", value: Self.groupedInteger(totalWords))
                         MetricCard(label: "Words this week", value: Self.groupedInteger(wordsThisWeek))
                         MetricCard(label: "Day streak", value: Self.groupedInteger(streak))
-                        MetricCard(label: "Dictations", value: Self.groupedInteger(historyStore.entries.count))
+                        MetricCard(label: "Dictations", value: Self.groupedInteger(historyStore.usage.dictations))
                         MetricCard(
                             label: "Dictionary fixes",
                             value: Self.groupedInteger(dictionaryStore.entries.reduce(0) { $0 + $1.fixCount })
@@ -39,7 +39,7 @@ struct InsightsView: View {
     }
 
     static func metricsWordCount(_ text: String) -> Int {
-        text.split(whereSeparator: \.isWhitespace).filter { !$0.isEmpty }.count
+        UsageStats.wordCount(text)
     }
 
     static func groupedInteger(_ value: Int, locale: Locale = .current) -> String {
@@ -67,13 +67,6 @@ struct InsightsView: View {
         let sorted = positiveWordCounts.filter { $0 > 0 }.sorted()
         guard let index = sorted.firstIndex(of: words), !sorted.isEmpty else { return 1 }
         return min(4, max(1, Int(ceil(Double(index + 1) * 4 / Double(sorted.count)))))
-    }
-
-    private var wordsByDay: [Date: Int] {
-        let calendar = Calendar.current
-        return historyStore.entries.reduce(into: [:]) { result, entry in
-            result[calendar.startOfDay(for: entry.date), default: 0] += Self.metricsWordCount(entry.text)
-        }
     }
 
     private func streakGrid(wordsByDay: [Date: Int], calendar: Calendar, today: Date) -> some View {

@@ -21,12 +21,18 @@ feature — the palette and Liquid Glass surfaces are tuned for a single look.
 ## Highlights
 
 - **Push-to-talk** — global activation (fn / Globe or Right Option) via a HID-level event tap
-- **Toggle-lock** — double-tap fn for hands-free recording
+- **Toggle-lock** — double-tap the activation key for hands-free recording
 - **Live HUD** — waveform feedback while you hold the key
 - **Local or cloud ASR** — Cohere Transcribe 2 on-device by default (Large with 16 GB or more, Nano below), WhisperKit also available; optional BYO cloud keys (xAI, ElevenLabs, Gemini, Meta Muse)
-- **Cleanup** — optional grammar / filler cleanup (on-device Apple Intelligence or cloud LLM)
+- **Cleanup** — optional grammar / punctuation cleanup (on-device Apple Intelligence or cloud LLM), plus a separate **Remove filler words** toggle that works with every engine
+- **Voice edit** — select text, hold ⇧ with the dictation key, and speak an instruction
+- **Speaker gating** — optional "Focus on my voice" using an enrolled voice profile (experimental)
 - **Dictionary & snippets** — corrections learned from edits; spoken phrase expansion
-- **History & Insights** — searchable dictation log, exports, and usage stats
+- **Transforms** — saved prompts that rewrite text, with an optional auto-run transform
+- **Style** — formality profiles that steer AI cleanup
+- **Scratchpad** — a persistent notes pad inside the app
+- **Clipboard** — encrypted clipboard history you can search
+- **History & Insights** — searchable dictation log with export (the latest 1,000 entries), and lifetime usage stats that keep counting past that cap
 - **Auto-update** — Sparkle updates from the public [Murmur-updates](https://github.com/mrkinglollipop/Murmur-updates) feed
 
 ---
@@ -108,17 +114,18 @@ Grant under **System Settings → Privacy & Security**. Quit and relaunch Murmur
 | distil-whisper large-v3 | WhisperKit | |
 | Whisper base | WhisperKit | Smaller / faster |
 | Parakeet TDT 0.6B v3 | Python sidecar | Requires `pip install parakeet-mlx` |
+| Apple (built in) | macOS SpeechAnalyzer | System-managed speech assets; nothing to download here |
 
-The first Cohere download also sets up a one-time ~150 MB runtime. Setup offers the default and lets you pick another; manage models in **Settings → Local Model**. Model files live under `~/Library/Application Support/Voice/Models/`.
+The first Cohere download also sets up a one-time ~150 MB runtime. Setup offers the default and lets you pick another; manage models in **Settings → Engine → Local Model**. Model files live under `~/Library/Application Support/Voice/Models/`.
 
 ### Cloud (bring your own key)
 
 | Provider | Model | Notes |
 |----------|-------|-------|
-| xAI | Grok Voice Transcribe 2.0 | Optional live WebSocket streaming |
+| xAI | Grok Voice Transcribe 2.0 | Live streaming is a toggle (**Settings → Engine → Cloud Model**) |
 | ElevenLabs | Scribe v2 Realtime | Always streams (batch only as fallback) |
 | Google Gemini | Gemini 3.5 Transcribe | Always streams (batch only as fallback); Preview |
-| Meta | Meta Muse Voice Transcribe | Optional live WebSocket streaming |
+| Meta | Meta Muse Voice Transcribe | Streams live at release |
 
 Keys are stored in the macOS login Keychain. They can migrate with the login-keychain database. Without a key for the selected provider, Murmur falls back to the local engine.
 
@@ -133,7 +140,7 @@ Off by default. When enabled:
 - **Code-aware mode** — preserves identifiers and spoken punctuation
 - **Style profiles** — formality hints appended to the cleanup prompt
 
-Configure under **Settings → Cleanup**.
+Configure under **Settings → Text → Cleanup**. **Remove filler words** (um, uh) lives under **Settings → Text → Dictation text**, is on by default, and applies to every engine without needing AI cleanup.
 
 ---
 
@@ -141,9 +148,10 @@ Configure under **Settings → Cleanup**.
 
 | Location | Contents |
 |----------|----------|
-| `~/Library/Application Support/Voice/` | History, dictionary, snippets, transforms, style, `voice-profile.json`, `scratchpad.json`, `corrections-log.json`, and `blocklist.json` |
+| `~/Library/Application Support/Voice/` | History (plus `history.usage.json`, the lifetime Insights counters), dictionary, snippets, transforms, style, `voice-profile.json`, `scratchpad.json`, `corrections-log.json`, and `blocklist.json` |
 | `~/Library/Application Support/Voice/Recordings/` | Short retained captures for retry |
 | `~/Library/Application Support/Voice/Models/` | WhisperKit cache |
+| `*.corrupt.<timestamp>` next to a data file | A copy kept when Murmur could not read some or all of that file; Murmur shows a notice when it happens |
 | `~/Library/Application Support/Voice/Cohere/` | Cohere runtime (private Python venv) and model weights |
 | Temporary directory | Ephemeral capture files (removed after success) |
 

@@ -83,7 +83,14 @@ final class TransformsStore: ObservableObject {
             return
         }
         do {
-            transforms = try JSONDecoder().decode([Transform].self, from: data)
+            let lossy = try JSONDecoder().decode(LossyArray<Transform>.self, from: data)
+            transforms = lossy.elements
+            if lossy.skippedCount > 0 {
+                let backup = StoreRecovery.preserveCopy(of: fileURL)
+                saveFailure.announce(StoreRecovery.message(singular: "transform", plural: "transforms", skipped: lossy.skippedCount, backupName: backup))
+                logger.error("transforms.json: skipped \(lossy.skippedCount) unreadable records")
+                if backup != nil { save() } else { savesBlocked = true }
+            }
         } catch {
             quarantineCorruptFile(error: error)
         }
@@ -98,6 +105,7 @@ final class TransformsStore: ObservableObject {
             }
             try FileManager.default.moveItem(at: fileURL, to: bak)
             logger.error("Quarantined corrupt transforms.json → \(bak.lastPathComponent): \(error.localizedDescription)")
+            saveFailure.announce("Transforms couldn't be read. The original file was kept as \(bak.lastPathComponent) in the Murmur data folder.")
         } catch {
             savesBlocked = true
             reportSaveFailure()
