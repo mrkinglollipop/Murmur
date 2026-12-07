@@ -27,8 +27,20 @@ enum LocalModel: String, CaseIterable, Identifiable, Codable {
 
     var id: String { rawValue }
 
-    /// Best-first default — the model applied on first launch.
+    /// WhisperKit baseline (integration tests and the engine selector's
+    /// placeholder). The model a new install gets is `recommendedForThisMac`.
     static let `default`: LocalModel = .whisperLargeV3Turbo
+
+    /// Cohere Transcribe 2 is the default local engine: Large on Macs with
+    /// 16 GB of memory or more, Nano below that.
+    static func recommended(physicalMemory: UInt64) -> LocalModel {
+        // 15.5 GiB, so a 16 GB Mac that reports a little under still counts.
+        physicalMemory >= 15_500 * 1_024 * 1_024 ? .cohereTranscribe2 : .cohereTranscribe2Nano
+    }
+
+    static var recommendedForThisMac: LocalModel {
+        recommended(physicalMemory: ProcessInfo.processInfo.physicalMemory)
+    }
 
     var displayName: String {
         switch self {

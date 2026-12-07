@@ -109,7 +109,7 @@ final class SettingsStoreCoverageTests: XCTestCase {
                      "geminiEndSensitivity", "speakerGatingSensitivity"]
         try withStore(Dictionary(uniqueKeysWithValues: names.map { ($0, "retired-value") })) { store, _ in
             XCTAssertEqual(store.activationKeyOption, .fnGlobe)
-            XCTAssertEqual(store.selectedLocalModel, .default)
+            XCTAssertEqual(store.selectedLocalModel, LocalModel.recommendedForThisMac)
             XCTAssertEqual(store.selectedCloudModel, .xaiGrokSTT)
             XCTAssertEqual(store.cleanupBackend, .onDevice)
             XCTAssertEqual(store.elevenLabsCommitStrategy, .manual)

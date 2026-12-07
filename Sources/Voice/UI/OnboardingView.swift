@@ -263,6 +263,11 @@ struct OnboardingView: View {
                             Text(option.title)
                                 .font(Theme.body(12, weight: .semibold))
                                 .foregroundColor(Theme.textPrimary)
+                            if option.isRecommended {
+                                Text("Best for this Mac")
+                                    .font(Theme.body(10, weight: .medium))
+                                    .foregroundColor(Theme.primary)
+                            }
                             Text(sizeLine(for: option))
                                 .font(Theme.body(10.5))
                                 .foregroundColor(Theme.textSecondary)
@@ -279,9 +284,16 @@ struct OnboardingView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("\(option.title), \(option.subtitle), \(sizeLine(for: option))")
+                    .accessibilityLabel("\(option.title), \(option.subtitle), \(sizeLine(for: option))"
+                        + (option.isRecommended ? ", best for this Mac" : ""))
                     .accessibilityAddTraits(on ? [.isSelected] : [])
                 }
+            }
+            if localModel.engineID == .cohere, !modelManager.isDownloaded(localModel) {
+                Text(OnboardingEngineCatalog.cohereRuntimeNote)
+                    .font(Theme.body(10.5))
+                    .foregroundColor(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if case .failed(let message) = modelStatus {
                 Label("Download failed: \(message)", systemImage: "exclamationmark.triangle.fill")
@@ -451,7 +463,7 @@ struct OnboardingView: View {
 
     private var restartNoticeText: String {
         if case .downloading = modelStatus {
-            return "macOS applies Input Monitoring after Murmur restarts. The model download starts over after the restart."
+            return "macOS applies Input Monitoring after Murmur restarts. The model download carries on after the restart."
         }
         return "macOS applies Input Monitoring after Murmur restarts."
     }

@@ -23,6 +23,37 @@ final class OnboardingFlowTests: XCTestCase {
         for option in OnboardingEngineCatalog.localOptions {
             XCTAssertFalse(option.approximateSize.isEmpty, "\(option.model) must say how big the download is")
         }
+        XCTAssertEqual(OnboardingEngineCatalog.localOptions.filter(\.isRecommended).count, 1)
+    }
+
+    func testCohereIsRecommendedBySizeOfMemoryAndWhisperStaysAChoice() {
+        let gib: UInt64 = 1_024 * 1_024 * 1_024
+        XCTAssertEqual(LocalModel.recommended(physicalMemory: 16 * gib), .cohereTranscribe2)
+        XCTAssertEqual(LocalModel.recommended(physicalMemory: 64 * gib), .cohereTranscribe2)
+        XCTAssertEqual(LocalModel.recommended(physicalMemory: 8 * gib), .cohereTranscribe2Nano)
+
+        let big = OnboardingEngineCatalog.localOptions(forPhysicalMemory: 32 * gib)
+        XCTAssertEqual(big.map(\.model), [.cohereTranscribe2, .cohereTranscribe2Nano, .whisperLargeV3Turbo])
+        XCTAssertEqual(big.map(\.isRecommended), [true, false, false])
+
+        let small = OnboardingEngineCatalog.localOptions(forPhysicalMemory: 8 * gib)
+        XCTAssertEqual(small.map(\.model), [.cohereTranscribe2Nano, .cohereTranscribe2, .whisperLargeV3Turbo])
+        XCTAssertEqual(small.map(\.isRecommended), [true, false, false])
+
+        XCTAssertEqual(OnboardingEngineCatalog.recommendedLocalModel, LocalModel.recommendedForThisMac)
+    }
+
+    func testRetiredStoredModelFallsBackToRecommendedCohere() {
+        XCTAssertEqual(
+            SettingsStore.initialLocalModel(
+                storedRawValue: "retired-model", hasStoredCloudSelection: false, hasCloudKey: false,
+                downloadedLocalModel: nil, recommended: .cohereTranscribe2Nano),
+            .cohereTranscribe2Nano)
+        XCTAssertEqual(
+            SettingsStore.initialLocalModel(
+                storedRawValue: nil, hasStoredCloudSelection: true, hasCloudKey: false,
+                downloadedLocalModel: nil, recommended: .cohereTranscribe2),
+            .cohereTranscribe2)
     }
 
     func testServerCardHiddenUntilServerEngineIsWired() {

@@ -41,28 +41,47 @@ struct OnboardingLocalOption: Identifiable, Equatable {
     /// Approximate download size, shown before the download starts. The
     /// real size appears from `ModelManager` once the files are on disk.
     let approximateSize: String
+    var isRecommended = false
 
     var id: String { model.rawValue }
 }
 
-/// What onboarding offers. One place to change when engines change: the
-/// Cohere Transcribe 2 engine points `localOptions` at Nano and Large, and the
+/// What onboarding offers. One place to change when engines change; the
 /// self-hosted server work flips `SelfHostedServerSetup.isEngineAvailable`.
 enum OnboardingEngineCatalog {
-    static let localOptions: [OnboardingLocalOption] = [
-        OnboardingLocalOption(
+    /// Cohere Transcribe 2 first (Large on 16 GB or more, else Nano), then
+    /// the other Cohere size, then Whisper for anyone who prefers it.
+    static func localOptions(forPhysicalMemory physicalMemory: UInt64) -> [OnboardingLocalOption] {
+        let large = OnboardingLocalOption(
+            model: .cohereTranscribe2,
+            title: "Most accurate",
+            subtitle: "Cohere Transcribe 2",
+            approximateSize: "about 2.6 GB"
+        )
+        let nano = OnboardingLocalOption(
+            model: .cohereTranscribe2Nano,
+            title: "Fast",
+            subtitle: "Cohere Transcribe 2 Nano",
+            approximateSize: "about 0.6 GB"
+        )
+        let whisper = OnboardingLocalOption(
             model: .whisperLargeV3Turbo,
-            title: "Accurate",
+            title: "Whisper",
             subtitle: LocalModel.whisperLargeV3Turbo.displayName,
             approximateSize: "about 1.6 GB"
-        ),
-        OnboardingLocalOption(
-            model: .whisperBase,
-            title: "Fast",
-            subtitle: LocalModel.whisperBase.displayName,
-            approximateSize: "about 150 MB"
-        ),
-    ]
+        )
+        var cohere = LocalModel.recommended(physicalMemory: physicalMemory) == .cohereTranscribe2
+            ? [large, nano] : [nano, large]
+        cohere[0].isRecommended = true
+        return cohere + [whisper]
+    }
+
+    static var localOptions: [OnboardingLocalOption] {
+        localOptions(forPhysicalMemory: ProcessInfo.processInfo.physicalMemory)
+    }
+
+    /// One-time runtime the first Cohere download also installs.
+    static let cohereRuntimeNote = "The first Cohere download also sets up a one-time runtime of about 150 MB."
 
     /// The offered options, plus the person's current model when setup is
     /// replayed on a model the list doesn't offer, so pressing Continue
