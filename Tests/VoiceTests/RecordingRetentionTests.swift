@@ -293,3 +293,41 @@ final class RecordingRetentionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: destination), previous)
     }
 }
+
+final class RetentionInFlightAndPunctuationTests: XCTestCase {
+
+    func testInFlightRecordingSurvivesPrune() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("murmur-test-inflight-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let older = dir.appendingPathComponent("voice-old.caf")
+        let newer = dir.appendingPathComponent("voice-new.caf")
+        try Data(count: 100).write(to: older)
+        try Data(count: 100).write(to: newer)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: older.path)
+
+        RecordingRetention.markInFlight(older)
+        RecordingRetention.prune(maxCount: 1, maxBytes: 0, keepPaths: [], in: dir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: older.path), "in-flight take must not be pruned")
+        RecordingRetention.clearInFlight(older)
+        RecordingRetention.prune(maxCount: 1, maxBytes: 0, keepPaths: [], in: dir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: older.path))
+    }
+
+    func testRemoveEveryExclamationPointStaysWords() {
+        XCTAssertEqual(
+            SpokenPunctuation.apply("Remove every exclamation point.", codeAware: false),
+            "Remove every exclamation point."
+        )
+        XCTAssertEqual(
+            SpokenPunctuation.apply("I need one of these, exclamation point.", codeAware: false),
+            "I need one of these!"
+        )
+    }
+
+    func testTimePeriodOfIsNotJoined() {
+        XCTAssertEqual(SpokenPunctuation.apply("the time period of the lease", codeAware: true), "the time period of the lease")
+        XCTAssertEqual(SpokenPunctuation.apply("open conduct dot m d c", codeAware: true), "open conduct.mdc")
+    }
+}

@@ -185,6 +185,17 @@ final class CorrectionWatcher {
                     return Unmanaged.passUnretained(event)
                 }
                 let watcher = Unmanaged<CorrectionWatcher>.fromOpaque(refcon).takeUnretainedValue()
+                // macOS disables a tap that stalls or on user-input floods and
+                // posts this instead of events; without re-enabling it the
+                // watcher would silently stop seeing key presses.
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    DispatchQueue.main.async {
+                        if let tap = watcher.keyTap {
+                            CGEvent.tapEnable(tap: tap, enable: true)
+                        }
+                    }
+                    return Unmanaged.passUnretained(event)
+                }
                 if type == .keyDown {
                     DispatchQueue.main.async {
                         let effects = CorrectionWatcherLogic.noteKeyDown(
@@ -253,6 +264,9 @@ final class CorrectionWatcher {
     ) -> FieldSnapshot? {
         guard let pid = frontmostPID else { return nil }
         let appElement = AXUIElementCreateApplication(pid)
+        // The default AX timeout is ~6 s per call; a hung app would freeze the
+        // main thread for several calls in a row.
+        AXUIElementSetMessagingTimeout(appElement, axTimeoutSeconds)
         var focusedRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(
             appElement,
@@ -261,6 +275,7 @@ final class CorrectionWatcher {
         ) == .success, let focusedRef else { return nil }
         guard CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else { return nil }
         let focused = focusedRef as! AXUIElement
+        AXUIElementSetMessagingTimeout(focused, axTimeoutSeconds)
         guard let value = readValue(of: focused) else { return nil }
 
         var rangeRef: CFTypeRef?
@@ -275,7 +290,11 @@ final class CorrectionWatcher {
         return FieldSnapshot(element: focused, value: value, caretUTF16: caret)
     }
 
+    /// Per-call AX messaging timeout; reads run on the main thread.
+    private static let axTimeoutSeconds: Float = 0.5
+
     private static func readValue(of element: AXUIElement) -> String? {
+        AXUIElementSetMessagingTimeout(element, axTimeoutSeconds)
         var valueRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(
             element,

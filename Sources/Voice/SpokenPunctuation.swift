@@ -16,12 +16,30 @@ enum SpokenPunctuation {
         /// ("type forward slash at the start"), while a short left token is
         /// usually an acronym or path root ("PP forward slash shipped").
         var minLeadingWordLength: Int? = nil
+        /// Lowercased neighbour words that mean the connector is plain English
+        /// ("time period of"), not a code joiner. Match is left unjoined.
+        var rejectLeft: Set<String> = []
+        var rejectRight: Set<String> = []
     }
+
+    private static let proseFunctionWords: Set<String> = [
+        "a", "an", "the", "of", "for", "in", "on", "at", "to", "and", "or", "is", "was",
+        "are", "were", "when", "that", "this", "as", "with", "from", "by", "during",
+        "over", "after", "before", "until", "while", "will", "would", "can", "could",
+    ]
+    private static let periodNouns: Set<String> = [
+        "time", "grace", "trial", "waiting", "probation", "notice", "billing", "reporting",
+        "holding", "cooling", "incubation", "testing", "review", "payment", "ice", "stone",
+        "that", "this", "the", "a", "an", "of", "for", "in", "during", "over", "after",
+        "before", "each", "every", "one", "same", "first", "last", "next", "previous",
+    ]
 
     /// "foo underscore bar" / "src forward slash lib" → joined identifiers.
     private static let wordJoiners: [WordJoiner] = [
         WordJoiner(spokenPattern: #"underscore|under\s+score"#, separator: "_", minWordLength: 1),
-        WordJoiner(spokenPattern: #"dot|period"#, separator: ".", minWordLength: 1),
+        WordJoiner(spokenPattern: #"dot"#, separator: ".", minWordLength: 1),
+        WordJoiner(spokenPattern: #"period"#, separator: ".", minWordLength: 1,
+                   rejectLeft: periodNouns, rejectRight: proseFunctionWords),
         WordJoiner(spokenPattern: #"forward\s+slash"#, separator: "/", minWordLength: 3, minLeadingWordLength: 2),
         WordJoiner(spokenPattern: #"back\s+slash"#, separator: "\\", minWordLength: 3, minLeadingWordLength: 2),
         WordJoiner(spokenPattern: "colon", separator: ":", minWordLength: 2),
@@ -213,7 +231,9 @@ enum SpokenPunctuation {
 
     /// `a` / `an` / `the` immediately before the phrase means naming the mark.
     private static func isPunctuationMention(prefix: String) -> Bool {
-        let pattern = #"\b(a|an|the)\s+\z"#
+        // Articles, quantifiers and verbs that take the mark as an object
+        // ("remove every exclamation point") mean the symbol is being named.
+        let pattern = #"\b(a|an|the|every|each|any|all|no|this|that|these|those|my|your|our|their|another|some|remove|delete|add|insert|use|type)\s+\z"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
             return false
         }
@@ -315,7 +335,7 @@ enum SpokenPunctuation {
         return result
     }
 
-    private static let compiledWordJoiners: [(NSRegularExpression, String)] = {
+    private static let compiledWordJoiners: [(NSRegularExpression, WordJoiner)] = {
         wordJoiners.compactMap { joiner in
             func word(_ minLength: Int) -> String {
                 minLength <= 1 ? #"\w+"# : #"\w{\#(minLength),}"#
@@ -326,7 +346,7 @@ enum SpokenPunctuation {
             guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
                 return nil
             }
-            return (regex, joiner.separator)
+            return (regex, joiner)
         }
     }()
 
@@ -345,18 +365,26 @@ enum SpokenPunctuation {
 
     private static func applyWordJoiners(_ text: String) -> String {
         var result = text
-        for (regex, separator) in compiledWordJoiners {
+        for (regex, joiner) in compiledWordJoiners {
             while true {
                 let range = NSRange(result.startIndex..<result.endIndex, in: result)
-                let template = "$1" + NSRegularExpression.escapedTemplate(for: separator) + "$2"
-                let replaced = regex.stringByReplacingMatches(
-                    in: result,
-                    options: [],
-                    range: range,
-                    withTemplate: template
-                )
-                if replaced == result { break }
-                result = replaced
+                var next = result
+                var changed = false
+                for match in regex.matches(in: result, options: [], range: range).reversed() {
+                    guard match.numberOfRanges >= 3,
+                          let full = Range(match.range, in: next),
+                          let leftRange = Range(match.range(at: 1), in: next),
+                          let rightRange = Range(match.range(at: 2), in: next) else { continue }
+                    let left = String(next[leftRange])
+                    let right = String(next[rightRange])
+                    if joiner.rejectLeft.contains(left.lowercased()) || joiner.rejectRight.contains(right.lowercased()) {
+                        continue
+                    }
+                    next.replaceSubrange(full, with: left + joiner.separator + right)
+                    changed = true
+                }
+                if !changed { break }
+                result = next
             }
         }
         return result
