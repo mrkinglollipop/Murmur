@@ -92,6 +92,21 @@ final class PhraseBoundaryTests: XCTestCase {
         XCTAssertEqual(store.expand("see the seeds"), "SEE the seeds")
     }
 
+    func testSnippetExpansionDoesNotCascade() {
+        let store = SnippetsStore(fileURL: tempFile("snippets-cascade"))
+        store.add(trigger: "sig", expansion: "regards, addr")
+        store.add(trigger: "addr", expansion: "1 Main St")
+        XCTAssertEqual(store.expand("sig"), "regards, addr")
+        XCTAssertEqual(store.expand("addr and sig"), "1 Main St and regards, addr")
+    }
+
+    func testSnippetDuplicateTriggerDetectedCaseInsensitively() {
+        let store = SnippetsStore(fileURL: tempFile("snippets-dup"))
+        store.add(trigger: "My Email", expansion: "a@b.c")
+        XCTAssertTrue(store.hasTrigger("my email "))
+        XCTAssertFalse(store.hasTrigger("my phone"))
+    }
+
     // MARK: - DictionaryStore.correct
 
     func testDictionaryCorrectsPunctuationEdgedVariant() {

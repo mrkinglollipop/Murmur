@@ -141,6 +141,14 @@ final class SnippetsStore: ObservableObject {
 
     // MARK: - CRUD
 
+    /// Whether a snippet already uses this trigger (case-insensitive).
+    func hasTrigger(_ trigger: String) -> Bool {
+        let wanted = trigger.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return snippets.contains {
+            $0.trigger.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wanted
+        }
+    }
+
     func add(trigger: String, expansion: String) {
         let cleanTrigger = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanExpansion = expansion.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -185,22 +193,28 @@ final class SnippetsStore: ObservableObject {
     func expand(_ text: String) -> String {
         guard !snippets.isEmpty else { return text }
 
-        var result = text
         let longestFirst = snippets.sorted { $0.trigger.count > $1.trigger.count }
 
+        // Match every trigger against the ORIGINAL text, longest first, and
+        // keep only non-overlapping matches. Replacing in place would let one
+        // snippet's expansion contain a trigger that a later snippet then
+        // expands again (cascading).
+        var claimed: [(range: NSRange, expansion: String)] = []
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
         for snippet in longestFirst {
             let trigger = snippet.trigger.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trigger.isEmpty else { continue }
             guard let regex = triggerRegexCache[trigger] else { continue }
-            let nsRange = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = regex.stringByReplacingMatches(
-                in: result,
-                options: [],
-                range: nsRange,
-                withTemplate: NSRegularExpression.escapedTemplate(for: snippet.expansion)
-            )
+            for match in regex.matches(in: text, options: [], range: fullRange) {
+                let overlaps = claimed.contains { NSIntersectionRange($0.range, match.range).length > 0 }
+                if !overlaps { claimed.append((match.range, snippet.expansion)) }
+            }
         }
 
-        return result
+        let result = NSMutableString(string: text)
+        for item in claimed.sorted(by: { $0.range.location > $1.range.location }) {
+            result.replaceCharacters(in: item.range, with: item.expansion)
+        }
+        return result as String
     }
 }
