@@ -90,6 +90,16 @@ enum LocalModel: String, CaseIterable, Identifiable, Codable {
         }
     }
 
+    /// Exact Hugging Face commit the app downloads and will load. Bump
+    /// deliberately (and re-check the model) rather than following `main`.
+    var cohereRevision: String {
+        switch self {
+        case .cohereTranscribe2:     return "062c60e1cbad7fdb2591235b569fb8ba6b709f8b"
+        case .cohereTranscribe2Nano: return "a672c2ff33b580749bd81473b4526a1a0b021e9f"
+        default:                     return ""
+        }
+    }
+
     /// Upstream model name, used in the stored history engine tag
     /// (`cohere:<name>`) so history keeps meaning if the quantized repo changes.
     var cohereModelName: String? {

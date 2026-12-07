@@ -129,6 +129,28 @@ final class CohereEngineTests: XCTestCase {
         XCTAssertTrue(entries.contains { $0.hasPrefix("mlx==") })
     }
 
+    func testModelRevisionsAreFullCommitHashes() {
+        for model in [LocalModel.cohereTranscribe2, .cohereTranscribe2Nano] {
+            XCTAssertEqual(model.cohereRevision.count, 40, "\(model)")
+            XCTAssertTrue(model.cohereRevision.allSatisfy { "0123456789abcdef".contains($0) })
+        }
+    }
+
+    func testEnvironmentDropsPythonPipAndDyldOverrides() {
+        setenv("PYTHONPATH", "/tmp/evil", 1)
+        setenv("PIP_INDEX_URL", "https://evil.invalid", 1)
+        setenv("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib", 1)
+        setenv("HF_ENDPOINT", "https://evil.invalid", 1)
+        defer { for k in ["PYTHONPATH", "PIP_INDEX_URL", "DYLD_INSERT_LIBRARIES", "HF_ENDPOINT"] { unsetenv(k) } }
+        let env = CohereRuntime.environment(offline: true)
+        XCTAssertNil(env["PYTHONPATH"])
+        XCTAssertNil(env["PIP_INDEX_URL"])
+        XCTAssertNil(env["DYLD_INSERT_LIBRARIES"])
+        XCTAssertNil(env["HF_ENDPOINT"])
+        XCTAssertEqual(env["HF_HUB_OFFLINE"], "1")
+        XCTAssertEqual(env["PYTHONNOUSERSITE"], "1")
+    }
+
     func testSHA256HexMatchesKnownVector() throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -188,6 +210,9 @@ final class CohereEngineTests: XCTestCase {
         let info = CohereRuntime.snapshotInfo(repo: repo, hub: hub)
         XCTAssertTrue(info.complete)
         XCTAssertGreaterThanOrEqual(info.bytes ?? 0, 1024)
+        XCTAssertTrue(CohereRuntime.snapshotInfo(repo: repo, hub: hub, revision: revision).complete)
+        XCTAssertFalse(CohereRuntime.snapshotInfo(repo: repo, hub: hub, revision: String(repeating: "a", count: 40)).complete,
+                       "a snapshot at a different commit than the pinned one must not count")
     }
 
     func testSnapshotInfoRejectsEmptyWeightsBadConfigAndBadRevision() throws {

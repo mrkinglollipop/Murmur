@@ -19,7 +19,7 @@ Two modes, both driven by the Swift `CohereEngine` / `ModelManager`:
       {"id": 2, "ok": false, "error": "..."}. A {"event": "ready"} line is
       written once the interpreter and mlx-audio imports succeed.
 
-  cohere_worker.py download <repo>
+  cohere_worker.py download <repo> [revision]
       One-shot snapshot download into $HF_HUB_CACHE, printing
       {"progress": 0.0-1.0} lines and a final {"done": true} (or
       {"error": "..."} with a non-zero exit).
@@ -76,7 +76,7 @@ def to_wav(audio_path: Path) -> "tuple[Path, bool]":
     out = Path(tmp)
     try:
         subprocess.run(
-            ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(audio_path), str(out)],
+            ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(audio_path), str(out)],
             check=True,
             capture_output=True,
             text=True,
@@ -206,7 +206,7 @@ def serve() -> None:
 
 # MARK: - Download
 
-def download(repo: str) -> None:
+def download(repo: str, revision: str | None = None) -> None:
     try:
         from huggingface_hub import HfApi, snapshot_download  # type: ignore[import]
         from tqdm.auto import tqdm  # type: ignore[import]
@@ -215,7 +215,7 @@ def download(repo: str) -> None:
         sys.exit(1)
 
     try:
-        info = HfApi().model_info(repo, files_metadata=True)
+        info = HfApi().model_info(repo, revision=revision, files_metadata=True)
         total = sum((s.size or 0) for s in info.siblings)
     except Exception as exc:  # noqa: BLE001
         emit({"error": f"Could not reach Hugging Face for {repo}: {exc}"})
@@ -240,7 +240,19 @@ def download(repo: str) -> None:
 
     try:
         emit({"progress": 0.0})
-        snapshot_download(repo_id=repo, tqdm_class=Progress)
+        snapshot_download(
+            repo_id=repo,
+            revision=revision,
+            # Weights, config and tokenizer only: never executable repo files.
+            allow_patterns=["*.json", "*.safetensors", "*.jinja", "*.model"],
+            tqdm_class=Progress,
+        )
+        if revision:
+            # Offline loads resolve "main" through refs/main; point it at the
+            # pinned commit so the pinned snapshot is what gets loaded.
+            ref = Path(os.environ.get("HF_HUB_CACHE", "")) / ("models--" + repo.replace("/", "--")) / "refs" / "main"
+            ref.parent.mkdir(parents=True, exist_ok=True)
+            ref.write_text(revision)
     except Exception as exc:  # noqa: BLE001
         emit({"error": f"Download failed: {exc}"})
         sys.exit(1)
@@ -257,9 +269,9 @@ def main() -> None:
     if len(sys.argv) >= 2 and sys.argv[1] == "serve":
         serve()
     elif len(sys.argv) >= 3 and sys.argv[1] == "download":
-        download(sys.argv[2])
+        download(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None)
     else:
-        print("Usage: cohere_worker.py serve | download <repo>", file=sys.stderr)
+        print("Usage: cohere_worker.py serve | download <repo> [revision]", file=sys.stderr)
         sys.exit(2)
 
 

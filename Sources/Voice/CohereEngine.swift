@@ -123,15 +123,31 @@ enum CohereRuntime {
         )
     }
 
-    /// Environment shared by the worker and the downloader.
+    /// Environment shared by the installer, the worker and the downloader.
+    /// Built from an allow-list, never inherited wholesale, so `PYTHON*`,
+    /// `PIP_*`, `DYLD_*` or `HF_ENDPOINT` set in the launching environment
+    /// cannot steer code that runs inside Murmur's process tree.
     static func environment(offline: Bool) -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
+        let inherited = ProcessInfo.processInfo.environment
+        var env: [String: String] = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": NSHomeDirectory(),
+            "TMPDIR": NSTemporaryDirectory(),
+            "LANG": "en_US.UTF-8",
+        ]
+        // Proxies and corporate CAs must keep working for the downloads.
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+                    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"] {
+            if let value = inherited[key] { env[key] = value }
+        }
+        env["HF_HOME"] = rootDirectory.appendingPathComponent("hf", isDirectory: true).path
         env["HF_HUB_CACHE"] = hubDirectory.path
         env["HF_HUB_DISABLE_TELEMETRY"] = "1"
         env["TOKENIZERS_PARALLELISM"] = "false"
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONNOUSERSITE"] = "1"
-        if offline { env["HF_HUB_OFFLINE"] = "1" } else { env.removeValue(forKey: "HF_HUB_OFFLINE") }
+        if offline { env["HF_HUB_OFFLINE"] = "1" }
         return env
     }
 
@@ -158,7 +174,7 @@ enum CohereRuntime {
     /// Whether `repo` has a complete snapshot in `hub` (refs/main resolves to a
     /// snapshot whose config, tokenizer and weights are all non-empty regular
     /// files). Returns total on-disk bytes of that repo's cache folder.
-    static func snapshotInfo(repo: String, hub: URL) -> (complete: Bool, bytes: Int64?) {
+    static func snapshotInfo(repo: String, hub: URL, revision expected: String? = nil) -> (complete: Bool, bytes: Int64?) {
         let fm = FileManager.default
         let repoDir = hub.appendingPathComponent(hubFolderName(forRepo: repo), isDirectory: true)
         guard let ref = try? String(contentsOf: repoDir.appendingPathComponent("refs/main"), encoding: .utf8) else {
@@ -168,6 +184,7 @@ enum CohereRuntime {
         guard revision.count == 40, revision.allSatisfy({ "0123456789abcdef".contains($0) }) else {
             return (false, nil)
         }
+        if let expected, expected != revision { return (false, nil) }
         let snapshot = repoDir.appendingPathComponent("snapshots/\(revision)", isDirectory: true)
         for name in ["config.json", "tokenizer.json", "model.safetensors"] {
             // Snapshots symlink into blobs/; resolve so broken links and
@@ -204,7 +221,7 @@ enum CohereRuntime {
     /// True when the runtime AND `model`'s weights are both ready to use.
     static func isReady(_ model: LocalModel) -> (ready: Bool, bytes: Int64?) {
         guard let repo = model.cohereRepoID else { return (false, nil) }
-        let info = snapshotInfo(repo: repo, hub: hubDirectory)
+        let info = snapshotInfo(repo: repo, hub: hubDirectory, revision: model.cohereRevision)
         return (isInstalled && info.complete, info.complete ? info.bytes : nil)
     }
 
@@ -231,6 +248,7 @@ enum CohereRuntime {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootDirectory.path)
         // Keep the runtime out of Time Machine / iCloud-style backups.
         var root = rootDirectory
         var values = URLResourceValues()
@@ -287,7 +305,7 @@ enum CohereRuntime {
         }
         let deps = try await CohereProcess.run(
             executable: venvPython,
-            arguments: ["-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+            arguments: ["-I", "-m", "pip", "--isolated", "install", "--disable-pip-version-check", "--no-input",
                         "--only-binary", ":all:", "--require-hashes", "--no-deps", "-r", lock.path],
             timeout: 1200
         )
@@ -297,7 +315,7 @@ enum CohereRuntime {
         let mlxTar = try await fetchVerified(mlxAudioArchive, into: work, fileName: "mlx-audio.tar.gz")
         let pip = try await CohereProcess.run(
             executable: venvPython,
-            arguments: ["-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+            arguments: ["-I", "-m", "pip", "--isolated", "install", "--disable-pip-version-check", "--no-input",
                         "--no-deps", "--no-build-isolation", mlxTar.path],
             timeout: 600
         )
@@ -307,7 +325,7 @@ enum CohereRuntime {
 
         let check = try await CohereProcess.run(
             executable: venvPython,
-            arguments: ["-c", "import mlx_audio.stt.models.cohere_asr_v2"],
+            arguments: ["-I", "-c", "import mlx_audio.stt.models.cohere_asr_v2"],
             timeout: 120
         )
         guard check.status == 0 else {
@@ -359,7 +377,9 @@ enum CohereRuntime {
     ) async throws {
         guard let repo = model.cohereRepoID else { return }
         guard let script = scriptURL() else { throw CohereError.scriptNotFound }
-        try FileManager.default.createDirectory(at: hubDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: hubDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
 
         let outcome = CohereDownloadOutcome()
         let reader = CohereLineReader { line in
@@ -372,7 +392,7 @@ enum CohereRuntime {
 
         let process = Process()
         process.executableURL = venvPython
-        process.arguments = [script.path, "download", repo]
+        process.arguments = ["-I", script.path, "download", repo, model.cohereRevision]
         process.environment = environment(offline: false)
         let stdout = Pipe()
         let stderr = Pipe()
@@ -573,7 +593,7 @@ enum CohereProcess {
                     let process = Process()
                     process.executableURL = executable
                     process.arguments = arguments
-                    if let environment { process.environment = environment }
+                    process.environment = environment ?? CohereRuntime.environment(offline: false)
                     let out = Pipe()
                     let err = Pipe()
                     process.standardOutput = out
@@ -754,7 +774,7 @@ actor CohereWorker {
 
         let process = Process()
         process.executableURL = CohereRuntime.venvPython
-        process.arguments = [script.path, "serve"]
+        process.arguments = ["-I", script.path, "serve"]
         process.environment = CohereRuntime.environment(offline: true)
         let stdin = Pipe()
         let stdout = Pipe()
