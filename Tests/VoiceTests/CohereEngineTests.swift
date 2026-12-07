@@ -129,6 +129,13 @@ final class CohereEngineTests: XCTestCase {
         XCTAssertTrue(entries.contains { $0.hasPrefix("mlx==") })
     }
 
+    func testModelIsNotKeptWarmByDefault() {
+        VoiceDefaults.shared.removeObject(forKey: CohereWorker.keepLoadedDefaultsKey)
+        XCTAssertFalse(CohereWorker.keepsModelLoaded)
+        XCTAssertLessThanOrEqual(CohereWorker.idleShutdownSeconds, 30)
+        XCTAssertGreaterThan(CohereWorker.keepLoadedIdleSeconds, CohereWorker.idleShutdownSeconds)
+    }
+
     func testModelRevisionsAreFullCommitHashes() {
         for model in [LocalModel.cohereTranscribe2, .cohereTranscribe2Nano] {
             XCTAssertEqual(model.cohereRevision.count, 40, "\(model)")

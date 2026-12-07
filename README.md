@@ -152,7 +152,7 @@ Debug logging (`VOICE_DEBUG=1`) writes to a owner-only temp log. **Transcript te
 
 Pick **Cohere Transcribe 2 Nano (MLX)** or **Cohere Transcribe 2 (MLX)** in **Settings → Local Model** and press Download. The first download also sets up a private runtime under `~/Library/Application Support/Voice/Cohere/`: Murmur downloads its own pinned, checksum-verified copy of Python and `mlx-audio` (about 150 MB of packages on top of the model) and never uses or touches any Python you have installed. It needs Apple Silicon and an internet connection for that first download only.
 
-After that, the model is held in a background worker so only the first dictation after launch pays the load; the worker frees its memory after 15 idle minutes. Murmur's language setting is passed to the model (it auto-detects for languages outside Cohere's 14), and **Remove filler words** switches between Cohere's clean and verbatim transcripts. Deleting a model in Settings removes only that model's weights.
+The model is loaded on demand (a couple of seconds on the first dictation after a pause) and its memory is freed about 20 seconds after you finish dictating, so nothing stays resident. If you prefer instant starts, turn on **Keep model loaded** in Settings → Local Model (off by default); then it is held for up to 15 idle minutes and preloaded at launch. Murmur's language setting is passed to the model (it auto-detects for languages outside Cohere's 14), and **Remove filler words** switches between Cohere's clean and verbatim transcripts. Deleting a model in Settings removes only that model's weights.
 
 ---
 

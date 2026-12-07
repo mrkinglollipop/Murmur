@@ -670,7 +670,13 @@ struct CohereWorkerReply: Decodable, Sendable, Equatable {
 actor CohereWorker {
     static let shared = CohereWorker()
 
-    static let idleShutdownSeconds: TimeInterval = 15 * 60
+    /// Default: free the model right after dictation, with a short grace for
+    /// back-to-back holds. "Keep model loaded" (Settings, off by default)
+    /// keeps it resident for `keepLoadedIdleSeconds`.
+    static let idleShutdownSeconds: TimeInterval = 20
+    static let keepLoadedIdleSeconds: TimeInterval = 15 * 60
+    static let keepLoadedDefaultsKey = "voice.settings.cohereKeepModelLoaded"
+    static var keepsModelLoaded: Bool { VoiceDefaults.shared.bool(forKey: keepLoadedDefaultsKey) }
     static let loadTimeoutSeconds: TimeInterval = 180
     static let transcribeTimeoutSeconds: TimeInterval = 180
 
@@ -731,6 +737,11 @@ actor CohereWorker {
             }
         }
         throw lastError
+    }
+
+    /// Called when the "Keep model loaded" setting changes.
+    func keepLoadedSettingChanged() {
+        if process?.isRunning == true { scheduleIdleShutdown() }
     }
 
     /// Stops the worker only if `model` is the one it holds, so deleting an
@@ -913,7 +924,8 @@ actor CohereWorker {
     private func scheduleIdleShutdown() {
         idleTask?.cancel()
         idleTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(Self.idleShutdownSeconds * 1_000_000_000))
+            let idle = Self.keepsModelLoaded ? Self.keepLoadedIdleSeconds : Self.idleShutdownSeconds
+            try? await Task.sleep(nanoseconds: UInt64(idle * 1_000_000_000))
             guard !Task.isCancelled else { return }
             await self?.idleShutdown()
         }
@@ -981,7 +993,8 @@ final class CohereEngine: ASREngine {
 
     /// Loads the model into the worker ahead of the first dictation.
     func prewarm() async {
-        guard CohereRuntime.isReady(model).ready else { return }
+        // Only for people who opted into keeping the model resident.
+        guard CohereWorker.keepsModelLoaded, CohereRuntime.isReady(model).ready else { return }
         try? await worker.load(model)
     }
 
