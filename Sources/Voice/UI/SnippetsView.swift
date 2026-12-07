@@ -7,6 +7,7 @@ struct SnippetsView: View {
 
     @State private var newTrigger: String = ""
     @State private var newExpansion: String = ""
+    @State private var addError: String?
     @State private var searchText: String = ""
     @State private var editingID: UUID?
     @State private var editTrigger: String = ""
@@ -70,7 +71,8 @@ struct SnippetsView: View {
                 .murmurGlassCard()
 
             HStack(spacing: 8) {
-                TextField("Expands to…", text: $newExpansion)
+                TextField("Expands to…", text: $newExpansion, axis: .vertical)
+                    .lineLimit(1...4)
                     .textFieldStyle(.plain)
                     .font(Theme.body(13))
                     .padding(.horizontal, 12)
@@ -87,6 +89,12 @@ struct SnippetsView: View {
                         newExpansion.trimmingCharacters(in: .whitespaces).isEmpty
                     )
             }
+
+            if let addError {
+                Text(addError)
+                    .font(Theme.body(11))
+                    .foregroundColor(Theme.amberText)
+            }
         }
         .padding(14)
     }
@@ -95,6 +103,11 @@ struct SnippetsView: View {
         let trigger = newTrigger.trimmingCharacters(in: .whitespaces)
         let expansion = newExpansion.trimmingCharacters(in: .whitespaces)
         guard !trigger.isEmpty, !expansion.isEmpty else { return }
+        guard !store.hasTrigger(trigger) else {
+            addError = "A snippet with that trigger already exists."
+            return
+        }
+        addError = nil
         store.add(trigger: trigger, expansion: expansion)
         newTrigger = ""
         newExpansion = ""
@@ -248,6 +261,7 @@ struct SnippetsView: View {
     }
 
     private func cancelEdit() {
+        addError = nil
         editingID = nil
         focusedEditID = nil
     }
@@ -261,6 +275,11 @@ struct SnippetsView: View {
         var updated = snippet
         updated.trigger = trigger
         updated.expansion = expansion
+        guard !store.triggerChangedToDuplicate(updated) else {
+            addError = "Another snippet already uses that trigger."
+            return
+        }
+        addError = nil
         store.update(updated)
         editingID = nil
         focusedEditID = nil

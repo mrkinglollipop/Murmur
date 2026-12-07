@@ -92,6 +92,33 @@ final class PhraseBoundaryTests: XCTestCase {
         XCTAssertEqual(store.expand("see the seeds"), "SEE the seeds")
     }
 
+    func testSnippetExpansionDoesNotCascade() {
+        let store = SnippetsStore(fileURL: tempFile("snippets-cascade"))
+        store.add(trigger: "sig", expansion: "regards, addr")
+        store.add(trigger: "addr", expansion: "1 Main St")
+        XCTAssertEqual(store.expand("sig"), "regards, addr")
+        XCTAssertEqual(store.expand("addr and sig"), "1 Main St and regards, addr")
+    }
+
+    func testSnippetDuplicateTriggerDetectedCaseInsensitively() {
+        let store = SnippetsStore(fileURL: tempFile("snippets-dup"))
+        store.add(trigger: "My Email", expansion: "a@b.c")
+        XCTAssertTrue(store.hasTrigger("my email "))
+        XCTAssertFalse(store.hasTrigger("my phone"))
+    }
+
+    func testSnippetStoreRejectsDuplicateOnAddAndUpdate() throws {
+        let store = SnippetsStore(fileURL: tempFile("snippets-dup2"))
+        store.add(trigger: "one", expansion: "1")
+        store.add(trigger: "ONE", expansion: "dup")
+        XCTAssertEqual(store.snippets.count, 1)
+        store.add(trigger: "two", expansion: "2")
+        var second = try XCTUnwrap(store.snippets.last)
+        second.trigger = "One"
+        store.update(second)
+        XCTAssertEqual(store.snippets.last?.trigger, "two")
+    }
+
     // MARK: - DictionaryStore.correct
 
     func testDictionaryCorrectsPunctuationEdgedVariant() {
