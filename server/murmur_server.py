@@ -21,11 +21,16 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 MODEL_REPO = os.environ.get("MURMUR_MODEL", "mlx-community/cohere-transcribe-2.0-8bit")
 TOKEN = os.environ.get("MURMUR_TOKEN", "")
+# Memory policy: the model is loaded on the first request and freed this many
+# seconds after the last one. MURMUR_KEEP_WARM=1 keeps it resident instead.
+KEEP_WARM = os.environ.get("MURMUR_KEEP_WARM", "0") == "1"
+IDLE_UNLOAD_SECONDS = float(os.environ.get("MURMUR_IDLE_UNLOAD_SECONDS", "20"))
 MAX_BYTES = int(os.environ.get("MURMUR_MAX_BYTES", str(50 * 1024 * 1024)))
 
 app = FastAPI(title="Murmur server")
 bearer = HTTPBearer(auto_error=False)
 _model = None
+_last_used = 0.0
 _lock = asyncio.Lock()  # greedy decoding, no batching: one transcription at a time
 
 
@@ -44,14 +49,41 @@ def check_auth(cred: HTTPAuthorizationCredentials | None = Depends(bearer)):
         raise HTTPException(status_code=401, detail="invalid token")
 
 
+def _unload():
+    """Drop the model and give the Metal buffers back to the OS."""
+    global _model
+    _model = None
+    import gc
+    gc.collect()
+    try:
+        import mlx.core as mx
+        mx.clear_cache()
+    except Exception:
+        pass
+
+
+async def _reaper():
+    while True:
+        await asyncio.sleep(max(1.0, IDLE_UNLOAD_SECONDS / 4))
+        if _model is not None and not _lock.locked() \
+                and time.time() - _last_used > IDLE_UNLOAD_SECONDS:
+            async with _lock:
+                if time.time() - _last_used > IDLE_UNLOAD_SECONDS:
+                    _unload()
+
+
 @app.on_event("startup")
-async def warm():
-    await asyncio.get_running_loop().run_in_executor(None, _load)
+async def startup():
+    if KEEP_WARM:
+        await asyncio.get_running_loop().run_in_executor(None, _load)
+    else:
+        asyncio.create_task(_reaper())
 
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "model": MODEL_REPO, "auth": bool(TOKEN)}
+    return {"ok": True, "model": MODEL_REPO, "auth": bool(TOKEN), "loaded": _model is not None,
+            "keep_warm": KEEP_WARM}
 
 
 def _to_wav16k(src: str, dst: str) -> str:
@@ -91,8 +123,12 @@ async def transcriptions(
             raise HTTPException(status_code=415, detail=f"could not decode audio: {e}")
         t0 = time.time()
         async with _lock:
-            text = await asyncio.get_running_loop().run_in_executor(
-                None, _transcribe, wav, language or "auto", transcript_mode)
+            try:
+                text = await asyncio.get_running_loop().run_in_executor(
+                    None, _transcribe, wav, language or "auto", transcript_mode)
+            finally:
+                global _last_used
+                _last_used = time.time()
     return {"text": text, "duration_ms": int((time.time() - t0) * 1000)}
 
 

@@ -2,9 +2,9 @@
 # One-command setup for the Murmur server on an Apple Silicon Mac (macOS 14+).
 # Usage: bash install.sh [--model <hf-repo>] [--host <ip>] [--port <n>]
 set -euo pipefail
-MODEL="mlx-community/cohere-transcribe-2.0-8bit"; HOST="0.0.0.0"; PORT=8790
+MODEL="mlx-community/cohere-transcribe-2.0-8bit"; HOST="0.0.0.0"; PORT=8790; KEEP=0
 while [ $# -gt 0 ]; do case "$1" in
-  --model) MODEL="$2"; shift 2;; --host) HOST="$2"; shift 2;; --port) PORT="$2"; shift 2;;
+  --model) MODEL="$2"; shift 2;; --host) HOST="$2"; shift 2;; --port) PORT="$2"; shift 2;; --keep-warm) KEEP=1; shift;;
   *) echo "unknown arg $1"; exit 2;; esac; done
 [ "$(uname -m)" = arm64 ] || { echo "Apple Silicon required"; exit 1; }
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -24,7 +24,7 @@ cat > "$PLIST" <<PL
 <key>ProgramArguments</key><array><string>$DIR/venv/bin/python</string><string>$DIR/murmur_server.py</string></array>
 <key>EnvironmentVariables</key><dict>
 <key>MURMUR_MODEL</key><string>$MODEL</string><key>MURMUR_HOST</key><string>$HOST</string>
-<key>MURMUR_PORT</key><string>$PORT</string><key>MURMUR_TOKEN</key><string>$TOKEN</string></dict>
+<key>MURMUR_PORT</key><string>$PORT</string><key>MURMUR_KEEP_WARM</key><string>$KEEP</string><key>MURMUR_TOKEN</key><string>$TOKEN</string></dict>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 <key>StandardOutPath</key><string>$DIR/server.log</string><key>StandardErrorPath</key><string>$DIR/server.log</string>
 </dict></plist>

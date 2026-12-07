@@ -21,6 +21,11 @@ Re-running it updates in place and keeps your token.
 ## Connect Murmur
 Settings -> Server: enter the address and token, then Test.
 
+## Memory
+By default the model loads on the first request (a couple of seconds) and is
+freed 20 s after the last one, so an idle server uses almost no RAM. Pass
+`--keep-warm` to install.sh to keep it loaded for instant responses.
+
 ## Security
 The server requires the bearer token on every transcription request. It speaks
 plain HTTP: keep it on your LAN, or put it behind Tailscale or a reverse proxy
