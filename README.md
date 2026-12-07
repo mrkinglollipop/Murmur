@@ -102,7 +102,7 @@ Grant under **System Settings → Privacy & Security**. Quit and relaunch Murmur
 | Whisper large-v3 | WhisperKit | |
 | distil-whisper large-v3 | WhisperKit | |
 | Whisper base | WhisperKit | Smaller / faster |
-| Cohere Transcribe 2 Nano (MLX) | Python worker (`mlx-audio`) | 450M, 14 languages; one-time runtime setup, then ~0.6 GB download |
+| Cohere Transcribe 2 Nano (MLX) | Python worker (`mlx-audio`) | 450M, 14 languages; ~0.6 GB plus one-time runtime setup |
 | Cohere Transcribe 2 (MLX) | Python worker (`mlx-audio`) | 2B, 14 languages; ~2.6 GB download |
 | Parakeet TDT 0.6B v3 | Python sidecar | Requires `pip install parakeet-mlx` |
 
@@ -150,10 +150,7 @@ Debug logging (`VOICE_DEBUG=1`) writes to a owner-only temp log. **Transcript te
 
 ## Cohere Transcribe 2 (optional local engine)
 
-Pick **Cohere Transcribe 2 Nano (MLX)** or **Cohere Transcribe 2 (MLX)** in **Settings → Local Model** and press Download. The first download also sets up a private Python environment under `~/Library/Application Support/Voice/Cohere/` (it never touches your own Python packages), so it needs:
-
-- Apple Silicon and **Python 3.10 or newer** (`brew install python`; the macOS system Python is too old)
-- `git` on the PATH (`xcode-select --install`), because the pinned `mlx-audio` build that supports Cohere Transcribe 2 is installed from GitHub until it reaches PyPI
+Pick **Cohere Transcribe 2 Nano (MLX)** or **Cohere Transcribe 2 (MLX)** in **Settings → Local Model** and press Download. The first download also sets up a private runtime under `~/Library/Application Support/Voice/Cohere/`: Murmur downloads its own pinned, checksum-verified copy of Python and `mlx-audio` (about 150 MB of packages on top of the model) and never uses or touches any Python you have installed. It needs Apple Silicon and an internet connection for that first download only.
 
 After that, the model is held in a background worker so only the first dictation after launch pays the load; the worker frees its memory after 15 idle minutes. Murmur's language setting is passed to the model (it auto-detects for languages outside Cohere's 14), and **Remove filler words** switches between Cohere's clean and verbatim transcripts. Deleting a model in Settings removes only that model's weights.
 

@@ -98,37 +98,58 @@ final class CohereEngineTests: XCTestCase {
         }
     }
 
-    // MARK: - Python discovery
+    // MARK: - Pinned runtime downloads
 
-    func testPythonVersionParsing() {
-        XCTAssertEqual(CohereRuntime.parsePythonVersion("3.12")?.minor, 12)
-        XCTAssertEqual(CohereRuntime.parsePythonVersion("Python 3.11.9\n")?.minor, 11)
-        XCTAssertEqual(CohereRuntime.parsePythonVersion("3.9")?.major, 3)
-        XCTAssertNil(CohereRuntime.parsePythonVersion("garbage"))
-        XCTAssertNil(CohereRuntime.parsePythonVersion(""))
-    }
-
-    func testSupportedPythonFloorIs310() {
-        XCTAssertFalse(CohereRuntime.isSupportedPython(major: 3, minor: 9))
-        XCTAssertTrue(CohereRuntime.isSupportedPython(major: 3, minor: 10))
-        XCTAssertTrue(CohereRuntime.isSupportedPython(major: 3, minor: 13))
-        XCTAssertTrue(CohereRuntime.isSupportedPython(major: 4, minor: 0))
-        XCTAssertFalse(CohereRuntime.isSupportedPython(major: 2, minor: 7))
-    }
-
-    func testPythonCandidatesPreferNewestHomebrewAndEndWithSystem() {
-        let home = URL(fileURLWithPath: "/Users/test")
-        let candidates = CohereRuntime.pythonCandidates(home: home)
-        XCTAssertEqual(candidates.first, "/opt/homebrew/bin/python3.14")
-        XCTAssertTrue(candidates.contains("/Users/test/.pyenv/shims/python3"))
-        XCTAssertEqual(candidates.last, "/usr/bin/python3")
-        XCTAssertEqual(Set(candidates).count, candidates.count)
-    }
-
-    func testPinnedRequirementIsAnImmutableCommit() {
+    func testPinsAreWellFormed() {
+        let hex = Set("0123456789abcdef")
+        for pin in [CohereRuntime.pythonArchive, CohereRuntime.mlxAudioArchive] {
+            XCTAssertEqual(pin.sha256.count, 64, pin.name)
+            XCTAssertTrue(pin.sha256.allSatisfy { hex.contains($0) }, "\(pin.name) checksum must be lower-case hex")
+            XCTAssertEqual(pin.url.scheme, "https", pin.name)
+        }
         XCTAssertEqual(CohereRuntime.mlxAudioCommit.count, 40)
-        XCTAssertTrue(CohereRuntime.mlxAudioCommit.allSatisfy { "0123456789abcdef".contains($0) })
-        XCTAssertTrue(CohereRuntime.pipRequirement.hasSuffix("@\(CohereRuntime.mlxAudioCommit)"))
+        XCTAssertTrue(CohereRuntime.mlxAudioCommit.allSatisfy { hex.contains($0) })
+        XCTAssertTrue(CohereRuntime.mlxAudioArchive.url.absoluteString.hasSuffix(CohereRuntime.mlxAudioCommit))
+        XCTAssertTrue(CohereRuntime.pythonArchive.url.absoluteString.contains("aarch64-apple-darwin"))
+        XCTAssertTrue(CohereRuntime.installMarkerVersion.contains(CohereRuntime.pythonBuildTag))
+    }
+
+    func testSHA256HexMatchesKnownVector() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("abc.txt")
+        try "abc".write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertEqual(
+            try CohereRuntime.sha256Hex(of: file),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+    }
+
+    func testFetchVerifiedAcceptsMatchingAndRejectsTamperedFiles() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("payload.tar.gz")
+        try "abc".write(to: source, atomically: true, encoding: .utf8)
+        let work = directory.appendingPathComponent("work", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+
+        let good = PinnedDownload(
+            name: "payload",
+            url: source,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+        let fetched = try await CohereRuntime.fetchVerified(good, into: work)
+        XCTAssertEqual(try String(contentsOf: fetched, encoding: .utf8), "abc")
+
+        let bad = PinnedDownload(name: "payload", url: source, sha256: String(repeating: "0", count: 64))
+        do {
+            _ = try await CohereRuntime.fetchVerified(bad, into: work, fileName: "other.tar.gz")
+            XCTFail("expected a checksum mismatch")
+        } catch let error as CohereError {
+            XCTAssertEqual(error, .checksumMismatch("payload"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: work.appendingPathComponent("other.tar.gz").path),
+                       "a file that fails verification must not be kept")
     }
 
     // MARK: - HF cache validation

@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Darwin
 import Foundation
 import os.log
@@ -6,8 +7,8 @@ import os.log
 // MARK: - Errors
 
 enum CohereError: Error, LocalizedError, Equatable {
-    case pythonNotFound
     case runtimeInstallFailed(String)
+    case checksumMismatch(String)
     case runtimeNotInstalled
     case modelNotDownloaded(String)
     case scriptNotFound
@@ -18,10 +19,10 @@ enum CohereError: Error, LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .pythonNotFound:
-            return "Cohere Transcribe needs Python 3.10 or newer. Install it with `brew install python`, then press Download again."
         case .runtimeInstallFailed(let detail):
             return "Setting up the Cohere runtime failed: \(detail)"
+        case .checksumMismatch(let name):
+            return "The downloaded \(name) did not match its expected checksum, so it was discarded. Check your connection and press Download again."
         case .runtimeNotInstalled:
             return "The Cohere runtime is not installed yet. Open Settings → Models and press Download for the Cohere model."
         case .modelNotDownloaded(let name):
@@ -40,7 +41,14 @@ enum CohereError: Error, LocalizedError, Equatable {
     }
 }
 
-// MARK: - Runtime (private venv + paths)
+/// A file Murmur downloads at runtime, pinned to a URL and SHA-256.
+struct PinnedDownload: Equatable {
+    let name: String
+    let url: URL
+    let sha256: String
+}
+
+// MARK: - Runtime (private Python + venv + paths)
 
 /// Everything Murmur needs on disk to run Cohere Transcribe 2 through MLX:
 /// a private Python venv containing a pinned `mlx-audio`, plus an isolated
@@ -48,23 +56,44 @@ enum CohereError: Error, LocalizedError, Equatable {
 /// own Python packages or `~/.cache/huggingface`.
 enum CohereRuntime {
 
-    /// `mlx-audio` commit that contains the `cohere_asr_v2` model
-    /// (Blaizzy/mlx-audio PR #1281, merged 2026-12-07). Pinned — not a branch —
-    /// so a bad upstream push can never break dictation. PyPI releases do not
-    /// include Cohere Transcribe 2 yet; once one does, swap this for a version
-    /// pin and bump `installMarkerVersion`.
-    static let mlxAudioCommit = "41fef3e98702bf59c75f2994a6227afdffefa62d"
-    static let pipRequirement = "mlx-audio @ git+https://github.com/Blaizzy/mlx-audio.git@\(mlxAudioCommit)"
-    /// Bump when the pinned requirement changes so existing venvs reinstall.
-    static let installMarkerVersion = mlxAudioCommit
+    // MARK: Pinned downloads
+    //
+    // Everything Murmur fetches to build the runtime is pinned to an exact URL
+    // AND a SHA-256 that is verified before the file is used, so a moved tag,
+    // a tampered mirror or a truncated download can never become code that runs.
 
-    static let minimumPython = (major: 3, minor: 10)
+    /// Self-contained CPython (python-build-standalone, Apple Silicon). Murmur
+    /// never relies on, or touches, any Python the user has installed.
+    static let pythonArchive = PinnedDownload(
+        name: "Python \(pythonVersion)",
+        url: URL(string: "https://github.com/astral-sh/python-build-standalone/releases/download/\(pythonBuildTag)/cpython-\(pythonVersion)+\(pythonBuildTag)-aarch64-apple-darwin-install_only_stripped.tar.gz")!,
+        sha256: "36a3944fac60849b70a557f7b3ae6bbe71ffd8776a903b836e9517067de83f65"
+    )
+    static let pythonVersion = "3.12.16"
+    static let pythonBuildTag = "20261201"
+
+    /// `mlx-audio` source at the commit that contains `cohere_asr_v2`
+    /// (Blaizzy/mlx-audio PR #1281, merged 2026-12-07). Installed from this
+    /// archive, not from git, so the machine needs no git/Xcode tools. PyPI
+    /// releases do not include Cohere Transcribe 2 yet; once one does, swap
+    /// this for a pinned version and bump `installMarkerVersion`.
+    static let mlxAudioCommit = "41fef3e98702bf59c75f2994a6227afdffefa62d"
+    static let mlxAudioArchive = PinnedDownload(
+        name: "mlx-audio",
+        url: URL(string: "https://codeload.github.com/Blaizzy/mlx-audio/tar.gz/\(mlxAudioCommit)")!,
+        sha256: "925260fa54a5a740d191e30732d27d5e485fd5106657170629b3ff4981c704d0"
+    )
+
+    /// Bump when any pin changes so existing runtimes are rebuilt.
+    static var installMarkerVersion: String { "\(pythonVersion)-\(pythonBuildTag)-\(mlxAudioCommit.prefix(12))" }
 
     // MARK: Paths
 
     static var rootDirectory: URL {
         VoicePaths.applicationSupportVoiceDirectory.appendingPathComponent("Cohere", isDirectory: true)
     }
+    static var pythonDirectory: URL { rootDirectory.appendingPathComponent("python", isDirectory: true) }
+    static var basePython: URL { pythonDirectory.appendingPathComponent("bin/python3") }
     static var venvDirectory: URL { rootDirectory.appendingPathComponent("venv", isDirectory: true) }
     static var venvPython: URL { venvDirectory.appendingPathComponent("bin/python3") }
     static var hubDirectory: URL { rootDirectory.appendingPathComponent("hub", isDirectory: true) }
@@ -108,35 +137,17 @@ enum CohereRuntime {
 
     // MARK: Pure helpers (unit-tested)
 
-    /// Parses `3.12.4`, `Python 3.12.4` or `(3, 12)` style interpreter output.
-    static func parsePythonVersion(_ output: String) -> (major: Int, minor: Int)? {
-        let digits = output.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "Python", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = digits.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
-        guard parts.count >= 2 else { return nil }
-        return (parts[0], parts[1])
-    }
-
-    static func isSupportedPython(major: Int, minor: Int) -> Bool {
-        major > minimumPython.major || (major == minimumPython.major && minor >= minimumPython.minor)
-    }
-
-    /// Interpreters probed (in order) when creating the venv. The system
-    /// `/usr/bin/python3` is last: it is 3.9 on current macOS and is rejected
-    /// by the version check, but is kept in case a future OS ships newer.
-    static func pythonCandidates(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [String] {
-        var paths: [String] = []
-        for prefix in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            for minor in [14, 13, 12, 11, 10] {
-                paths.append("\(prefix)/python3.\(minor)")
-            }
-            paths.append("\(prefix)/python3")
+    /// Lower-case hex SHA-256 of a file, streamed so large archives never sit in memory.
+    static func sha256Hex(of file: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = try handle.read(upToCount: 1 << 20) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
         }
-        paths.append(home.appendingPathComponent(".pyenv/shims/python3").path)
-        paths.append(home.appendingPathComponent(".local/bin/python3").path)
-        paths.append("/usr/bin/python3")
-        return paths
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// `models--<org>--<name>` folder name Hugging Face uses in its hub cache.
@@ -220,23 +231,47 @@ enum CohereRuntime {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        // Keep model weights out of Time Machine / iCloud-style backups.
+        // Keep the runtime out of Time Machine / iCloud-style backups.
         var root = rootDirectory
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? root.setResourceValues(values)
 
-        let python = try await findPython()
+        // Rebuild from scratch: partial or older runtimes are never reused.
+        try? fm.removeItem(at: pythonDirectory)
         try? fm.removeItem(at: venvDirectory)
-        // A stale marker from an older pin must not survive a rebuilt venv.
         if let stale = try? fm.contentsOfDirectory(atPath: rootDirectory.path) {
             for name in stale where name.hasPrefix(".installed-") {
                 try? fm.removeItem(at: rootDirectory.appendingPathComponent(name))
             }
         }
 
+        let work = fm.temporaryDirectory.appendingPathComponent("murmur-cohere-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: work) }
+
+        // 1. Standalone Python (verified, then unpacked to Cohere/python).
+        let pythonTar = try await fetchVerified(pythonArchive, into: work)
+        let unpack = work.appendingPathComponent("python-unpacked", isDirectory: true)
+        try fm.createDirectory(at: unpack, withIntermediateDirectories: true)
+        let tar = try await CohereProcess.run(
+            executable: URL(fileURLWithPath: "/usr/bin/tar"),
+            arguments: ["-xzf", pythonTar.path, "-C", unpack.path],
+            timeout: 300
+        )
+        guard tar.status == 0 else {
+            throw CohereError.runtimeInstallFailed("could not unpack Python (\(tar.errorTail))")
+        }
+        // install_only archives contain a single top-level `python/` directory.
+        let unpackedPython = unpack.appendingPathComponent("python", isDirectory: true)
+        guard fm.isExecutableFile(atPath: unpackedPython.appendingPathComponent("bin/python3").path) else {
+            throw CohereError.runtimeInstallFailed("the Python archive had an unexpected layout")
+        }
+        try fm.moveItem(at: unpackedPython, to: pythonDirectory)
+
+        // 2. Private venv on that Python.
         let venv = try await CohereProcess.run(
-            executable: python,
+            executable: basePython,
             arguments: ["-m", "venv", venvDirectory.path],
             timeout: 120
         )
@@ -244,16 +279,15 @@ enum CohereRuntime {
             throw CohereError.runtimeInstallFailed("could not create a Python environment (\(venv.errorTail))")
         }
 
+        // 3. mlx-audio from the verified source archive (no git needed).
+        let mlxTar = try await fetchVerified(mlxAudioArchive, into: work, fileName: "mlx-audio.tar.gz")
         let pip = try await CohereProcess.run(
             executable: venvPython,
-            arguments: ["-m", "pip", "install", "--disable-pip-version-check", "--no-input", pipRequirement],
+            arguments: ["-m", "pip", "install", "--disable-pip-version-check", "--no-input", mlxTar.path],
             timeout: 1200
         )
         guard pip.status == 0 else {
-            let hint = pip.errorTail.contains("git")
-                ? " Make sure git is available (run `xcode-select --install`)."
-                : ""
-            throw CohereError.runtimeInstallFailed("pip install failed (\(pip.errorTail)).\(hint)")
+            throw CohereError.runtimeInstallFailed("pip install failed (\(pip.errorTail))")
         }
 
         let check = try await CohereProcess.run(
@@ -265,25 +299,39 @@ enum CohereRuntime {
             throw CohereError.runtimeInstallFailed("installed mlx-audio does not include Cohere Transcribe 2 (\(check.errorTail))")
         }
 
-        guard fm.createFile(atPath: installMarker.path, contents: Data(pipRequirement.utf8)) else {
+        guard fm.createFile(atPath: installMarker.path, contents: Data(installMarkerVersion.utf8)) else {
             throw CohereError.runtimeInstallFailed("could not write the install marker")
         }
     }
 
-    private static func findPython() async throws -> URL {
-        let fm = FileManager.default
-        for path in pythonCandidates() where fm.isExecutableFile(atPath: path) {
-            let url = URL(fileURLWithPath: path)
-            guard let result = try? await CohereProcess.run(
-                executable: url,
-                arguments: ["-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
-                timeout: 15
-            ), result.status == 0,
-               let version = parsePythonVersion(result.stdout),
-               isSupportedPython(major: version.major, minor: version.minor) else { continue }
-            return url
+    /// Downloads `pin` into `directory` and returns it only if its SHA-256
+    /// matches; a mismatch deletes the file and throws.
+    static func fetchVerified(
+        _ pin: PinnedDownload,
+        into directory: URL,
+        fileName: String? = nil,
+        session: URLSession = .shared
+    ) async throws -> URL {
+        let destination = directory.appendingPathComponent(fileName ?? pin.url.lastPathComponent)
+        let temp: URL
+        let response: URLResponse
+        do {
+            (temp, response) = try await session.download(from: pin.url)
+        } catch {
+            throw CohereError.runtimeInstallFailed("could not download \(pin.name): \(error.localizedDescription)")
         }
-        throw CohereError.pythonNotFound
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            try? FileManager.default.removeItem(at: temp)
+            throw CohereError.runtimeInstallFailed("downloading \(pin.name) returned HTTP \(http.statusCode)")
+        }
+        let actual = try sha256Hex(of: temp)
+        guard actual == pin.sha256 else {
+            try? FileManager.default.removeItem(at: temp)
+            throw CohereError.checksumMismatch(pin.name)
+        }
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.moveItem(at: temp, to: destination)
+        return destination
     }
 
     // MARK: Download
