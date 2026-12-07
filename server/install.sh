@@ -46,6 +46,6 @@ done
 launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || { echo "launchd could not start the server"; exit 1; }
 chmod 600 "$PLIST"
 echo; echo "Murmur server starting (first run downloads the model; watch $DIR/server.log)."
-echo "In Murmur: Settings -> Server"
+echo "In Murmur: Settings -> My Mac Server"
 echo "  Address: http://$(scutil --get LocalHostName 2>/dev/null || hostname).local:$PORT"
 echo "  Token:   $TOKEN"
