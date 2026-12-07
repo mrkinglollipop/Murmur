@@ -935,7 +935,9 @@ final class TextInjector {
 
         if lanes == [.pasteOnce] {
             let savedPasteboard = Self.pasteboardBaselineSnapshot(from: pasteboard)
-            let pasteSucceeded = try tryPasteLane(trimmed, observer: observer, retryOnAmbiguous: false, targetPID: target.pid)
+            let pasteSucceeded = try tryPasteLaneRestoringOnSecureAbort(
+                trimmed, observer: observer, retryOnAmbiguous: false, targetPID: target.pid, savedPasteboard: savedPasteboard
+            )
             if pasteSucceeded {
                 Thread.sleep(forTimeInterval: Self.pasteConsumerDelay)
                 Self.scheduleDeferredPasteboardRestore(
@@ -1003,7 +1005,9 @@ final class TextInjector {
         // Paste fallback (Wispr-style). Touches the pasteboard; restore prior
         // after pasteboardRestoreDelay so Electron/Cursor can still consume.
         let savedPasteboard = Self.pasteboardBaselineSnapshot(from: pasteboard)
-        let pasteSucceeded = try tryPasteLane(trimmed, observer: observer, retryOnAmbiguous: true, targetPID: target.pid)
+        let pasteSucceeded = try tryPasteLaneRestoringOnSecureAbort(
+            trimmed, observer: observer, retryOnAmbiguous: true, targetPID: target.pid, savedPasteboard: savedPasteboard
+        )
         if pasteSucceeded {
             Thread.sleep(forTimeInterval: Self.pasteConsumerDelay)
             switch Self.resolveSavedPasteboardRestore(
@@ -1074,6 +1078,32 @@ final class TextInjector {
         Thread.sleep(forTimeInterval: Self.pasteConsumerDelay)
         Self.log("paste blind chars=\(text.utf16.count) — transcript left on clipboard")
         return true
+    }
+
+    /// `tryPasteLane` writes the transcript to the pasteboard before it can
+    /// throw. A secure-input abort never posted a chord and never leaves the
+    /// transcript on the clipboard on purpose, so put the user's clipboard
+    /// back (only while our transcript is still what's there) and rethrow.
+    private func tryPasteLaneRestoringOnSecureAbort(
+        _ text: String,
+        observer: TextInjectionObserver,
+        retryOnAmbiguous: Bool,
+        targetPID: pid_t?,
+        savedPasteboard: PasteboardSnapshot
+    ) throws -> Bool {
+        do {
+            return try tryPasteLane(text, observer: observer, retryOnAmbiguous: retryOnAmbiguous, targetPID: targetPID)
+        } catch InjectionAbort.secureInput {
+            if Self.shouldRestoreSavedPasteboard(injectedText: text, on: pasteboard),
+               Self.restorePasteboardSnapshot(
+                   savedPasteboard,
+                   on: pasteboard,
+                   ifChangeCountIs: preparedPasteboardChangeCount ?? pasteboard.changeCount
+               ) {
+                Self.log("secure-input abort — restored prior pasteboard")
+            }
+            throw InjectionAbort.secureInput
+        }
     }
 
     /// Returns true when a Cmd-V chord is observed *and* the pasteboard still

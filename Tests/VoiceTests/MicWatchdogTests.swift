@@ -673,6 +673,41 @@ final class MicWatchdogTests: XCTestCase {
         )
     }
 
+    func testZeroCandidatesWithPersistedExcludeRetriesWithoutIt() {
+        XCTAssertTrue(AudioRecorder.shouldRetryBindIgnoringPersistedExclude(
+            boundID: nil, explicitExclude: nil, hadPersistedExclude: true))
+    }
+
+    func testNoRetryWhenBoundOrExplicitOrNothingPersisted() {
+        XCTAssertFalse(AudioRecorder.shouldRetryBindIgnoringPersistedExclude(
+            boundID: 86, explicitExclude: nil, hadPersistedExclude: true))
+        XCTAssertFalse(AudioRecorder.shouldRetryBindIgnoringPersistedExclude(
+            boundID: nil, explicitExclude: 261, hadPersistedExclude: true))
+        XCTAssertFalse(AudioRecorder.shouldRetryBindIgnoringPersistedExclude(
+            boundID: nil, explicitExclude: nil, hadPersistedExclude: false))
+    }
+
+    // MARK: - Max hold length
+
+    func testMaxHoldIsBoundedAndAboveLongDictation() {
+        XCTAssertGreaterThanOrEqual(AudioRecorder.maxHoldSeconds, 10 * 60)
+        XCTAssertLessThanOrEqual(AudioRecorder.maxHoldSeconds, 15 * 60)
+    }
+
+    func testAutoStopFiresOnlyForCurrentWantedHold() {
+        XCTAssertTrue(AudioRecorder.shouldAutoStopHold(
+            wantsRecording: true, scheduledGeneration: 4, currentGeneration: 4))
+        XCTAssertFalse(AudioRecorder.shouldAutoStopHold(
+            wantsRecording: false, scheduledGeneration: 4, currentGeneration: 4))
+        XCTAssertFalse(AudioRecorder.shouldAutoStopHold(
+            wantsRecording: true, scheduledGeneration: 4, currentGeneration: 5),
+            "A newer hold must not be killed by the previous hold's timer")
+    }
+
+    func testLevelWindowTrimsBelowLimit() {
+        XCTAssertLessThan(AudioRecorder.levelFrameWindowKeep, AudioRecorder.levelFrameWindowLimit)
+    }
+
     func testPersistedExcludeStaysNilWhenNothingPersisted() {
         XCTAssertNil(
             AudioRecorder.persistedExcludeAfterBind(boundID: 86, persistedExclude: nil)
