@@ -923,7 +923,7 @@ final class ModelManager: ObservableObject {
         downloadProgress[model] = nil
 
         Task {
-            await CohereWorker.shared.shutdown()
+            await CohereWorker.shared.shutdownIfHolding(model)
             await Task.detached {
                 CohereRuntime.deleteModel(model)
             }.value

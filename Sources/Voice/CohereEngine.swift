@@ -700,7 +700,8 @@ actor CohereWorker {
         model: LocalModel,
         audioURL: URL,
         language: String,
-        mode: String
+        mode: String,
+        timeout: TimeInterval = CohereWorker.transcribeTimeoutSeconds
     ) async throws -> String {
         guard let repo = model.cohereRepoID else { return "" }
         var lastError: Error = CohereError.workerExited("")
@@ -713,7 +714,7 @@ actor CohereWorker {
                     CohereWorkerRequest(
                         id: 0, op: "transcribe", audio: audioURL.path, language: language, mode: mode
                     ),
-                    timeout: Self.transcribeTimeoutSeconds
+                    timeout: max(timeout, Self.transcribeTimeoutSeconds)
                 )
                 scheduleIdleShutdown()
                 guard reply.ok == true else {
@@ -730,6 +731,13 @@ actor CohereWorker {
             }
         }
         throw lastError
+    }
+
+    /// Stops the worker only if `model` is the one it holds, so deleting an
+    /// unused model never interrupts a dictation on the other one.
+    func shutdownIfHolding(_ model: LocalModel) {
+        guard let repo = model.cohereRepoID, loadedRepo == repo else { return }
+        shutdown()
     }
 
     /// Stops the worker and frees the model. Safe to call at any time.
@@ -749,6 +757,8 @@ actor CohereWorker {
             timeout: Self.loadTimeoutSeconds
         )
         guard reply.ok == true else {
+            // The worker drops its model on a failed load; stay in sync.
+            loadedRepo = nil
             throw CohereError.workerError(reply.error ?? "could not load \(repo)")
         }
         loadedRepo = repo
@@ -959,8 +969,13 @@ final class CohereEngine: ASREngine {
         }
         let worker = worker
         let model = model
+        // A cold load (first dictation after launch or idle shutdown) has its
+        // own budget; it must not eat the short decode deadline below.
+        try await worker.load(model)
         return try await LocalTranscriptionDeadline.run(seconds: seconds, engineName: displayName) {
-            try await worker.transcribe(model: model, audioURL: audioURL, language: language, mode: mode)
+            try await worker.transcribe(
+                model: model, audioURL: audioURL, language: language, mode: mode, timeout: seconds
+            )
         }
     }
 

@@ -112,6 +112,7 @@ class Worker:
         if self.model is not None and self.repo == repo:
             return {"loaded": True, "cached": True}
         self.model = None
+        self.repo = None
         from mlx_audio.stt import load  # type: ignore[import]
 
         started = time.time()

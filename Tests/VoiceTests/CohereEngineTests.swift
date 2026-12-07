@@ -211,7 +211,7 @@ final class CohereEngineTests: XCTestCase {
         XCTAssertTrue(info.complete)
         XCTAssertGreaterThanOrEqual(info.bytes ?? 0, 1024)
         XCTAssertTrue(CohereRuntime.snapshotInfo(repo: repo, hub: hub, revision: revision).complete)
-        XCTAssertFalse(CohereRuntime.snapshotInfo(repo: repo, hub: hub, revision: String(repeating: "a", count: 40)).complete,
+        XCTAssertFalse(CohereRuntime.snapshotInfo(repo: repo, hub: hub, revision: String(repeating: "b", count: 40)).complete,
                        "a snapshot at a different commit than the pinned one must not count")
     }
 
