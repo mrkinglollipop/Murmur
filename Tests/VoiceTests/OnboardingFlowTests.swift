@@ -1,0 +1,143 @@
+import XCTest
+@testable import Voice
+
+final class OnboardingFlowTests: XCTestCase {
+
+    // MARK: Steps
+
+    func testStepsRunEngineFirstAndEndWithTryIt() {
+        XCTAssertEqual(OnboardingStep.allCases, [.engine, .permissions, .basics, .tryIt])
+        XCTAssertEqual(OnboardingStep.engine.next, .permissions)
+        XCTAssertNil(OnboardingStep.tryIt.next)
+        XCTAssertNil(OnboardingStep.engine.previous)
+        XCTAssertEqual(OnboardingStep.tryIt.previous, .basics)
+    }
+
+    // MARK: Engine catalog
+
+    func testLocalOptionsAreDistinctDownloadableModels() {
+        let models = OnboardingEngineCatalog.localOptions.map(\.model)
+        XCTAssertFalse(models.isEmpty)
+        XCTAssertEqual(Set(models).count, models.count)
+        XCTAssertEqual(OnboardingEngineCatalog.recommendedLocalModel, models.first)
+        for option in OnboardingEngineCatalog.localOptions {
+            XCTAssertFalse(option.approximateSize.isEmpty, "\(option.model) must say how big the download is")
+        }
+    }
+
+    func testServerCardHiddenUntilServerEngineIsWired() {
+        XCTAssertEqual(
+            OnboardingEngineCatalog.availableKinds.contains(.server),
+            SelfHostedServerSetup.isEngineAvailable
+        )
+        XCTAssertTrue(OnboardingEngineCatalog.availableKinds.contains(.local))
+        XCTAssertTrue(OnboardingEngineCatalog.availableKinds.contains(.cloud))
+    }
+
+    func testInitialKindKeepsExistingChoice() {
+        XCTAssertEqual(OnboardingEngineCatalog.initialKind(useCloudEngine: true, serverSelected: false), .cloud)
+        XCTAssertEqual(OnboardingEngineCatalog.initialKind(useCloudEngine: false, serverSelected: false), .local)
+        let serverKind = OnboardingEngineCatalog.initialKind(useCloudEngine: false, serverSelected: true)
+        XCTAssertEqual(serverKind, SelfHostedServerSetup.isEngineAvailable ? .server : .local)
+    }
+
+    func testInitialLocalModelKeepsOfferedSelectionElseRecommended() {
+        let offered = OnboardingEngineCatalog.localOptions.last!.model
+        XCTAssertEqual(OnboardingEngineCatalog.initialLocalModel(current: offered), offered)
+        let notOffered = LocalModel.allCases.first { model in
+            !OnboardingEngineCatalog.localOptions.contains { $0.model == model }
+        }!
+        XCTAssertEqual(OnboardingEngineCatalog.initialLocalModel(current: notOffered),
+                       OnboardingEngineCatalog.recommendedLocalModel)
+    }
+
+    // MARK: Server address
+
+    func testServerAddressNormalization() {
+        XCTAssertEqual(SelfHostedServerSetup.normalizedBaseURL(" mac-mini.local:8787/ ")?.absoluteString,
+                       "http://mac-mini.local:8787")
+        XCTAssertEqual(SelfHostedServerSetup.normalizedBaseURL("https://x.example.com")?.scheme, "https")
+        XCTAssertNil(SelfHostedServerSetup.normalizedBaseURL("   "))
+        XCTAssertNil(SelfHostedServerSetup.normalizedBaseURL("ftp://x"))
+        let base = SelfHostedServerSetup.normalizedBaseURL("10.0.0.5:8787")!
+        XCTAssertEqual(SelfHostedServerSetup.healthURL(for: base).absoluteString, "http://10.0.0.5:8787/health")
+    }
+
+    // MARK: Model status
+
+    func testModelStatusForEachEngine() {
+        XCTAssertEqual(OnboardingModelStatus.make(kind: .cloud, isDownloaded: false, state: nil, progress: nil), .notNeeded)
+        XCTAssertEqual(OnboardingModelStatus.make(kind: .server, isDownloaded: false, state: .downloading, progress: 0.3), .notNeeded)
+        XCTAssertEqual(OnboardingModelStatus.make(kind: .local, isDownloaded: true, state: .downloading, progress: 0.3), .ready)
+        XCTAssertEqual(OnboardingModelStatus.make(kind: .local, isDownloaded: false, state: nil, progress: nil), .notStarted)
+        XCTAssertEqual(OnboardingModelStatus.make(kind: .local, isDownloaded: false, state: .idle, progress: nil), .notStarted)
+        XCTAssertEqual(OnboardingModelStatus.make(kind: .local, isDownloaded: false, state: .downloading, progress: 1.7),
+                       .downloading(fraction: 1))
+        XCTAssertEqual(OnboardingModelStatus.make(kind: .local, isDownloaded: false, state: .failed("x"), progress: nil),
+                       .failed("x"))
+    }
+
+    func testOnlyReadyOrNotNeededIsUsable() {
+        XCTAssertTrue(OnboardingModelStatus.notNeeded.isUsable)
+        XCTAssertTrue(OnboardingModelStatus.ready.isUsable)
+        XCTAssertFalse(OnboardingModelStatus.notStarted.isUsable)
+        XCTAssertFalse(OnboardingModelStatus.downloading(fraction: 0.99).isUsable)
+        XCTAssertFalse(OnboardingModelStatus.failed("x").isUsable)
+        XCTAssertEqual(OnboardingModelStatus.downloading(fraction: 0.429).percentText, "42%")
+        XCTAssertNil(OnboardingModelStatus.ready.percentText)
+    }
+
+    // MARK: Engine validation
+
+    func testCloudNeedsAKeyAndServerNeedsAnAddress() {
+        XCTAssertTrue(OnboardingEngineValidation.canContinue(kind: .local, cloudKeyPresent: false, serverAddress: ""))
+        XCTAssertFalse(OnboardingEngineValidation.canContinue(kind: .cloud, cloudKeyPresent: false, serverAddress: ""))
+        XCTAssertTrue(OnboardingEngineValidation.canContinue(kind: .cloud, cloudKeyPresent: true, serverAddress: ""))
+        XCTAssertFalse(OnboardingEngineValidation.canContinue(kind: .server, cloudKeyPresent: true, serverAddress: " "))
+        XCTAssertTrue(OnboardingEngineValidation.canContinue(kind: .server, cloudKeyPresent: false, serverAddress: "mini.local:8787"))
+    }
+
+    func testPrimaryButtonSaysDownloadOnlyWhenADownloadWillStart() {
+        XCTAssertEqual(OnboardingEngineValidation.primaryButtonTitle(kind: .local, status: .notStarted), "Download & continue")
+        XCTAssertEqual(OnboardingEngineValidation.primaryButtonTitle(kind: .local, status: .failed("x")), "Download & continue")
+        XCTAssertEqual(OnboardingEngineValidation.primaryButtonTitle(kind: .local, status: .ready), "Continue")
+        XCTAssertEqual(OnboardingEngineValidation.primaryButtonTitle(kind: .local, status: .downloading(fraction: 0.2)), "Continue")
+        XCTAssertEqual(OnboardingEngineValidation.primaryButtonTitle(kind: .cloud, status: .notNeeded), "Continue")
+    }
+
+    // MARK: Permissions
+
+    func testRelaunchOfferedOnlyWhenGrantedButTapMissing() {
+        XCTAssertTrue(OnboardingPermissions.needsRelaunchForHotkey(inputMonitoringGranted: true, hotkeyListening: false))
+        XCTAssertFalse(OnboardingPermissions.needsRelaunchForHotkey(inputMonitoringGranted: true, hotkeyListening: true))
+        XCTAssertFalse(OnboardingPermissions.needsRelaunchForHotkey(inputMonitoringGranted: false, hotkeyListening: false))
+    }
+
+    func testResumeStepRoundTrips() {
+        OnboardingStore.clearResumeStep()
+        XCTAssertNil(OnboardingStore.resumeStep)
+        OnboardingStore.setResumeStep(.permissions)
+        XCTAssertEqual(OnboardingStore.resumeStep, .permissions)
+        OnboardingStore.clearResumeStep()
+        XCTAssertNil(OnboardingStore.resumeStep)
+    }
+
+    // MARK: Menu-bar download line
+
+    func testMenuShowsDownloadingModelInWholePercents() {
+        XCTAssertNil(AppDelegate.modelDownloadMenuTitle(progress: [:], state: [:]))
+        XCTAssertNil(AppDelegate.modelDownloadMenuTitle(
+            progress: [.whisperBase: 0.5], state: [.whisperBase: .idle]))
+        XCTAssertEqual(
+            AppDelegate.modelDownloadMenuTitle(progress: [.whisperBase: 0.426], state: [.whisperBase: .downloading]),
+            "Downloading \(LocalModel.whisperBase.displayName) · 42%"
+        )
+    }
+
+    // MARK: Dictionary banner copy
+
+    func testPendingBannerTitlePluralizes() {
+        XCTAssertEqual(PendingSuggestionsCopy.title(count: 1), "1 word learned from your corrections")
+        XCTAssertEqual(PendingSuggestionsCopy.title(count: 3), "3 words learned from your corrections")
+    }
+}

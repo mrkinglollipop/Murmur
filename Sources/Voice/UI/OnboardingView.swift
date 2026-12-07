@@ -4,58 +4,65 @@ import AVFoundation
 import ApplicationServices
 import CoreGraphics
 
-/// First-launch permission walkthrough for Input Monitoring, Microphone, and
-/// Accessibility. Shown once until the user completes or skips onboarding.
+/// First-launch setup: engine (and its download, key or server), the three
+/// permissions, push-to-talk key and language, then a real test dictation.
+/// Shown once until the person finishes or skips; Settings can replay it.
 struct OnboardingView: View {
 
     var onComplete: () -> Void
+    @ObservedObject var settingsStore: SettingsStore
+    @ObservedObject var modelManager: ModelManager
+    /// True while the push-to-talk event tap is installed. Input Monitoring
+    /// granted after launch only takes effect after a relaunch.
+    var isHotkeyListening: () -> Bool
     var permissionOverride: PermissionSnapshot?
 
-    init(onComplete: @escaping () -> Void, initialStep: Int = 0,
-         permissionOverride: PermissionSnapshot? = nil) {
+    init(
+        onComplete: @escaping () -> Void,
+        settingsStore: SettingsStore,
+        modelManager: ModelManager,
+        isHotkeyListening: @escaping () -> Bool = { true },
+        initialStep: OnboardingStep = .engine,
+        permissionOverride: PermissionSnapshot? = nil
+    ) {
         self.onComplete = onComplete
+        self.settingsStore = settingsStore
+        self.modelManager = modelManager
+        self.isHotkeyListening = isHotkeyListening
         self.permissionOverride = permissionOverride
-        _stepIndex = State(initialValue: min(max(initialStep, 0), 3))
+        _step = State(initialValue: initialStep)
+        let serverSelected = VoiceDefaults.shared.bool(forKey: SelfHostedServerSetup.useServerDefaultsKey)
+        _engineKind = State(initialValue: OnboardingEngineCatalog.initialKind(
+            useCloudEngine: settingsStore.useCloudEngine, serverSelected: serverSelected))
+        _localModel = State(initialValue: OnboardingEngineCatalog.initialLocalModel(
+            current: settingsStore.selectedLocalModel))
+        _cloudModel = State(initialValue: CloudModel.selectableOrFallback(settingsStore.selectedCloudModel))
+        _serverAddress = State(initialValue:
+            VoiceDefaults.shared.string(forKey: SelfHostedServerSetup.addressDefaultsKey) ?? "")
     }
 
-    @State private var stepIndex = 0
+    @State private var step: OnboardingStep
+    @State private var engineKind: OnboardingEngineKind
+    @State private var localModel: LocalModel
+    @State private var cloudModel: CloudModel
+    @State private var cloudKeyDraft = ""
+    @State private var cloudCheck: CheckState = .idle
+    @State private var serverAddress: String
+    @State private var serverToken = ""
+    @State private var serverCheck: CheckState = .idle
+    @State private var testText = ""
     @State private var permissionRefreshTick = 0
     @State private var permissionPollTimer: Timer?
+    @FocusState private var testFieldFocused: Bool
 
-    private let steps: [OnboardingStep] = [
-        OnboardingStep(
-            title: "Input Monitoring",
-            systemImage: "keyboard",
-            description: """
-            Murmur needs Input Monitoring to detect the push-to-talk key (fn / Globe) \
-            while you work in any app.
-            """,
-            settingsURL: URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!,
-            isGranted: InputMonitoringPermission.isGranted
-        ),
-        OnboardingStep(
-            title: "Microphone",
-            systemImage: "mic.fill",
-            description: """
-            Murmur captures audio from your microphone only while you hold the \
-            push-to-talk key.
-            """,
-            settingsURL: URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!,
-            isGranted: MicrophonePermission.isGranted
-        ),
-        OnboardingStep(
-            title: "Accessibility",
-            systemImage: "hand.point.up.left.fill",
-            description: """
-            Accessibility lets Murmur suppress the emoji picker when fn is held and \
-            inject transcribed text at your cursor.
-            """,
-            settingsURL: URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!,
-            isGranted: { AXIsProcessTrusted() }
-        )
-    ]
+    enum CheckState: Equatable {
+        case idle
+        case checking
+        case ok
+        case failed(String)
+    }
 
-    private var isFinalStep: Bool { stepIndex == steps.count }
+    // MARK: Derived state
 
     private var permissionSnapshot: PermissionSnapshot {
         _ = permissionRefreshTick
@@ -67,221 +74,664 @@ struct OnboardingView: View {
         )
     }
 
+    private var modelStatus: OnboardingModelStatus {
+        OnboardingModelStatus.make(
+            kind: engineKind,
+            isDownloaded: modelManager.isDownloaded(localModel),
+            state: modelManager.state[localModel],
+            progress: modelManager.downloadProgress[localModel]
+        )
+    }
+
+    private var cloudProvider: CloudProvider { cloudModel.provider }
+
+    private var keyLabel: String { settingsStore.activationKeyOption.hudLabel }
+
+    private var needsRelaunch: Bool {
+        _ = permissionRefreshTick
+        return OnboardingPermissions.needsRelaunchForHotkey(
+            inputMonitoringGranted: permissionSnapshot.inputMonitoring,
+            hotkeyListening: isHotkeyListening()
+        )
+    }
+
+    // MARK: Body
+
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider().overlay(Theme.hairline)
-
-            VStack(alignment: .leading, spacing: 16) {
-                Group {
-                    if isFinalStep {
-                        finalStepContent
-                    } else {
-                        stepContent(for: steps[stepIndex])
-                    }
-                }
-                .transition(.opacity)
-                .animation(Theme.easeOutOrNil(), value: stepIndex)
-
-                progressDots
-
-                Spacer(minLength: 0)
-
-                HStack {
-                    if stepIndex > 0 {
-                        Button("Back") {
-                            withAnimation(Theme.easeOutOrNil()) { stepIndex -= 1 }
-                        }
-                        .buttonStyle(.plain)
-                        .font(Theme.body(12))
-                        .foregroundColor(Theme.textSecondary)
-                    }
-
-                    Spacer()
-
-                    if isFinalStep, permissionSnapshot.allGranted {
-                        Button("Get Started") { completeOnboarding() }
-                            .buttonStyle(.glassProminent)
-                            .tint(Theme.lavender)
-                            .font(Theme.body(12, weight: .semibold))
-                    } else if isFinalStep {
-                        Button("Continue anyway") { completeOnboarding() }
-                            .buttonStyle(.glass)
-                            .font(Theme.body(12, weight: .medium))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(stepTitle)
+                            .font(Theme.serifTitle(22, weight: .medium))
                             .foregroundColor(Theme.textPrimary)
-                    } else {
-                        Button("Continue") {
-                            withAnimation(Theme.easeOutOrNil()) { stepIndex += 1 }
-                        }
-                        .buttonStyle(.glassProminent)
-                        .tint(Theme.lavender)
-                        .font(Theme.body(12, weight: .semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        Text(stepSubtitle)
+                            .font(Theme.body(11))
+                            .foregroundColor(Theme.textSecondary)
                     }
+
+                    Group {
+                        switch step {
+                        case .engine:      engineStep
+                        case .permissions: permissionsStep
+                        case .basics:      basicsStep
+                        case .tryIt:       tryItStep
+                        }
+                    }
+                    .transition(.opacity)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 24)
+                .padding(.top, 20)
+                .padding(.bottom, 16)
             }
-            .padding(24)
+            .animation(Theme.easeOutOrNil(), value: step)
+
+            Divider().overlay(Theme.hairline)
+            footer
         }
-        .frame(width: 480, height: 340)
+        .frame(width: 520, height: 500)
         .background(Theme.bg)
         .preferredColorScheme(.dark)
-        .onAppear { startPermissionPolling() }
+        .onAppear {
+            startPermissionPolling()
+            modelManager.refreshStatus(localModel)
+        }
         .onDisappear { stopPermissionPolling() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permissionRefreshTick += 1
         }
     }
 
-    @ViewBuilder
-    private func stepContent(for step: OnboardingStep) -> some View {
-        let granted = isStepGranted(step)
+    private var stepTitle: String {
+        if step == .tryIt, modelStatus.isUsable, !testText.isEmpty { return "You're set" }
+        return step.title
+    }
 
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 12) {
-                Image(systemName: step.systemImage)
-                    .font(.system(size: 28))
-                    .foregroundColor(Theme.primary)
-                    .frame(width: 40)
+    private var stepSubtitle: String {
+        let position = "Step \(step.rawValue + 1) of \(OnboardingStep.allCases.count)"
+        switch step {
+        case .engine:      return "\(position) · You can change this any time in Settings."
+        case .permissions: return "\(position) · Each turns green as soon as you allow it."
+        case .basics:      return "\(position) · Also in Settings."
+        case .tryIt:       return position
+        }
+    }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(step.title)
-                        .font(Theme.serifTitle(22, weight: .medium))
-                        .foregroundColor(Theme.textPrimary)
-                    Text("Step \(stepIndex + 1) of \(steps.count)")
-                        .font(Theme.body(11))
-                        .foregroundColor(Theme.textSecondary)
-                }
-            }
+    // MARK: Step 1 · Engine
 
-            Text(step.description)
-                .font(Theme.body(13))
-                .foregroundColor(Theme.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 8) {
-                Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle")
-                    .foregroundColor(granted ? Theme.primary : Theme.amberText)
-                Text(granted ? "Granted" : "Not yet granted — open System Settings and enable Murmur.")
-                    .font(Theme.body(12))
-                    .foregroundColor(granted ? Theme.textSecondary : Theme.amberText)
-            }
-
-            GlassEffectContainer(spacing: 12) {
-                HStack(spacing: 12) {
-                    Button("Open System Settings") {
-                        NSWorkspace.shared.open(step.settingsURL)
-                    }
-                    .buttonStyle(.glass)
-                    .font(Theme.body(12, weight: .medium))
-                    .foregroundColor(Theme.primary)
-
-                    if step.title == "Input Monitoring", !InputMonitoringPermission.isGranted() {
-                        Button("Request Access") {
-                            InputMonitoringPermission.request()
-                            permissionRefreshTick += 1
-                        }
-                        .buttonStyle(.glass)
-                        .font(Theme.body(12, weight: .medium))
-                        .foregroundColor(Theme.primary)
-                    }
-
-                    if step.title == "Microphone", !MicrophonePermission.isGranted() {
-                        Button("Request Access") {
-                            MicrophonePermission.request()
-                            permissionRefreshTick += 1
-                        }
-                        .buttonStyle(.glass)
-                        .font(Theme.body(12, weight: .medium))
-                        .foregroundColor(Theme.primary)
-                    }
-
-                    if step.title == "Accessibility", !AXIsProcessTrusted() {
-                        Button("Request Access") {
-                            let options = [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true] as CFDictionary
-                            AXIsProcessTrustedWithOptions(options)
-                            permissionRefreshTick += 1
-                        }
-                        .buttonStyle(.glass)
-                        .font(Theme.body(12, weight: .medium))
-                        .foregroundColor(Theme.primary)
-                    }
-                }
+    private var engineStep: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(OnboardingEngineCatalog.availableKinds) { kind in
+                engineCard(kind)
             }
         }
     }
 
-    private var finalStepContent: some View {
-        Group {
-            if !permissionSnapshot.allGranted {
-                VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 28))
-                        .foregroundColor(Theme.amberText)
-                        .frame(width: 40)
-                    Text("Permissions need attention")
-                        .font(Theme.serifTitle(22, weight: .medium))
-                        .foregroundColor(Theme.textPrimary)
-                }
-                Text("Murmur needs these permissions before dictation can work everywhere.")
-                    .font(Theme.body(13))
+    private func engineCard(_ kind: OnboardingEngineKind) -> some View {
+        let selected = engineKind == kind
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(cardTitle(kind))
+                    .font(Theme.body(13, weight: .semibold))
                     .foregroundColor(Theme.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                ForEach(permissionSnapshot.missing, id: \.self) { destination in
-                    HStack {
-                        Text(destination.title)
-                            .font(Theme.body(12, weight: .medium))
+                Spacer()
+                if kind == .local {
+                    Text("Recommended")
+                        .font(Theme.body(10, weight: .semibold))
+                        .foregroundColor(Theme.ctaText)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Theme.primary))
+                }
+            }
+            Text(cardSubtitle(kind))
+                .font(Theme.body(11))
+                .foregroundColor(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if selected {
+                switch kind {
+                case .local:  localOptions
+                case .server: serverFields
+                case .cloud:  cloudFields
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.cornerRadiusCard)
+                .fill(selected ? Theme.primary.opacity(0.08) : Theme.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cornerRadiusCard)
+                .stroke(selected ? Theme.primary : Theme.hairline, lineWidth: selected ? 1.5 : 0.5)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            withAnimation(Theme.easeOutOrNil()) { engineKind = kind }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    private func cardTitle(_ kind: OnboardingEngineKind) -> String {
+        switch kind {
+        case .local:  return "On this Mac"
+        case .server: return "My Mac server"
+        case .cloud:  return "Cloud provider"
+        }
+    }
+
+    private func cardSubtitle(_ kind: OnboardingEngineKind) -> String {
+        switch kind {
+        case .local:  return "Private and offline. The model downloads once and runs on this Mac."
+        case .server: return "Use a Mac you set up with Murmur Server. Paste the address and token it printed."
+        case .cloud:  return "Bring your own API key. Audio is sent to the provider you pick."
+        }
+    }
+
+    private var localOptions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ForEach(OnboardingEngineCatalog.localOptions) { option in
+                    let on = option.model == localModel
+                    Button {
+                        localModel = option.model
+                        modelManager.refreshStatus(option.model)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(option.title)
+                                .font(Theme.body(12, weight: .semibold))
+                                .foregroundColor(Theme.textPrimary)
+                            Text(sizeLine(for: option))
+                                .font(Theme.body(10.5))
+                                .foregroundColor(Theme.textSecondary)
+                            Text(option.subtitle)
+                                .font(Theme.body(10))
+                                .foregroundColor(Theme.textSecondary)
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact)
+                                .stroke(on ? Theme.primary : Theme.hairline, lineWidth: on ? 1.5 : 0.5)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(option.title), \(option.subtitle), \(sizeLine(for: option))")
+                    .accessibilityAddTraits(on ? [.isSelected] : [])
+                }
+            }
+            if case .failed(let message) = modelStatus {
+                Label("Download failed: \(message)", systemImage: "exclamationmark.triangle.fill")
+                    .font(Theme.body(11))
+                    .foregroundColor(Theme.amberText)
+            }
+        }
+    }
+
+    private func sizeLine(for option: OnboardingLocalOption) -> String {
+        if modelManager.isDownloaded(option.model) {
+            return "Downloaded" + (modelManager.diskSizeDisplay(option.model).map { " · \($0)" } ?? "")
+        }
+        return "Download \(option.approximateSize)"
+    }
+
+    private var cloudFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Provider", selection: $cloudModel) {
+                ForEach(CloudModel.selectable) { model in
+                    Text(model.displayName).tag(model)
+                }
+            }
+            .pickerStyle(.menu)
+            .onChange(of: cloudModel) { _, _ in
+                cloudKeyDraft = ""
+                cloudCheck = .idle
+            }
+
+            if settingsStore.hasAPIKey(for: cloudProvider), cloudKeyDraft.isEmpty {
+                HStack(spacing: 8) {
+                    Label("\(cloudProvider.shortName) key saved", systemImage: "checkmark.circle.fill")
+                        .font(Theme.body(11))
+                        .foregroundColor(Theme.successGreen)
+                    Spacer()
+                    checkButton(state: cloudCheck) { checkCloudKey() }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    SecureField("\(cloudProvider.shortName) API key", text: $cloudKeyDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(Theme.body(12))
+                        .onSubmit { saveCloudKey() }
+                    Button("Save") { saveCloudKey() }
+                        .buttonStyle(.glass)
+                        .font(Theme.body(11, weight: .medium))
+                        .foregroundColor(Theme.primary)
+                        .disabled(cloudKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                Link("Get a \(cloudProvider.shortName) key", destination: cloudProvider.signupURL)
+                    .font(Theme.body(11))
+                    .foregroundColor(Theme.primary)
+            }
+            checkStatusLine(cloudCheck)
+        }
+    }
+
+    private var serverFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Address, e.g. mac-mini.local:8787", text: $serverAddress)
+                .textFieldStyle(.roundedBorder)
+                .font(Theme.body(12))
+                .onChange(of: serverAddress) { _, _ in serverCheck = .idle }
+            HStack(spacing: 8) {
+                SecureField("Token", text: $serverToken)
+                    .textFieldStyle(.roundedBorder)
+                    .font(Theme.body(12))
+                    .onChange(of: serverToken) { _, _ in serverCheck = .idle }
+                checkButton(state: serverCheck) { checkServer() }
+                    .disabled(SelfHostedServerSetup.normalizedBaseURL(serverAddress) == nil)
+            }
+            checkStatusLine(serverCheck)
+        }
+    }
+
+    private func checkButton(state: CheckState, action: @escaping () -> Void) -> some View {
+        Button(state == .checking ? "Testing…" : "Test", action: action)
+            .buttonStyle(.glass)
+            .font(Theme.body(11, weight: .medium))
+            .foregroundColor(Theme.primary)
+            .disabled(state == .checking)
+    }
+
+    @ViewBuilder
+    private func checkStatusLine(_ state: CheckState) -> some View {
+        switch state {
+        case .idle, .checking:
+            EmptyView()
+        case .ok:
+            Label("Connected", systemImage: "checkmark.circle.fill")
+                .font(Theme.body(11))
+                .foregroundColor(Theme.successGreen)
+        case .failed(let message):
+            Label(message, systemImage: "exclamationmark.triangle.fill")
+                .font(Theme.body(11))
+                .foregroundColor(Theme.amberText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: Step 2 · Permissions
+
+    private var permissionsStep: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            permissionRow(
+                title: "Input Monitoring",
+                detail: "Notices when you hold your push-to-talk key, in any app.",
+                systemImage: "keyboard",
+                granted: permissionSnapshot.inputMonitoring,
+                destination: .inputMonitoring,
+                request: { InputMonitoringPermission.request() }
+            )
+            Divider().overlay(Theme.hairline)
+            permissionRow(
+                title: "Microphone",
+                detail: "Listens only while the key is held.",
+                systemImage: "mic.fill",
+                granted: permissionSnapshot.microphone,
+                destination: .microphone,
+                request: { MicrophonePermission.request() }
+            )
+            Divider().overlay(Theme.hairline)
+            permissionRow(
+                title: "Accessibility",
+                detail: "Types the text at your cursor and keeps fn from opening the emoji picker.",
+                systemImage: "hand.point.up.left.fill",
+                granted: permissionSnapshot.accessibility,
+                destination: .accessibility,
+                request: {
+                    let options = [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true] as CFDictionary
+                    AXIsProcessTrustedWithOptions(options)
+                }
+            )
+
+            if needsRelaunch {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "arrow.clockwise.circle.fill")
+                        .foregroundColor(Theme.amberText)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("macOS applies Input Monitoring after Murmur restarts.")
+                            .font(Theme.body(12))
                             .foregroundColor(Theme.textPrimary)
-                        Spacer()
-                        Button("Open System Settings") { NSWorkspace.shared.open(destination.url) }
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Restart Murmur") { AppRelauncher.relaunch(resumingOnboardingAt: .permissions) }
                             .buttonStyle(.glass)
                             .font(Theme.body(11, weight: .medium))
                             .foregroundColor(Theme.primary)
-                            .accessibilityLabel("Open System Settings for \(destination.title)")
                     }
                 }
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 20) {
-                HStack(spacing: 12) {
-                Image(systemName: "checkmark.seal.fill")
-                    .font(.system(size: 28))
-                    .foregroundColor(Theme.primary)
-                    .frame(width: 40)
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).fill(Theme.amberBgSubtle))
+                .padding(.top, 10)
+            }
+        }
+    }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("You're set")
-                        .font(Theme.serifTitle(22, weight: .medium))
-                        .foregroundColor(Theme.textPrimary)
-                    Text("Step \(steps.count + 1) of \(steps.count + 1)")
-                        .font(Theme.body(11))
-                        .foregroundColor(Theme.textSecondary)
+    private func permissionRow(
+        title: String,
+        detail: String,
+        systemImage: String,
+        granted: Bool,
+        destination: PermissionDestination,
+        request: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.system(size: 14))
+                .foregroundColor(Theme.primary)
+                .frame(width: 30, height: 30)
+                .background(RoundedRectangle(cornerRadius: 7).fill(Theme.primary.opacity(0.14)))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(Theme.body(13, weight: .semibold))
+                    .foregroundColor(Theme.textPrimary)
+                Text(detail)
+                    .font(Theme.body(11))
+                    .foregroundColor(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if granted {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundColor(Theme.successGreen)
+                    .accessibilityLabel("\(title) allowed")
+            } else {
+                Button("Allow") {
+                    request()
+                    NSWorkspace.shared.open(destination.url)
+                    permissionRefreshTick += 1
                 }
+                .buttonStyle(.glass)
+                .font(Theme.body(11, weight: .medium))
+                .foregroundColor(Theme.primary)
+                .accessibilityLabel("Allow \(title)")
+            }
+        }
+        .padding(.vertical, 10)
+    }
+
+    // MARK: Step 3 · Key and language
+
+    private var basicsStep: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Push-to-talk key")
+                    .font(Theme.body(12, weight: .semibold))
+                    .foregroundColor(Theme.textPrimary)
+                Picker("Push-to-talk key", selection: $settingsStore.activationKeyOption) {
+                    ForEach(ActivationKeyOption.allCases) { option in
+                        Text(option.displayName).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                Text("Hold it to talk, let go to type. Double-tap for hands-free is in Settings.")
+                    .font(Theme.body(11))
+                    .foregroundColor(Theme.textSecondary)
             }
 
-            Text("Hold your push-to-talk key to dictate anywhere. Your transcriptions land in Recent activity — nothing gets lost.")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Language you'll dictate in")
+                    .font(Theme.body(12, weight: .semibold))
+                    .foregroundColor(Theme.textPrimary)
+                Picker("Dictation language", selection: $settingsStore.selectedLanguage) {
+                    ForEach(SettingsStore.supportedLanguages, id: \.code) { lang in
+                        Text(lang.name).tag(lang.code)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .frame(maxWidth: 220, alignment: .leading)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Open Murmur when you log in", isOn: $settingsStore.launchAtLogin)
+                Toggle("Play a sound when dictation starts and stops", isOn: $settingsStore.playDictationSound)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .font(Theme.body(12))
+            .foregroundColor(Theme.textPrimary)
+        }
+    }
+
+    // MARK: Step 4 · Try it
+
+    private var tryItStep: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Click the box, hold \(keyLabel), say a sentence, then let go.")
                 .font(Theme.body(13))
                 .foregroundColor(Theme.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
+
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $testText)
+                    .font(Theme.body(13))
+                    .scrollContentBackground(.hidden)
+                    .focused($testFieldFocused)
+                    .frame(height: 80)
+                    .padding(6)
+                if testText.isEmpty {
+                    Text(modelStatus.isUsable ? "Your words appear here…" : waitingText)
+                        .font(Theme.body(12))
+                        .foregroundColor(Theme.textSecondary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .allowsHitTesting(false)
                 }
+            }
+            .background(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).fill(Color.black.opacity(0.35)))
+            .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).stroke(Theme.hairline, lineWidth: 0.5))
+            .accessibilityLabel("Test box")
+
+            if case .downloading(let fraction) = modelStatus {
+                ProgressView(value: fraction)
+                    .tint(Theme.primary)
+                Text("\(modelDisplayName) · \(modelStatus.percentText ?? "")")
+                    .font(Theme.body(11))
+                    .foregroundColor(Theme.textSecondary)
+            }
+
+            if !testText.isEmpty {
+                Label("Heard you. Every dictation is also saved to History.", systemImage: "checkmark.circle.fill")
+                    .font(Theme.body(11))
+                    .foregroundColor(Theme.successGreen)
+            } else if !permissionSnapshot.allGranted {
+                Label("Some permissions are still off, so dictation may not work yet.", systemImage: "exclamationmark.circle")
+                    .font(Theme.body(11))
+                    .foregroundColor(Theme.amberText)
+            }
+        }
+        .onAppear { testFieldFocused = true }
+    }
+
+    private var waitingText: String {
+        switch modelStatus {
+        case .failed: return "The download failed. Go back to step 1 to retry."
+        default:      return "Finishing the download. You can try it as soon as it's ready…"
+        }
+    }
+
+    private var modelDisplayName: String {
+        OnboardingEngineCatalog.localOptions.first { $0.model == localModel }?.subtitle ?? localModel.displayName
+    }
+
+    // MARK: Footer
+
+    private var footer: some View {
+        HStack(spacing: 10) {
+            if step == .engine {
+                Button("Skip") { completeOnboarding() }
+                    .buttonStyle(.plain)
+                    .font(Theme.body(11))
+                    .foregroundColor(Theme.textSecondary)
+            } else {
+                Button("Back") {
+                    if let previous = step.previous { step = previous }
+                }
+                .buttonStyle(.plain)
+                .font(Theme.body(12))
+                .foregroundColor(Theme.textSecondary)
+            }
+
+            if step != .engine, step != .tryIt, case .downloading(let fraction) = modelStatus {
+                HStack(spacing: 6) {
+                    ProgressView(value: fraction)
+                        .tint(Theme.primary)
+                        .frame(width: 80)
+                    Text(modelStatus.percentText ?? "")
+                        .font(Theme.body(10.5))
+                        .foregroundColor(Theme.textSecondary)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Downloading \(modelDisplayName), \(modelStatus.percentText ?? "")")
+            }
+
+            Spacer()
+
+            progressDots
+
+            Spacer()
+
+            primaryButton
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private var primaryButton: some View {
+        switch step {
+        case .engine:
+            Button(OnboardingEngineValidation.primaryButtonTitle(kind: engineKind, status: modelStatus)) {
+                applyEngineChoice()
+                step = .permissions
+            }
+            .buttonStyle(.glassProminent)
+            .tint(Theme.lavender)
+            .font(Theme.body(12, weight: .semibold))
+            .disabled(!OnboardingEngineValidation.canContinue(
+                kind: engineKind,
+                cloudKeyPresent: settingsStore.hasAPIKey(for: cloudProvider),
+                serverAddress: serverAddress))
+        case .permissions, .basics:
+            Button("Continue") {
+                if let next = step.next { step = next }
+            }
+            .buttonStyle(.glassProminent)
+            .tint(Theme.lavender)
+            .font(Theme.body(12, weight: .semibold))
+        case .tryIt:
+            if modelStatus.isUsable {
+                Button("Get started") { completeOnboarding() }
+                    .buttonStyle(.glassProminent)
+                    .tint(Theme.lavender)
+                    .font(Theme.body(12, weight: .semibold))
+            } else {
+                Button("Finish later") { completeOnboarding() }
+                    .buttonStyle(.glass)
+                    .font(Theme.body(12, weight: .medium))
+                    .foregroundColor(Theme.textPrimary)
+                    .help("Closes setup. The download keeps going.")
             }
         }
     }
 
     private var progressDots: some View {
         HStack(spacing: 6) {
-            ForEach(0 ..< steps.count + 1, id: \.self) { index in
+            ForEach(OnboardingStep.allCases, id: \.rawValue) { item in
                 Circle()
-                    .fill(index == stepIndex ? Theme.primary : Theme.hairline)
+                    .fill(item == step ? Theme.primary : Theme.hairline)
                     .frame(width: 6, height: 6)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .center)
-        .padding(.top, 4)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Step \(step.rawValue + 1) of \(OnboardingStep.allCases.count)")
     }
 
-    private func isStepGranted(_ step: OnboardingStep) -> Bool {
-        _ = permissionRefreshTick
-        return step.isGranted()
+    // MARK: Actions
+
+    private func applyEngineChoice() {
+        switch engineKind {
+        case .local:
+            VoiceDefaults.shared.set(false, forKey: SelfHostedServerSetup.useServerDefaultsKey)
+            settingsStore.useCloudEngine = false
+            // didSet persists, applies and starts the download if needed.
+            settingsStore.selectedLocalModel = localModel
+        case .cloud:
+            VoiceDefaults.shared.set(false, forKey: SelfHostedServerSetup.useServerDefaultsKey)
+            settingsStore.selectedCloudModel = cloudModel
+            settingsStore.useCloudEngine = true
+        case .server:
+            if let url = SelfHostedServerSetup.normalizedBaseURL(serverAddress) {
+                VoiceDefaults.shared.set(url.absoluteString, forKey: SelfHostedServerSetup.addressDefaultsKey)
+            }
+            let token = serverToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !token.isEmpty {
+                KeychainStore().setKey(token, for: SelfHostedServerSetup.tokenKeychainAccount)
+            }
+            VoiceDefaults.shared.set(true, forKey: SelfHostedServerSetup.useServerDefaultsKey)
+            settingsStore.useCloudEngine = false
+        }
+    }
+
+    private func saveCloudKey() {
+        let key = cloudKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        if settingsStore.saveAPIKey(key, for: cloudProvider) {
+            cloudKeyDraft = ""
+            checkCloudKey()
+        } else {
+            cloudCheck = .failed("Couldn't save the key to the Keychain.")
+        }
+    }
+
+    private func checkCloudKey() {
+        cloudCheck = .checking
+        let provider = cloudProvider
+        Task { @MainActor in
+            switch await settingsStore.checkProvider(provider) {
+            case .ok:                 cloudCheck = .ok
+            case .noKey:              cloudCheck = .failed("No key saved yet.")
+            case .rejected:           cloudCheck = .failed("\(provider.shortName) refused this key. Check it and your billing.")
+            case .failed(let reason): cloudCheck = .failed(reason)
+            }
+        }
+    }
+
+    private func checkServer() {
+        guard let base = SelfHostedServerSetup.normalizedBaseURL(serverAddress) else { return }
+        serverCheck = .checking
+        var request = URLRequest(url: SelfHostedServerSetup.healthURL(for: base))
+        request.timeoutInterval = 8
+        let token = serverToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        Task { @MainActor in
+            do {
+                let (_, response) = try await HTTPClient.session.data(for: request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                serverCheck = status == 200 ? .ok : .failed("The server answered HTTP \(status).")
+            } catch {
+                serverCheck = .failed("Couldn't reach the server. Is it on the same network?")
+            }
+        }
     }
 
     private func startPermissionPolling() {
@@ -296,35 +746,29 @@ struct OnboardingView: View {
         permissionPollTimer = nil
     }
 
-    private var header: some View {
-        HStack {
-            Text("Welcome to Murmur")
-                .font(Theme.serifTitle(20, weight: .medium))
-                .foregroundColor(Theme.textPrimary)
-            Spacer()
-            Button("Skip") { completeOnboarding() }
-                .buttonStyle(.plain)
-                .font(Theme.body(11))
-                .foregroundColor(Theme.textSecondary)
-        }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 16)
-    }
-
     private func completeOnboarding() {
         VoiceDefaults.shared.set(true, forKey: OnboardingStore.completeKey)
+        OnboardingStore.clearResumeStep()
         onComplete()
     }
 }
 
-// MARK: - Step model
+// MARK: - Relaunch
 
-private struct OnboardingStep {
-    let title: String
-    let systemImage: String
-    let description: String
-    let settingsURL: URL
-    let isGranted: () -> Bool
+/// Restarts Murmur so a newly granted Input Monitoring permission takes
+/// effect, optionally reopening onboarding at a given step.
+enum AppRelauncher {
+    static func relaunch(resumingOnboardingAt step: OnboardingStep? = nil) {
+        if let step {
+            OnboardingStore.setResumeStep(step)
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
+            guard error == nil else { return }
+            Task { @MainActor in NSApp.terminate(nil) }
+        }
+    }
 }
 
 // MARK: - Permission helpers
@@ -332,8 +776,24 @@ private struct OnboardingStep {
 enum OnboardingStore {
     static let completeKey = "voice.onboardingComplete"
 
+    static let resumeStepKey = "voice.onboardingResumeStep"
+
     static var isComplete: Bool {
         VoiceDefaults.shared.bool(forKey: completeKey)
+    }
+
+    /// Step to reopen at after a permission relaunch, if any.
+    static var resumeStep: OnboardingStep? {
+        guard VoiceDefaults.shared.object(forKey: resumeStepKey) != nil else { return nil }
+        return OnboardingStep(rawValue: VoiceDefaults.shared.integer(forKey: resumeStepKey))
+    }
+
+    static func setResumeStep(_ step: OnboardingStep) {
+        VoiceDefaults.shared.set(step.rawValue, forKey: resumeStepKey)
+    }
+
+    static func clearResumeStep() {
+        VoiceDefaults.shared.removeObject(forKey: resumeStepKey)
     }
 }
 

@@ -121,6 +121,14 @@ final class ActivationController {
     private let logger = Logger(subsystem: "com.matt.voice-dictation", category: "activation")
 
     private var eventTap: CFMachPort?
+
+    /// True while the push-to-talk event tap is installed.
+    var isListening: Bool { eventTap != nil }
+
+    /// Whether a failed tap install should show the Input Monitoring notice.
+    /// `AppDelegate` returns false during first-run onboarding, which shows
+    /// the permission inline instead.
+    var shouldShowInputMonitoringAlert: () -> Bool = { true }
     private var runLoopSource: CFRunLoopSource?
 
     private var fnLogicState = FnActivationLogic.State()
@@ -279,7 +287,9 @@ final class ActivationController {
                 Input Monitoring and enable Murmur, then relaunch.
                 """)
             vlog("TAP INSTALL FAILED — tapCreate returned nil (Input Monitoring not effective for this process)")
-            showInputMonitoringAlert()
+            if shouldShowInputMonitoringAlert() {
+                showInputMonitoringAlert()
+            }
             ptr.release()
             selfPtr = nil
             return
@@ -534,28 +544,29 @@ final class ActivationController {
 
     // MARK: - Alerts
 
+    /// Never quits: Settings, History and the rest stay usable, and
+    /// Restart applies the permission once it is granted.
     private func showInputMonitoringAlert() {
         DispatchQueue.main.async {
             let alert = NSAlert()
-            alert.messageText = "Input Monitoring Permission Required"
+            alert.messageText = "Murmur can't hear your push-to-talk key"
             alert.informativeText = """
-                Murmur needs Input Monitoring access to detect the \
-                push-to-talk key globally.
-
-                Go to System Settings → Privacy & Security → Input Monitoring \
-                and enable "Murmur", then relaunch the app.
+                Allow Murmur in System Settings → Privacy & Security → \
+                Input Monitoring, then restart Murmur.
                 """
             alert.alertStyle = .warning
             alert.addButton(withTitle: "Open System Settings")
-            alert.addButton(withTitle: "Quit")
+            alert.addButton(withTitle: "Restart Murmur")
+            alert.addButton(withTitle: "Later")
 
-            let response = alert.runModal()
-            if response == .alertFirstButtonReturn {
-                NSWorkspace.shared.open(
-                    URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!
-                )
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                NSWorkspace.shared.open(PermissionDestination.inputMonitoring.url)
+            case .alertSecondButtonReturn:
+                AppRelauncher.relaunch()
+            default:
+                break
             }
-            NSApp.terminate(nil)
         }
     }
 
