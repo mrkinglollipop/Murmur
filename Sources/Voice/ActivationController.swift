@@ -121,6 +121,18 @@ final class ActivationController {
     private let logger = Logger(subsystem: "com.matt.voice-dictation", category: "activation")
 
     private var eventTap: CFMachPort?
+
+    /// True while the push-to-talk event tap is installed.
+    var isListening: Bool { eventTap != nil }
+
+    /// Whether a failed tap install should show the Input Monitoring notice.
+    /// `AppDelegate` returns false during first-run onboarding, which shows
+    /// the permission inline instead.
+    var shouldShowInputMonitoringAlert: () -> Bool = { true }
+
+    /// The notice shows at most once per launch.
+    private var didShowInputMonitoringAlert = false
+    private var inputMonitoringGrantTimer: Timer?
     private var runLoopSource: CFRunLoopSource?
 
     private var fnLogicState = FnActivationLogic.State()
@@ -226,7 +238,7 @@ final class ActivationController {
 
     // MARK: - CGEvent tap installation
 
-    private func installEventTap() {
+    private func installEventTap(showNoticeOnFailure: Bool = true) {
         let mask = CGEventMask(1 << CGEventType.flagsChanged.rawValue)
 
         // Bridge self into a C-compatible refcon.  Released in stop() or on failure.
@@ -283,7 +295,9 @@ final class ActivationController {
                 Input Monitoring and enable Murmur, then relaunch.
                 """)
             vlog("TAP INSTALL FAILED — tapCreate returned nil (Input Monitoring not effective for this process)")
-            showInputMonitoringAlert()
+            if showNoticeOnFailure, shouldShowInputMonitoringAlert() {
+                presentInputMonitoringNoticeIfNeeded()
+            }
             ptr.release()
             selfPtr = nil
             return
@@ -542,28 +556,56 @@ final class ActivationController {
 
     // MARK: - Alerts
 
-    private func showInputMonitoringAlert() {
-        DispatchQueue.main.async {
+    /// Shows the Input Monitoring notice when the push-to-talk tap is not
+    /// installed, once per launch. Never quits: Settings, History and the
+    /// rest stay usable.
+    func presentInputMonitoringNoticeIfNeeded() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isListening, !self.didShowInputMonitoringAlert else { return }
+            self.didShowInputMonitoringAlert = true
             let alert = NSAlert()
-            alert.messageText = "Input Monitoring Permission Required"
+            alert.messageText = "Murmur can't hear your push-to-talk key"
             alert.informativeText = """
-                Murmur needs Input Monitoring access to detect the \
-                push-to-talk key globally.
-
-                Go to System Settings → Privacy & Security → Input Monitoring \
-                and enable "Murmur", then relaunch the app.
+                Allow Murmur in System Settings → Privacy & Security → \
+                Input Monitoring. Murmur offers to restart once you have.
                 """
             alert.alertStyle = .warning
             alert.addButton(withTitle: "Open System Settings")
-            alert.addButton(withTitle: "Quit")
+            alert.addButton(withTitle: "Restart Murmur")
+            alert.addButton(withTitle: "Later")
 
-            let response = alert.runModal()
-            if response == .alertFirstButtonReturn {
-                NSWorkspace.shared.open(
-                    URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!
-                )
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                NSWorkspace.shared.open(PermissionDestination.inputMonitoring.url)
+                self.watchForInputMonitoringGrant()
+            case .alertSecondButtonReturn:
+                MainActor.assumeIsolated { AppRelauncher.relaunch() }
+            default:
+                break
             }
-            NSApp.terminate(nil)
+        }
+    }
+
+    /// After "Open System Settings": once the permission is granted, try the
+    /// tap again; if macOS still refuses it in this process, offer a restart.
+    private func watchForInputMonitoringGrant() {
+        inputMonitoringGrantTimer?.invalidate()
+        inputMonitoringGrantTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            guard !self.isListening else { timer.invalidate(); return }
+            guard InputMonitoringPermission.isGranted() else { return }
+            timer.invalidate()
+            self.inputMonitoringGrantTimer = nil
+            self.installEventTap(showNoticeOnFailure: false)
+            guard !self.isListening else { return }
+            let alert = NSAlert()
+            alert.messageText = "Restart Murmur to finish"
+            alert.informativeText = "macOS applies Input Monitoring after Murmur restarts."
+            alert.addButton(withTitle: "Restart Murmur")
+            alert.addButton(withTitle: "Later")
+            if alert.runModal() == .alertFirstButtonReturn {
+                MainActor.assumeIsolated { AppRelauncher.relaunch() }
+            }
         }
     }
 

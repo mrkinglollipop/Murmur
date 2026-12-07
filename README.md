@@ -23,7 +23,7 @@ feature — the palette and Liquid Glass surfaces are tuned for a single look.
 - **Push-to-talk** — global activation (fn / Globe or Right Option) via a HID-level event tap
 - **Toggle-lock** — double-tap the activation key for hands-free recording
 - **Live HUD** — waveform feedback while you hold the key
-- **Local or cloud ASR** — on-device by default (WhisperKit, Parakeet, or Apple's built-in speech engine); optional BYO cloud keys (xAI, ElevenLabs, Gemini, Meta Muse)
+- **Local or cloud ASR** — Cohere Transcribe 2 on-device by default (Large with 16 GB or more, Nano below), WhisperKit also available; optional BYO cloud keys (xAI, ElevenLabs, Gemini, Meta Muse)
 - **Cleanup** — optional grammar / punctuation cleanup (on-device Apple Intelligence or cloud LLM), plus a separate **Remove filler words** toggle that works with every engine
 - **Voice edit** — select text, hold ⇧ with the dictation key, and speak an instruction
 - **Speaker gating** — optional "Focus on my voice" using an enrolled voice profile (experimental)
@@ -41,9 +41,12 @@ feature — the palette and Liquid Glass surfaces are tuned for a single look.
 
 Prefer a signed build from the Sparkle feed or a notarized DMG when available. After install:
 
-1. Open **Murmur** from Applications (menu-bar mic icon).
-2. Grant **Input Monitoring**, **Microphone**, and **Accessibility** when prompted (see [Permissions](#permissions) below).
-3. Hold **fn / Globe** (or your configured key), speak, and release.
+1. Open **Murmur** from Applications (menu-bar mic icon). Setup opens on first launch:
+   1. **Engine:** a local model (downloads once, keeps downloading in the background; progress shows in the menu-bar menu) or a cloud provider with your API key.
+   2. **Permissions:** Input Monitoring, Microphone and Accessibility on one screen (see [Permissions](#permissions) below). Input Monitoring needs a restart, offered in place.
+   3. **Key and language:** fn / Globe or Right Option, dictation language, open at login, sounds.
+   4. **Try it:** a test box to confirm dictation works.
+2. Hold **fn / Globe** (or your configured key), speak, and release. Replay setup any time from Settings.
 
 Updates install in-app via **Check for Updates…** when enabled.
 
@@ -104,14 +107,16 @@ Grant under **System Settings → Privacy & Security**. Quit and relaunch Murmur
 
 | Model | Engine | Notes |
 |-------|--------|-------|
-| Whisper large-v3-turbo | WhisperKit (CoreML) | Default; downloads on first use |
+| Cohere Transcribe 2 (MLX) | Python worker (`mlx-audio`) | Default on Macs with 16 GB or more. 2B, 14 languages; ~2.6 GB download |
+| Cohere Transcribe 2 Nano (MLX) | Python worker (`mlx-audio`) | Default below 16 GB. 450M, 14 languages; ~0.6 GB |
+| Whisper large-v3-turbo | WhisperKit (CoreML) | ~1.6 GB |
 | Whisper large-v3 | WhisperKit | |
 | distil-whisper large-v3 | WhisperKit | |
 | Whisper base | WhisperKit | Smaller / faster |
 | Parakeet TDT 0.6B v3 | Python sidecar | Requires `pip install parakeet-mlx` |
 | Apple (built in) | macOS SpeechAnalyzer | System-managed speech assets; nothing to download here |
 
-Manage models in **Settings → Engine → Local Model**. Model files live under `~/Library/Application Support/Voice/Models/`.
+The first Cohere download also sets up a one-time ~150 MB runtime. Setup offers the default and lets you pick another; manage models in **Settings → Engine → Local Model**. Model files live under `~/Library/Application Support/Voice/Models/`.
 
 ### Cloud (bring your own key)
 
@@ -147,9 +152,18 @@ Configure under **Settings → Text → Cleanup**. **Remove filler words** (um, 
 | `~/Library/Application Support/Voice/Recordings/` | Short retained captures for retry |
 | `~/Library/Application Support/Voice/Models/` | WhisperKit cache |
 | `*.corrupt.<timestamp>` next to a data file | A copy kept when Murmur could not read some or all of that file; Murmur shows a notice when it happens |
+| `~/Library/Application Support/Voice/Cohere/` | Cohere runtime (private Python venv) and model weights |
 | Temporary directory | Ephemeral capture files (removed after success) |
 
 Debug logging (`VOICE_DEBUG=1`) writes to a owner-only temp log. **Transcript text is never logged** — only counts and timing.
+
+---
+
+## Cohere Transcribe 2 (optional local engine)
+
+Pick **Cohere Transcribe 2 Nano (MLX)** or **Cohere Transcribe 2 (MLX)** in **Settings → Local Model** and press Download. The first download also sets up a private runtime under `~/Library/Application Support/Voice/Cohere/`: Murmur downloads its own pinned, checksum-verified copy of Python and `mlx-audio` (about 150 MB of packages on top of the model) and never uses or touches any Python you have installed. It needs Apple Silicon and an internet connection for that first download only.
+
+The model is loaded on demand (a couple of seconds on the first dictation after a pause) and its memory is freed about 20 seconds after you finish dictating, so nothing stays resident. If you prefer instant starts, turn on **Keep model loaded** in Settings → Local Model (off by default); then it is held for up to 15 idle minutes and preloaded at launch. Murmur's language setting is passed to the model (it auto-detects for languages outside Cohere's 14), and **Remove filler words** switches between Cohere's clean and verbatim transcripts. Deleting a model in Settings removes only that model's weights.
 
 ---
 
