@@ -409,6 +409,14 @@ final class RecordingHUD {
     static let localFallbackCaption = "Used this Mac · server unreachable"
     static let localFallbackAnnouncement = "Used this Mac because the server was unreachable."
 
+    /// "Dictation complete", plus the fix count and the fallback when present.
+    static func successAnnouncement(correctionCount: Int, usedLocalFallback: Bool) -> String {
+        var parts = ["Dictation complete."]
+        if correctionCount > 0 { parts.append("\(correctionCount) corrected.") }
+        if usedLocalFallback { parts.append(localFallbackAnnouncement) }
+        return parts.joined(separator: " ")
+    }
+
     /// Caption beside the success check: the fix count and/or the fallback.
     static func successCaption(correctionCount: Int, usedLocalFallback: Bool) -> String? {
         switch (correctionCount > 0, usedLocalFallback) {
@@ -431,10 +439,8 @@ final class RecordingHUD {
         }
         waveformView.setCorrectionCount(count)
         waveformView.setUsedLocalFallback(fellBack)
-        applyState(.success)
-        if fellBack, presentsWindows {
-            AccessibilityAnnouncement.post(Self.localFallbackAnnouncement, element: panel)
-        }
+        applyState(.success, announcement: count > 0 || fellBack
+            ? Self.successAnnouncement(correctionCount: count, usedLocalFallback: fellBack) : nil)
         collapseToCompactPill()
         waveformView.startAnimating()
         // Plain success is a quick flash; a fix count or the fallback line is
@@ -449,7 +455,10 @@ final class RecordingHUD {
             hide()
             return
         }
-        applyState(.clipboardFlash)
+        let fellBack = pendingLocalFallback
+        pendingLocalFallback = false
+        applyState(.clipboardFlash, announcement: fellBack
+            ? "\(State.clipboardFlash.accessibilityAnnouncement). \(Self.localFallbackAnnouncement)" : nil)
         collapseToCompactPill()
         waveformView.startAnimating()
         // "Left on clipboard" means the text did NOT inject — give the cue
@@ -537,9 +546,10 @@ final class RecordingHUD {
         }
     }
 
-    private func applyState(_ newState: State) {
+    /// One VoiceOver message: two back-to-back posts cut each other off.
+    private func applyState(_ newState: State, announcement: String? = nil) {
         if presentsWindows && (currentState != newState || !isVisible) {
-            AccessibilityAnnouncement.post(newState.accessibilityAnnouncement, element: panel)
+            AccessibilityAnnouncement.post(announcement ?? newState.accessibilityAnnouncement, element: panel)
         }
         currentState = newState
         waveformView.setState(newState)

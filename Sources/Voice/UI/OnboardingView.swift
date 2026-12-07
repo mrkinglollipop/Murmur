@@ -52,10 +52,9 @@ struct OnboardingView: View {
     @State private var cloudModel: CloudModel
     @State private var cloudKeyDraft = ""
     @State private var cloudCheck: CheckState = .idle
-    /// Mirrors ServerConnectionView's on/off, which it only turns on with a
-    /// valid address.
-    @AppStorage(SelfHostedConnection.useKey, store: VoiceDefaults.shared)
-    private var serverEnabled = false
+    /// Mirrors ServerConnectionView's saved on/off, which it only turns on
+    /// with a valid address. (@AppStorage can't observe the dotted key.)
+    @State private var serverEnabled = VoiceDefaults.shared.bool(forKey: SelfHostedConnection.useKey)
     @State private var localChoices: [OnboardingLocalOption]
     @State private var testText = ""
     /// Newest History entry when Try it opened; a newer dictation proves
@@ -353,9 +352,9 @@ struct OnboardingView: View {
 
     private var serverFields: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ServerConnectionView(settingsStore: settingsStore)
+            ServerConnectionView(settingsStore: settingsStore) { serverEnabled = $0 }
             if !serverEnabled {
-                Text("Enter the address, then turn on \u{201C}Use my Mac server\u{201D} to continue.")
+                Text("Enter the address, then turn on \u{201C}Use my Mac server for dictation\u{201D} to continue.")
                     .font(Theme.body(10.5))
                     .foregroundColor(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -737,15 +736,22 @@ struct OnboardingView: View {
         case .server:
             // ServerConnectionView already saved address, token and fallback.
             settingsStore.useCloudEngine = false
+            // The local model is the fallback when the server is unreachable.
+            if SelfHostedConnection.fallbackEnabled(VoiceDefaults.shared) {
+                settingsStore.selectedLocalModel = localModel
+            }
             settingsStore.applySelfHostedSettings()
         }
     }
 
     /// Onboarding picks one engine, so local or cloud turns the server off.
     private func turnOffServer() {
-        guard serverEnabled else { return }
+        let defaults = VoiceDefaults.shared
+        guard defaults.bool(forKey: SelfHostedConnection.useKey) else { return }
+        defaults.set(false, forKey: SelfHostedConnection.useKey)
         serverEnabled = false
         settingsStore.applySelfHostedSettings()
+        NotificationCenter.default.post(name: .murmurServerSettingsChanged, object: nil)
     }
 
     private func saveCloudKey() {

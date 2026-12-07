@@ -191,6 +191,12 @@ final class OnboardingFlowTests: XCTestCase {
                        "3 corrected · used this Mac")
     }
 
+    func testSuccessAnnouncementIsOneMessage() {
+        XCTAssertEqual(RecordingHUD.successAnnouncement(correctionCount: 0, usedLocalFallback: false), "Dictation complete.")
+        XCTAssertEqual(RecordingHUD.successAnnouncement(correctionCount: 2, usedLocalFallback: true),
+                       "Dictation complete. 2 corrected. " + RecordingHUD.localFallbackAnnouncement)
+    }
+
     func testFallbackMenuLineIsNeutral() {
         XCTAssertEqual(AppDelegate.serverFallbackMenuLine, "Mac server unreachable · using this Mac")
         XCTAssertFalse(AppDelegate.serverFallbackMenuLine.localizedCaseInsensitiveContains("error"))

@@ -168,11 +168,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             },
             NotificationCenter.default.addObserver(forName: .murmurServerAnswered, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, self.serverFallbackMenuTitle != nil else { return }
-                    self.serverFallbackMenuTitle = nil
-                    self.rebuildStatusMenu()
-                }
+                MainActor.assumeIsolated { self?.clearServerFallbackMenuLine() }
+            },
+            // New server settings start fresh (and switching it off hides the line).
+            NotificationCenter.default.addObserver(forName: .murmurServerSettingsChanged, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.clearServerFallbackMenuLine() }
             },
         ]
 
@@ -541,13 +541,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updater: updaterController,
             outage: outageNotice,
             downloadTitle: modelDownloadMenuTitle,
-            // Hidden once the server is switched off in Settings.
-            serverFallbackTitle: VoiceDefaults.shared.bool(forKey: SelfHostedConnection.useKey)
-                ? serverFallbackMenuTitle : nil
+            serverFallbackTitle: serverFallbackMenuTitle
         )
     }
 
-    static let serverFallbackMenuLine = "Mac server unreachable · using this Mac"
+    private func clearServerFallbackMenuLine() {
+        guard serverFallbackMenuTitle != nil else { return }
+        serverFallbackMenuTitle = nil
+        rebuildStatusMenu()
+    }
+
+    nonisolated static let serverFallbackMenuLine = "Mac server unreachable · using this Mac"
 
     /// "Downloading Whisper large-v3-turbo · 42%" while any local model is
     /// downloading, else nil. Whole percents, so the menu rebuilds at most

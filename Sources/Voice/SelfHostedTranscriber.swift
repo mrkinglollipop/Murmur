@@ -138,6 +138,8 @@ extension Notification.Name {
     /// Posted when a dictation was transcribed by the server (clears the
     /// menu-bar fallback line).
     static let murmurServerAnswered = Notification.Name("MurmurServerAnswered")
+    /// Posted when the user edits the server settings (clears the menu line).
+    static let murmurServerSettingsChanged = Notification.Name("MurmurServerSettingsChanged")
 }
 
 enum SelfHostedConnection {
