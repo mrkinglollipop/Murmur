@@ -3,8 +3,8 @@ import XCTest
 
 final class SelfHostedConfigTests: XCTestCase {
     func testParseAddsSchemeAndTrimsSlash() {
-        let c = SelfHostedConfig.parse(address: " mini.local:8787/ ", token: " t ")
-        XCTAssertEqual(c?.baseURL.absoluteString, "http://mini.local:8787")
+        let c = SelfHostedConfig.parse(address: " mini.local:8790/ ", token: " t ")
+        XCTAssertEqual(c?.baseURL.absoluteString, "http://mini.local:8790")
         XCTAssertEqual(c?.token, "t")
     }
     func testParseKeepsHTTPS() {

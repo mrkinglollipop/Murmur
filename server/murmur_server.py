@@ -99,4 +99,4 @@ async def transcriptions(
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host=os.environ.get("MURMUR_HOST", "127.0.0.1"),
-                port=int(os.environ.get("MURMUR_PORT", "8787")))
+                port=int(os.environ.get("MURMUR_PORT", "8790")))

@@ -10,7 +10,7 @@ struct SelfHostedConfig: Equatable {
     var baseURL: URL
     var token: String
 
-    /// Accepts "mini.local:8787", "http://host:8787/" and similar; defaults to http.
+    /// Accepts "mini.local:8790", "http://host:8790/" and similar; defaults to http.
     static func parse(address: String, token: String) -> SelfHostedConfig? {
         var s = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
