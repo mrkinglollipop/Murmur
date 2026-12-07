@@ -1946,6 +1946,9 @@ final class AudioRecorder {
                     self.clearPendingHeldCaretSnapshot()
                     self.hud.claimHold(heldCaretToken)
                     self.asrSelector.onFailure?(.micStartFailed)
+                    self.wantsRecording = false
+                    self.maxHoldWork?.cancel()
+                    self.maxHoldWork = nil
                     self.onTerminalCaptureFailure?()
                     return
                 }

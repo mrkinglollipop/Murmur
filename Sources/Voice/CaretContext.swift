@@ -302,7 +302,7 @@ enum CaretContext {
     }
 
     private static let attachingFirstCharacters: Set<Character> = [
-        ".", ",", ";", ":", "!", "?", ")", "]", "}", "%", "\u{201D}", "\u{2019}", "\u{2026}",
+        ".", ",", ";", ":", "!", "?", ")", "]", "}", "%", "\u{201D}", "\u{2026}",
     ]
     private static let closingQuotes: Set<Character> = ["\u{201D}", "\u{2019}"]
 

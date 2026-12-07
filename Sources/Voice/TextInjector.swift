@@ -285,8 +285,15 @@ final class TextInjector {
 
     /// Items a password manager marked Concealed/Transient are never snapshotted:
     /// restoring one would put a password back after its manager auto-cleared it.
+    /// Murmur's own paste writes carry the Concealed marker too; this tag tells
+    /// them apart from a password manager's.
+    static let ownedPasteboardType = NSPasteboard.PasteboardType(
+        rawValue: "com.matt.voice-dictation.owned-paste"
+    )
+
     static func isSensitivePasteboardItem(types: [NSPasteboard.PasteboardType]) -> Bool {
-        types.contains(concealedPasteboardType) || types.contains(transientPasteboardType)
+        guard !types.contains(ownedPasteboardType) else { return false }
+        return types.contains { ClipboardTypeFilter.ignored.contains($0.rawValue) }
     }
 
     enum InsertDeliveryPath: String, Equatable {
@@ -536,8 +543,10 @@ final class TextInjector {
     /// are dropped. Still strictly narrower than the previous behavior, which
     /// dropped everything except plain text.
     static func pasteboardSnapshot(from pasteboard: NSPasteboard) -> PasteboardSnapshot {
-        (pasteboard.pasteboardItems ?? []).compactMap { item in
-            if isSensitivePasteboardItem(types: item.types) { return nil }
+        let items = pasteboard.pasteboardItems ?? []
+        // One sensitive item taints the whole pasteboard (same rule as the clipboard watcher).
+        if items.contains(where: { isSensitivePasteboardItem(types: $0.types) }) { return [] }
+        return items.compactMap { item in
             var representations: [NSPasteboard.PasteboardType: Data] = [:]
             for type in item.types {
                 if let data = item.data(forType: type) {
@@ -609,6 +618,7 @@ final class TextInjector {
         beginLocalOnlyTransientWrite(on: pasteboard)
         pasteboard.setString(text, forType: .string)
         pasteboard.setData(Data(), forType: concealedPasteboardType)
+        pasteboard.setData(Data(), forType: ownedPasteboardType)
     }
 
     /// True when `pasteboard` currently holds exactly `expected` as `.string`.

@@ -371,9 +371,11 @@ final class ActivationController {
                 recorder.stopRecording()
             case .scheduleHoldTimer(let deadline):
                 holdTimer?.cancel()
-                var work: DispatchWorkItem!
-                work = DispatchWorkItem { [weak self, weak work] in
-                    guard let self, let work else { return }
+                // Weak box, assigned after creation: `self.holdTimer` owns the item,
+                // and the closure must not own itself (retain cycle).
+                weak var weakWork: DispatchWorkItem?
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, let work = weakWork else { return }
                     guard Self.shouldFireHoldTimer(
                         work: work,
                         current: self.holdTimer,
@@ -399,6 +401,7 @@ final class ActivationController {
                         }
                     }
                 }
+                weakWork = work
                 holdTimer = work
                 let delay = max(0, deadline.timeIntervalSinceNow)
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)

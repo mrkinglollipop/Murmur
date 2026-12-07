@@ -184,7 +184,7 @@ struct SaveFailureNotice: Equatable {
     /// Shows a failure once per distinct message: repeats of a dismissed
     /// failure stay quiet, a different failure surfaces again.
     mutating func report(_ message: String) {
-        guard lastReported != message, self.message == nil else { return }
+        guard lastReported != message else { return }
         lastReported = message
         self.message = message
     }
