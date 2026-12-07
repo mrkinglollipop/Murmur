@@ -10,11 +10,20 @@ while [ $# -gt 0 ]; do case "$1" in
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DIR="$HOME/.murmur-server"; LABEL="com.murmur.server"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+PY="${PYTHON:-python3}"
+"$PY" -c 'import sys; sys.exit(sys.version_info < (3,11))' || {
+  echo "Python 3.11+ required (found: $("$PY" --version 2>&1)). Install one (brew install python@3.12) or set PYTHON=/path/to/python3.12"; exit 1; }
 mkdir -p "$DIR" "$HOME/Library/LaunchAgents"
-python3 -m venv "$DIR/venv"
+"$PY" -m venv "$DIR/venv"
 "$DIR/venv/bin/pip" install -q -r "$HERE/requirements.txt"
 cp "$HERE/murmur_server.py" "$DIR/"
-[ -f "$DIR/token" ] || { umask 077; openssl rand -hex 24 > "$DIR/token"; }
+# Fetch the model now (not inside the first dictation) without loading it into memory.
+(cd "$DIR" && MURMUR_MODEL="$MODEL" "$DIR/venv/bin/python" -c "
+import murmur_server as m
+from huggingface_hub import snapshot_download
+snapshot_download(m.MODEL_REPO, revision=m.REVISION)
+") 2>/dev/null || true
+[ -s "$DIR/token" ] || { umask 077; openssl rand -hex 24 > "$DIR/token"; }
 TOKEN="$(cat "$DIR/token")"
 cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
@@ -35,6 +44,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do  # bootout is async; retry until the old job i
   sleep 1
 done
 launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || { echo "launchd could not start the server"; exit 1; }
+chmod 600 "$PLIST"
 echo; echo "Murmur server starting (first run downloads the model; watch $DIR/server.log)."
 echo "In Murmur: Settings -> Server"
 echo "  Address: http://$(scutil --get LocalHostName 2>/dev/null || hostname).local:$PORT"

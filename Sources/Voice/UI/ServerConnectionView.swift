@@ -13,6 +13,8 @@ struct ServerConnectionView: View {
     @State private var token = KeychainStore().key(for: SelfHostedConnection.tokenAccount) ?? ""
     @State private var fallback = SelfHostedConnection.fallbackEnabled(VoiceDefaults.shared)
     @State private var check: Check = .idle
+    @State private var testTask: Task<Void, Never>?
+    @State private var savedToken = KeychainStore().key(for: SelfHostedConnection.tokenAccount) ?? ""
 
     private var config: SelfHostedConfig? { SelfHostedConfig.parse(address: address, token: token) }
 
@@ -45,13 +47,13 @@ struct ServerConnectionView: View {
                 .font(Theme.body(12))
                 .foregroundColor(Theme.textPrimary)
 
-            Text("The token is stored in your macOS Keychain. Plain http is fine on your home network or over Tailscale; use https anywhere else. Setup: server/README.md in the Murmur repository.")
+            Text("The token is stored in your macOS Keychain. Plain http works on your home network and over Tailscale (names ending in ts.net, or the 100.x address); use https anywhere else. The first Test asks macOS for Local Network access: allow it. Setup: server/README.md in the Murmur repository.")
                 .font(Theme.body(10))
                 .foregroundColor(Theme.textSecondary)
         }
         .onChange(of: enabled) { _, _ in persist() }
-        .onChange(of: address) { _, _ in check = .idle; persist() }
-        .onChange(of: token) { _, _ in check = .idle; persist() }
+        .onChange(of: address) { _, _ in testTask?.cancel(); check = .idle; persist() }
+        .onChange(of: token) { _, _ in testTask?.cancel(); check = .idle; persist() }
         .onChange(of: fallback) { _, _ in persist() }
     }
 
@@ -60,20 +62,24 @@ struct ServerConnectionView: View {
         if let config { defaults.set(config.baseURL.absoluteString, forKey: SelfHostedConnection.addressKey) }
         defaults.set(enabled && config != nil, forKey: SelfHostedConnection.useKey)
         defaults.set(fallback, forKey: SelfHostedConnection.fallbackKey)
-        KeychainStore().setKey(token.trimmingCharacters(in: .whitespacesAndNewlines),
-                               for: SelfHostedConnection.tokenAccount)
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed != savedToken {
+            KeychainStore().setKey(trimmed, for: SelfHostedConnection.tokenAccount)
+            savedToken = trimmed
+        }
         settingsStore.applySelfHostedSettings()
     }
 
     private func runTest() {
         guard let config else { return }
         check = .testing
-        Task {
+        testTask?.cancel()
+        testTask = Task {
             do {
                 try await SelfHostedTranscriptionService(config: config).checkConnection()
-                check = .ok
+                if !Task.isCancelled { check = .ok }
             } catch {
-                check = .failed(error.localizedDescription)
+                if !Task.isCancelled { check = .failed(error.localizedDescription) }
             }
         }
     }

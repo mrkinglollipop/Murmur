@@ -16,7 +16,8 @@ struct SelfHostedConfig: Equatable {
         if !s.contains("://") { s = "http://" + s }
         while s.hasSuffix("/") { s.removeLast() }
         guard let url = URL(string: s), let host = url.host, !host.isEmpty,
-              url.scheme == "http" || url.scheme == "https" else { return nil }
+              url.user == nil, url.password == nil,   // never keep credentials in the stored address
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
         return SelfHostedConfig(baseURL: url, token: token.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }
@@ -61,6 +62,9 @@ final class SelfHostedTranscriptionService {
         let boundary = "Boundary-\(UUID().uuidString)"
         var req = URLRequest(url: config.baseURL.appendingPathComponent("v1/audio/transcriptions"))
         req.httpMethod = "POST"
+        // The server sends nothing while it loads the model and decodes; the
+        // session's 20 s idle timeout would cut a long dictation off.
+        req.timeoutInterval = 110
         if !config.token.isEmpty {
             req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
         }
@@ -84,7 +88,8 @@ final class SelfHostedTranscriptionService {
 /// ASR engine backed by the user's Murmur server. Used instead of the local
 /// engine while server mode is on (cloud mode, when selected, still wins).
 final class SelfHostedEngine: ASREngine {
-    let id = "server:cohere"
+    /// Becomes the local engine's id if a dictation fell back, so history is accurate.
+    private(set) var id = "server:cohere"
     let displayName = "My Mac server"
     var language: String
     var removeFillers: Bool
@@ -107,10 +112,16 @@ final class SelfHostedEngine: ASREngine {
                 language: CohereEngine.workerLanguage(for: language),
                 transcriptMode: CohereEngine.transcriptMode(removeFillers: removeFillers))
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
             guard let fallback else { throw error }
             vlog("self-hosted server failed (\(error.localizedDescription)) — falling back to local model")
             NotificationCenter.default.post(name: .murmurServerFellBack, object: nil)
-            do { return try await fallback().transcribe(audioURL: audioURL) }
+            do {
+                let local = fallback()
+                let text = try await local.transcribe(audioURL: audioURL)
+                id = local.id
+                return text
+            }
             catch { throw SelfHostedError(message: "server unreachable and the local model is not available (\(error.localizedDescription))") }
         }
     }
