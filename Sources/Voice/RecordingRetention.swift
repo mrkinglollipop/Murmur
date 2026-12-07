@@ -21,6 +21,26 @@ enum RecordingRetention {
     /// Default size budget when Settings has never been set — 200 MB.
     static let defaultBudgetMB = 200
 
+    /// Retained recordings whose transcription is still running. A later hold's
+    /// prune must not delete them (the earlier take would then fail to read).
+    private static let inFlightLock = NSLock()
+    private static var inFlightPaths: Set<String> = []
+
+    static func markInFlight(_ url: URL) {
+        inFlightLock.lock(); defer { inFlightLock.unlock() }
+        inFlightPaths.insert(normalizedPath(url.path))
+    }
+
+    static func clearInFlight(_ url: URL) {
+        inFlightLock.lock(); defer { inFlightLock.unlock() }
+        inFlightPaths.remove(normalizedPath(url.path))
+    }
+
+    private static func inFlightSnapshot() -> Set<String> {
+        inFlightLock.lock(); defer { inFlightLock.unlock() }
+        return inFlightPaths
+    }
+
     /// Injectable for tests. Production uses Application Support/Voice/Recordings.
     static var recordingsDirectoryOverride: URL?
 
@@ -85,7 +105,9 @@ enum RecordingRetention {
         transcribe: (URL, URL?, @escaping () -> Void) -> Void
     ) {
         let retainedURL = retain(from: tempURL, keepPaths: keepPaths, maxBytes: maxBytes)
+        if let retainedURL { markInFlight(retainedURL) }
         transcribe(retainedURL ?? tempURL, retainedURL) {
+            if let retainedURL { clearInFlight(retainedURL) }
             try? FileManager.default.removeItem(at: tempURL)
         }
     }
@@ -266,17 +288,21 @@ enum RecordingRetention {
         process.currentDirectoryURL = staging
         let errPipe = Pipe()
         process.standardError = errPipe
-        process.standardOutput = Pipe()
+        // An unread stdout pipe can fill and block zip forever; discard it.
+        process.standardOutput = FileHandle.nullDevice
 
+        let errData: Data
         do {
             try process.run()
+            // Drain stderr before waiting so a chatty zip cannot fill the pipe
+            // and deadlock against waitUntilExit.
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
         } catch {
             throw ExportError.zipFailed(error.localizedDescription)
         }
 
         guard process.terminationStatus == 0, fileManager.fileExists(atPath: archive.path) else {
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             let errText = String(data: errData, encoding: .utf8) ?? "zip exit \(process.terminationStatus)"
             throw ExportError.zipFailed(errText)
         }
@@ -298,7 +324,7 @@ enum RecordingRetention {
     ) {
         guard let urls = try? listedRecordings(in: directory) else { return }
         // Normalize so /var vs /private/var (and symlink forms) still protect.
-        let protected = Set(keepPaths.map { normalizedPath($0) })
+        let protected = Set(keepPaths.map { normalizedPath($0) }).union(inFlightSnapshot())
 
         // Newest first (same order as listedRecordings).
         // Count prune: among unprotected, keep only the newest maxCount.
