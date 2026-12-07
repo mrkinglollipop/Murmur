@@ -102,6 +102,8 @@ Grant under **System Settings → Privacy & Security**. Quit and relaunch Murmur
 | Whisper large-v3 | WhisperKit | |
 | distil-whisper large-v3 | WhisperKit | |
 | Whisper base | WhisperKit | Smaller / faster |
+| Cohere Transcribe 2 Nano (MLX) | Python worker (`mlx-audio`) | 450M, 14 languages; ~0.6 GB plus one-time runtime setup |
+| Cohere Transcribe 2 (MLX) | Python worker (`mlx-audio`) | 2B, 14 languages; ~2.6 GB download |
 | Parakeet TDT 0.6B v3 | Python sidecar | Requires `pip install parakeet-mlx` |
 
 Manage models in **Settings → Local Model**. Model files live under `~/Library/Application Support/Voice/Models/`.
@@ -139,9 +141,18 @@ Configure under **Settings → Cleanup**.
 | `~/Library/Application Support/Voice/` | History, dictionary, snippets, transforms, style, `voice-profile.json`, `scratchpad.json`, `corrections-log.json`, and `blocklist.json` |
 | `~/Library/Application Support/Voice/Recordings/` | Short retained captures for retry |
 | `~/Library/Application Support/Voice/Models/` | WhisperKit cache |
+| `~/Library/Application Support/Voice/Cohere/` | Cohere runtime (private Python venv) and model weights |
 | Temporary directory | Ephemeral capture files (removed after success) |
 
 Debug logging (`VOICE_DEBUG=1`) writes to a owner-only temp log. **Transcript text is never logged** — only counts and timing.
+
+---
+
+## Cohere Transcribe 2 (optional local engine)
+
+Pick **Cohere Transcribe 2 Nano (MLX)** or **Cohere Transcribe 2 (MLX)** in **Settings → Local Model** and press Download. The first download also sets up a private runtime under `~/Library/Application Support/Voice/Cohere/`: Murmur downloads its own pinned, checksum-verified copy of Python and `mlx-audio` (about 150 MB of packages on top of the model) and never uses or touches any Python you have installed. It needs Apple Silicon and an internet connection for that first download only.
+
+The model is loaded on demand (a couple of seconds on the first dictation after a pause) and its memory is freed about 20 seconds after you finish dictating, so nothing stays resident. If you prefer instant starts, turn on **Keep model loaded** in Settings → Local Model (off by default); then it is held for up to 15 idle minutes and preloaded at launch. Murmur's language setting is passed to the model (it auto-detects for languages outside Cohere's 14), and **Remove filler words** switches between Cohere's clean and verbatim transcripts. Deleting a model in Settings removes only that model's weights.
 
 ---
 

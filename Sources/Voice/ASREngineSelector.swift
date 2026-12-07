@@ -13,6 +13,9 @@ enum ASREngineID: String, CaseIterable {
 
     /// Parakeet — Python/MLX sidecar via `parakeet-mlx`.
     case parakeet   = "parakeet"
+
+    /// Cohere Transcribe 2 / Nano — persistent Python/MLX worker via `mlx-audio`.
+    case cohere     = "cohere"
 }
 
 // MARK: - Selector
@@ -307,6 +310,10 @@ final class ASREngineSelector {
             if let apple = cached as? AppleSpeechEngine {
                 apple.language = selectedLanguage
             }
+            if let cohere = cached as? CohereEngine {
+                cohere.language = selectedLanguage
+                cohere.removeFillers = removeFillerWordsEnabled
+            }
             return cached
         }
         let engine = buildEngine(for: selectedModel)
@@ -429,6 +436,9 @@ final class ASREngineSelector {
         if let wk = engine as? WhisperKitEngine {
             Task.detached(priority: .utility) { await wk.prewarm() }
         }
+        if let cohere = engine as? CohereEngine {
+            Task.detached(priority: .utility) { await cohere.prewarm() }
+        }
     }
 
     /// Constructs the concrete engine backing a given `LocalModel`. Every
@@ -452,6 +462,12 @@ final class ASREngineSelector {
             )
         case .parakeet:
             return ParakeetEngine()
+        case .cohere:
+            return CohereEngine(
+                model: model,
+                language: selectedLanguage,
+                removeFillers: removeFillerWordsEnabled
+            )
         }
     }
 

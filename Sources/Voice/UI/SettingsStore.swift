@@ -321,6 +321,18 @@ final class SettingsStore: ObservableObject {
     /// Applies conservative local hesitation cleanup without a model request.
     /// Gemini also uses its existing smart mode; ElevenLabs remains verbatim
     /// because provider disfluency removal can swallow deliberate corrections.
+    /// Cohere only: keep the model in memory between dictations (off by
+    /// default; otherwise it is released right after each use).
+    @Published var cohereKeepModelLoaded: Bool = VoiceDefaults.shared.bool(forKey: CohereWorker.keepLoadedDefaultsKey) {
+        didSet {
+            defaults.set(cohereKeepModelLoaded, forKey: CohereWorker.keepLoadedDefaultsKey)
+            Task { await CohereWorker.shared.keepLoadedSettingChanged() }
+            if cohereKeepModelLoaded, selectedLocalModel.engineID == .cohere {
+                asrEngineSelector?.prewarmSelectedModelIfLocal()
+            }
+        }
+    }
+
     @Published var removeFillerWords: Bool {
         didSet {
             defaults.set(removeFillerWords, forKey: Keys.removeFillerWords)
@@ -985,6 +997,11 @@ final class SettingsStore: ObservableObject {
     /// cloud mode is on but no key is available.
     private func applyLocalModel() {
         asrEngineSelector?.selectedModel = selectedLocalModel
+        // Cohere loads on demand; only prewarm when the user opted into
+        // keeping it loaded.
+        if selectedLocalModel.engineID == .cohere, cohereKeepModelLoaded {
+            asrEngineSelector?.prewarmSelectedModelIfLocal()
+        }
     }
 
     /// Pushes the cloud engine choice + Keychain lookup closure onto the
