@@ -4,8 +4,7 @@ import Foundation
 
 /// Batch transcription against a user-run Murmur server (see `server/README.md`),
 /// which exposes an OpenAI-compatible `POST /v1/audio/transcriptions`.
-/// Not wired into the engine selector yet: it needs a Settings entry and a
-/// selector case, which depend on the Cohere engine PR landing first.
+/// Wired in through `SelfHostedEngine` and `ASREngineSelector.selfHostedConfig`.
 struct SelfHostedConfig: Equatable {
     var baseURL: URL
     var token: String
@@ -43,7 +42,7 @@ final class SelfHostedTranscriptionService {
         }
     }
 
-    func transcribe(audioURL: URL, language: String) async throws -> String {
+    func transcribe(audioURL: URL, language: String, transcriptMode: String = "clean") async throws -> String {
         let payload: (data: Data, fileName: String, mimeType: String)
         do { payload = try CloudAudioTranscoder.wavUploadPayload(from: audioURL) }
         catch { throw SelfHostedError(message: "audio transcode failed: \(error.localizedDescription)") }
@@ -57,7 +56,8 @@ final class SelfHostedTranscriptionService {
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         req.httpBody = HTTPClient.multipartBody(
             boundary: boundary, fileData: payload.data, fileName: payload.fileName,
-            mimeType: payload.mimeType, fields: ["language": language.isEmpty ? "auto" : language])
+            mimeType: payload.mimeType, fields: ["language": language.isEmpty ? "auto" : language,
+                     "transcript_mode": transcriptMode])
 
         let (data, resp) = try await HTTPClient.session.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
@@ -65,5 +65,45 @@ final class SelfHostedTranscriptionService {
             throw SelfHostedError(message: status == 401 ? "token rejected (HTTP 401)" : "HTTP \(status)")
         }
         return try JSONDecoder().decode(Response.self, from: data).text
+    }
+}
+
+// MARK: - Engine
+
+/// ASR engine backed by the user's Murmur server. Used instead of the local
+/// engine while server mode is on (cloud mode, when selected, still wins).
+final class SelfHostedEngine: ASREngine {
+    let id = "server:cohere"
+    let displayName = "My Mac server"
+    var language: String
+    var removeFillers: Bool
+    private let service: SelfHostedTranscriptionService
+
+    init(config: SelfHostedConfig, language: String, removeFillers: Bool) {
+        self.service = SelfHostedTranscriptionService(config: config)
+        self.language = language
+        self.removeFillers = removeFillers
+    }
+
+    func transcribe(audioURL: URL) async throws -> String {
+        try await service.transcribe(
+            audioURL: audioURL,
+            language: CohereEngine.workerLanguage(for: language),
+            transcriptMode: CohereEngine.transcriptMode(removeFillers: removeFillers))
+    }
+}
+
+/// Reads the connection saved by onboarding / Settings:
+/// defaults `voice.settings.useSelfHostedServer` and `voice.settings.selfHostedAddress`,
+/// token in the Keychain under account `selfHostedServer`.
+enum SelfHostedConnection {
+    static let useKey = "voice.settings.useSelfHostedServer"
+    static let addressKey = "voice.settings.selfHostedAddress"
+    static let tokenAccount = "selfHostedServer"
+
+    static func current(defaults: UserDefaults, readToken: (String) -> String?) -> SelfHostedConfig? {
+        guard defaults.bool(forKey: useKey),
+              let address = defaults.string(forKey: addressKey) else { return nil }
+        return SelfHostedConfig.parse(address: address, token: readToken(tokenAccount) ?? "")
     }
 }

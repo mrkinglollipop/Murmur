@@ -15,3 +15,24 @@ final class SelfHostedConfigTests: XCTestCase {
         XCTAssertNil(SelfHostedConfig.parse(address: "ftp://x", token: ""))
     }
 }
+
+final class SelfHostedConnectionTests: XCTestCase {
+    private func suite() -> UserDefaults {
+        let d = UserDefaults(suiteName: "SelfHostedConnectionTests.\(UUID().uuidString)")!
+        return d
+    }
+    func testOffByDefault() {
+        XCTAssertNil(SelfHostedConnection.current(defaults: suite(), readToken: { _ in "t" }))
+    }
+    func testOnReadsAddressAndToken() {
+        let d = suite()
+        d.set(true, forKey: SelfHostedConnection.useKey)
+        d.set("mini.local:8790", forKey: SelfHostedConnection.addressKey)
+        let c = SelfHostedConnection.current(defaults: d, readToken: { $0 == "selfHostedServer" ? "tok" : nil })
+        XCTAssertEqual(c?.baseURL.absoluteString, "http://mini.local:8790")
+        XCTAssertEqual(c?.token, "tok")
+    }
+    func testEngineHistoryName() {
+        XCTAssertEqual(EngineDisplayName.displayName(for: "server:cohere"), "My Mac server")
+    }
+}
