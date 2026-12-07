@@ -279,6 +279,16 @@ final class TextInjector {
         rawValue: "org.nspasteboard.ConcealedType"
     )
 
+    static let transientPasteboardType = NSPasteboard.PasteboardType(
+        rawValue: "org.nspasteboard.TransientType"
+    )
+
+    /// Items a password manager marked Concealed/Transient are never snapshotted:
+    /// restoring one would put a password back after its manager auto-cleared it.
+    static func isSensitivePasteboardItem(types: [NSPasteboard.PasteboardType]) -> Bool {
+        types.contains(concealedPasteboardType) || types.contains(transientPasteboardType)
+    }
+
     enum InsertDeliveryPath: String, Equatable {
         case confirmed
         case confirmedOnRetry
@@ -527,6 +537,7 @@ final class TextInjector {
     /// dropped everything except plain text.
     static func pasteboardSnapshot(from pasteboard: NSPasteboard) -> PasteboardSnapshot {
         (pasteboard.pasteboardItems ?? []).compactMap { item in
+            if isSensitivePasteboardItem(types: item.types) { return nil }
             var representations: [NSPasteboard.PasteboardType: Data] = [:]
             for type in item.types {
                 if let data = item.data(forType: type) {

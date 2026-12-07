@@ -226,7 +226,13 @@ final class VoiceGate {
 
     private let profileStore: VoiceProfileStore
     private let embeddingProvider: SpeakerEmbeddingProviding
-    private var sensitivity: VoiceGateSensitivity
+    private let sensitivityLock = NSLock()
+    private var _sensitivity: VoiceGateSensitivity
+    /// Written from the UI, read from the evaluation queue.
+    private var sensitivity: VoiceGateSensitivity {
+        get { sensitivityLock.withLock { _sensitivity } }
+        set { sensitivityLock.withLock { _sensitivity = newValue } }
+    }
     let modelId: String
 
     init(
@@ -237,7 +243,7 @@ final class VoiceGate {
     ) {
         self.profileStore = profileStore
         self.embeddingProvider = embeddingProvider
-        self.sensitivity = sensitivity
+        self._sensitivity = sensitivity
         self.modelId = modelId
     }
 

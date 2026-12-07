@@ -151,6 +151,24 @@ final class CaretContextTests: XCTestCase {
         )
     }
 
+    func testShouldPrependSpace_attachingFirstCharSkipsSpace() {
+        for first: Character in [",", ".", ")", "\u{201D}"] {
+            XCTAssertFalse(
+                CaretContext.shouldPrependSpace(precedingChar: .known("d"), transcriptFirstChar: first),
+                "No space before '\(first)'"
+            )
+        }
+    }
+
+    func testShouldPrependSpace_afterClosingQuote() {
+        XCTAssertTrue(
+            CaretContext.shouldPrependSpace(precedingChar: .known("\u{201D}"), transcriptFirstChar: "T")
+        )
+        XCTAssertFalse(
+            CaretContext.shouldPrependSpace(precedingChar: .known("\u{201D}"), transcriptFirstChar: ",")
+        )
+    }
+
     // MARK: - Start of field
 
     func testShouldPrependSpace_startOfField() {

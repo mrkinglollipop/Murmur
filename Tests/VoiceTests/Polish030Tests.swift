@@ -75,14 +75,16 @@ final class Polish030Tests: XCTestCase {
         }
     }
 
-    func testSaveFailureNoticeOnlyReportsOnceEvenAfterDismissal() {
+    func testSaveFailureNoticeReportsEachDistinctFailureOnce() {
         var notice = SaveFailureNotice()
         notice.report("First failure")
         notice.report("Second failure")
         XCTAssertEqual(notice.message, "First failure")
         notice.dismiss()
-        notice.report("Third failure")
+        notice.report("First failure")
         XCTAssertNil(notice.message)
+        notice.report("Third failure")
+        XCTAssertEqual(notice.message, "Third failure")
     }
 
     @MainActor
@@ -344,5 +346,11 @@ final class Polish030Tests: XCTestCase {
         XCTAssertEqual(LearnToastHUD.suggestionAnnouncement(count: 1), "Dictionary suggestion. Add it?")
         XCTAssertEqual(LearnToastHUD.suggestionAnnouncement(count: 3), "3 dictionary suggestions. Add them?")
         XCTAssertEqual(LearnToastHUD.addedAnnouncement(count: 1), "Added to dictionary")
+    }
+
+    func testHUDScreenPrefersFocusedScreenOverMouse() {
+        XCTAssertEqual(HUDScreen.pick(focused: "focused", underMouse: "mouse"), "focused")
+        XCTAssertEqual(HUDScreen.pick(focused: String?.none, underMouse: "mouse"), "mouse")
+        XCTAssertNil(HUDScreen.pick(focused: String?.none, underMouse: String?.none))
     }
 }

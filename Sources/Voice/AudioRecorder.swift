@@ -1923,6 +1923,8 @@ final class AudioRecorder {
                 ) else { return }
                 self.hud.claimHold(heldCaretToken)
                 self.asrSelector.onFailure?(.secureInputBlocked)
+                // Release the activation latch so the next fn tap isn't swallowed.
+                self.onTerminalCaptureFailure?()
             }
             return
         }
@@ -1944,6 +1946,7 @@ final class AudioRecorder {
                     self.clearPendingHeldCaretSnapshot()
                     self.hud.claimHold(heldCaretToken)
                     self.asrSelector.onFailure?(.micStartFailed)
+                    self.onTerminalCaptureFailure?()
                     return
                 }
                 guard self.wantsRecording else {
@@ -2835,6 +2838,8 @@ final class AudioRecorder {
             self?.cancelProcessingWatchdog()
             self?.hud.hide()
             self?.asrSelector.onFailure?(.secureInputBlocked)
+            // A re-press may already own a newer hold; only release an idle latch.
+            if self?.wantsRecording == false { self?.onTerminalCaptureFailure?() }
         }
     }
 

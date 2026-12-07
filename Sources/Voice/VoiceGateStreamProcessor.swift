@@ -35,7 +35,13 @@ final class VoiceGateStreamProcessor {
         interleaved: false
     )!
 
-    var isActive = true
+    private let activeLock = NSLock()
+    private var _isActive = true
+    /// Flipped from the main thread, read from the audio and evaluation queues.
+    var isActive: Bool {
+        get { activeLock.withLock { _isActive } }
+        set { activeLock.withLock { _isActive = newValue } }
+    }
 
     init(
         gate: VoiceGate,

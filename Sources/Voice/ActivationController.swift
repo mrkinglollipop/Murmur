@@ -372,8 +372,8 @@ final class ActivationController {
             case .scheduleHoldTimer(let deadline):
                 holdTimer?.cancel()
                 var work: DispatchWorkItem!
-                work = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
+                work = DispatchWorkItem { [weak self, weak work] in
+                    guard let self, let work else { return }
                     guard Self.shouldFireHoldTimer(
                         work: work,
                         current: self.holdTimer,

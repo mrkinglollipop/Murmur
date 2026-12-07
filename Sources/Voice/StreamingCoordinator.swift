@@ -62,7 +62,11 @@ final class StreamingCoordinator {
     /// Coordinator-wide latch: any non-empty `onInterim` during the current
     /// hold. Survives async start-failure clearing the session reference so
     /// file-based fallthrough can still know stream text existed.
-    private(set) var coordinatorEverHadStreamText = false
+    private(set) var coordinatorEverHadStreamText: Bool {
+        get { sessionLock.withLock { _coordinatorEverHadStreamText } }
+        set { sessionLock.withLock { _coordinatorEverHadStreamText = newValue } }
+    }
+    private var _coordinatorEverHadStreamText = false
 
     init(
         xaiSession: XAIStreamingTranscriber? = nil,
