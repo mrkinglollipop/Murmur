@@ -68,6 +68,7 @@ final class SnippetsStore: ObservableObject {
                 let backup = StoreRecovery.preserveCopy(of: fileURL)
                 saveFailure.announce(StoreRecovery.message(singular: "snippet", plural: "snippets", skipped: lossy.skippedCount, backupName: backup))
                 logger.error("snippets.json: skipped \(lossy.skippedCount) unreadable records")
+                save()
             }
         } catch {
             quarantineCorruptFile(error: error)
