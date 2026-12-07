@@ -1962,6 +1962,13 @@ final class AudioRecorder {
         }
     }
 
+    /// True while a hold is being captured or its transcript is still being
+    /// produced and delivered. Quit and Sparkle relaunch wait on this so the
+    /// take reaches History instead of dying with the process.
+    var hasTakeInFlight: Bool {
+        wantsRecording || hud.isProcessing
+    }
+
     func stopRecording() {
         wantsRecording = false
         maxHoldWork?.cancel()

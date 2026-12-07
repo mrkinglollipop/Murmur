@@ -410,8 +410,8 @@ private struct ClipboardRow: View {
                         Text("·").opacity(0.45)
                     }
                     Text(clipboardTimeFormatter.string(from: entry.date))
-                    Text("·").opacity(0.45)
                     if let sizeLabel {
+                        Text("·").opacity(0.45)
                         Text(sizeLabel)
                     }
                 }

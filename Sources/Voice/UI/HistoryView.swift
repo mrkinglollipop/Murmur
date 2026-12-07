@@ -139,7 +139,7 @@ struct HistoryView: View {
         }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
-        panel.nameFieldStringValue = "voice-history.json"
+        panel.nameFieldStringValue = "murmur-history.json"
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             do {
@@ -154,7 +154,7 @@ struct HistoryView: View {
         let markdown = store.exportMarkdown()
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
-        panel.nameFieldStringValue = "voice-history.md"
+        panel.nameFieldStringValue = "murmur-history.md"
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             do {

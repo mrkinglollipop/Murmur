@@ -172,12 +172,12 @@ struct SettingsView: View {
                         .pickerStyle(.radioGroup)
                         .labelsHidden()
 
-                        Toggle("Toggle-lock recording (double-tap fn)", isOn: $settingsStore.useToggleLock)
+                        Toggle("Toggle-lock recording (double-tap \(settingsStore.activationKeyOption.shortKeyName))", isOn: $settingsStore.useToggleLock)
                             .toggleStyle(.switch)
                             .font(Theme.body(12))
                             .foregroundColor(Theme.textPrimary)
 
-                        Text("Double-tap fn quickly to start hands-free recording that continues after release. Tap fn again to stop.")
+                        Text("Double-tap \(settingsStore.activationKeyOption.shortKeyName) quickly to start hands-free recording that continues after release. Tap \(settingsStore.activationKeyOption.shortKeyName) again to stop.")
                             .font(Theme.body(10))
                             .foregroundColor(Theme.textSecondary)
                     }
@@ -1349,6 +1349,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Delete downloaded model")
+                    .accessibilityLabel("Delete downloaded model")
                 } else {
                     Button("Download") {
                         modelManager.download(model)

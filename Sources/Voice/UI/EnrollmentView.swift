@@ -26,6 +26,7 @@ struct EnrollmentSheetView: View {
             }
             .buttonStyle(.plain)
             .help("Close")
+            .accessibilityLabel("Close")
         }
         .frame(width: 420, height: 360)
         .background(Theme.bg)

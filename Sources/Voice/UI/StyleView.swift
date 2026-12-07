@@ -104,6 +104,7 @@ struct StyleView: View {
                                         .foregroundColor(Theme.textSecondary)
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("Remove app")
                             }
                         }
                     }
