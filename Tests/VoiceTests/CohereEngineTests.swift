@@ -114,6 +114,21 @@ final class CohereEngineTests: XCTestCase {
         XCTAssertTrue(CohereRuntime.installMarkerVersion.contains(CohereRuntime.pythonBuildTag))
     }
 
+    func testDependencyLockIsHashPinnedAndBundled() throws {
+        let bundle = Bundle(for: CohereEngineTests.self)
+        let host = Bundle.main
+        let url = try XCTUnwrap(host.url(forResource: "cohere_requirements", withExtension: "lock")
+                                ?? bundle.url(forResource: "cohere_requirements", withExtension: "lock"))
+        let entries = try String(contentsOf: url, encoding: .utf8)
+            .split(separator: "\n").filter { !$0.hasPrefix("#") && !$0.isEmpty }
+        XCTAssertGreaterThan(entries.count, 10)
+        for line in entries {
+            XCTAssertTrue(line.contains("=="), "\(line) must be an exact pin")
+            XCTAssertTrue(line.contains("--hash=sha256:"), "\(line) must carry a hash")
+        }
+        XCTAssertTrue(entries.contains { $0.hasPrefix("mlx==") })
+    }
+
     func testSHA256HexMatchesKnownVector() throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

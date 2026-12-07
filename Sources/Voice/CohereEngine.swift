@@ -85,7 +85,7 @@ enum CohereRuntime {
     )
 
     /// Bump when any pin changes so existing runtimes are rebuilt.
-    static var installMarkerVersion: String { "\(pythonVersion)-\(pythonBuildTag)-\(mlxAudioCommit.prefix(12))" }
+    static var installMarkerVersion: String { "\(pythonVersion)-\(pythonBuildTag)-\(mlxAudioCommit.prefix(12))-l1" }  // l1 = dependency lock revision
 
     // MARK: Paths
 
@@ -279,12 +279,27 @@ enum CohereRuntime {
             throw CohereError.runtimeInstallFailed("could not create a Python environment (\(venv.errorTail))")
         }
 
-        // 3. mlx-audio from the verified source archive (no git needed).
+        // 3. Dependencies from the bundled, hash-locked wheel list (pip refuses
+        //    any file whose SHA-256 is not listed), then mlx-audio itself from
+        //    the verified source archive, without resolving anything else.
+        guard let lock = Bundle.main.url(forResource: "cohere_requirements", withExtension: "lock") else {
+            throw CohereError.runtimeInstallFailed("the dependency lock file is missing from the app bundle")
+        }
+        let deps = try await CohereProcess.run(
+            executable: venvPython,
+            arguments: ["-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+                        "--only-binary", ":all:", "--require-hashes", "--no-deps", "-r", lock.path],
+            timeout: 1200
+        )
+        guard deps.status == 0 else {
+            throw CohereError.runtimeInstallFailed("dependency install failed (\(deps.errorTail))")
+        }
         let mlxTar = try await fetchVerified(mlxAudioArchive, into: work, fileName: "mlx-audio.tar.gz")
         let pip = try await CohereProcess.run(
             executable: venvPython,
-            arguments: ["-m", "pip", "install", "--disable-pip-version-check", "--no-input", mlxTar.path],
-            timeout: 1200
+            arguments: ["-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+                        "--no-deps", "--no-build-isolation", mlxTar.path],
+            timeout: 600
         )
         guard pip.status == 0 else {
             throw CohereError.runtimeInstallFailed("pip install failed (\(pip.errorTail))")
