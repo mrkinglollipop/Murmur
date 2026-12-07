@@ -179,11 +179,12 @@ extension View {
 
 struct SaveFailureNotice: Equatable {
     private(set) var message: String?
-    private var reported = false
+    private var reported: Set<String> = []
 
+    /// Shows each distinct failure once per session; a newer one replaces the
+    /// notice on screen, repeats of an already-reported one stay quiet.
     mutating func report(_ message: String) {
-        guard !reported else { return }
-        reported = true
+        guard reported.insert(message).inserted else { return }
         self.message = message
     }
 

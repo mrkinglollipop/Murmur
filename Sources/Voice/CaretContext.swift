@@ -301,6 +301,11 @@ enum CaretContext {
         return false
     }
 
+    private static let attachingFirstCharacters: Set<Character> = [
+        ".", ",", ";", ":", "!", "?", ")", "]", "}", "%", "\u{201D}", "\u{2026}",
+    ]
+    private static let closingQuotes: Set<Character> = ["\u{201D}", "\u{2019}"]
+
     /// Pure, testable decision: should a single leading space be prepended to
     /// the transcript before injection?
     ///
@@ -311,6 +316,15 @@ enum CaretContext {
         case .known(let char):
             if char.isWhitespace || char.isNewline {
                 return false
+            }
+            // A transcript that opens with closing punctuation attaches to the
+            // preceding word ("end" + ", then" must not become "end , then").
+            if let first = transcriptFirstChar, attachingFirstCharacters.contains(first) {
+                return false
+            }
+            // Closing curly quotes end a quoted phrase; the next word is new.
+            if closingQuotes.contains(char) {
+                return transcriptFirstChar.map { $0.isLetter || $0.isNumber } ?? false
             }
             if char.isLetter || char.isNumber {
                 return true

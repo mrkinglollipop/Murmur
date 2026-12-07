@@ -194,16 +194,14 @@ final class LearnToastHUD {
             recordingFrame: frame,
             restingOriginY: restingY
         )
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        let screen = HUDScreen.current()
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
         let x = visibleFrame.midX - panel.frame.width / 2
         panel.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
     private func restingFallbackY() -> CGFloat {
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        let screen = HUDScreen.current()
         guard let screen else { return 30 }
         return screen.visibleFrame.minY + 30
     }

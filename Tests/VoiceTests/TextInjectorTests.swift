@@ -1561,4 +1561,30 @@ final class TextInjectorTests: XCTestCase {
         XCTAssertTrue(flags.contains(.maskSecondaryFn))
         XCTAssertTrue(flags.contains(.maskAlternate))
     }
+
+  func testSnapshotIsEmptyWhenAnyItemIsConcealedOrTransient() {
+    let pb = testPasteboard
+    pb.clearContents()
+    let secret = NSPasteboardItem()
+    secret.setString("hunter2", forType: .string)
+    secret.setData(Data(), forType: TextInjector.concealedPasteboardType)
+    let plain = NSPasteboardItem()
+    plain.setString("ordinary", forType: .string)
+    pb.writeObjects([secret, plain])
+    XCTAssertTrue(TextInjector.pasteboardSnapshot(from: pb).isEmpty)
+
+    pb.clearContents()
+    let transient = NSPasteboardItem()
+    transient.setString("123456", forType: .string)
+    transient.setData(Data(), forType: TextInjector.transientPasteboardType)
+    pb.writeObjects([transient])
+    XCTAssertTrue(TextInjector.pasteboardSnapshot(from: pb).isEmpty)
+  }
+
+  func testSnapshotKeepsMurmursOwnConcealedPasteWrite() {
+    TextInjector.preparePasteboardForPaste("ours", on: testPasteboard)
+    XCTAssertEqual(TextInjector.pasteboardSnapshot(from: testPasteboard).count, 1)
+    XCTAssertFalse(TextInjector.isSensitivePasteboardItem(types: [.string]))
+    XCTAssertTrue(TextInjector.isSensitivePasteboardItem(types: [.string, TextInjector.concealedPasteboardType]))
+  }
 }

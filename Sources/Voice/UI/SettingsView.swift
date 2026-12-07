@@ -1395,7 +1395,7 @@ struct SettingsView: View {
                     .font(Theme.body(10))
                     .foregroundColor(Theme.textSecondary)
             } else {
-                Text("Managed by Parakeet — size unavailable")
+                Text("Not set up yet — needs parakeet-mlx (pip install parakeet-mlx); the model downloads on first use")
                     .font(Theme.body(10))
                     .foregroundColor(Theme.textSecondary)
             }

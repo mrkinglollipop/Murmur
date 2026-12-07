@@ -598,8 +598,7 @@ final class RecordingHUD {
     }
 
     private func mainScreenOrigin() -> NSPoint {
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        let screen = HUDScreen.current()
         guard let screen else { return .zero }
         let visible = screen.visibleFrame
         let size = currentPillSize
