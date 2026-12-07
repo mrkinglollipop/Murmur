@@ -20,6 +20,12 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 MODEL_REPO = os.environ.get("MURMUR_MODEL", "mlx-community/cohere-transcribe-2.0-8bit")
+# Exact Hugging Face commits (same pins as the Murmur app, LocalModel.cohereRevision).
+PINNED_REVISIONS = {
+    "mlx-community/cohere-transcribe-2.0-8bit": "062c60e1cbad7fdb2591235b569fb8ba6b709f8b",
+    "mlx-community/cohere-transcribe-2.0-nano-8bit": "a672c2ff33b580749bd81473b4526a1a0b021e9f",
+}
+REVISION = os.environ.get("MURMUR_REVISION") or PINNED_REVISIONS.get(MODEL_REPO)
 TOKEN = os.environ.get("MURMUR_TOKEN", "")
 # Memory policy: the model is loaded on the first request and freed this many
 # seconds after the last one. MURMUR_KEEP_WARM=1 keeps it resident instead.
@@ -38,7 +44,11 @@ def _load():
     global _model
     if _model is None:
         from mlx_audio.stt import load
-        _model = load(MODEL_REPO)
+        source = MODEL_REPO
+        if REVISION:  # load the pinned snapshot, not whatever `main` is today
+            from huggingface_hub import snapshot_download
+            source = snapshot_download(MODEL_REPO, revision=REVISION)
+        _model = load(source)
     return _model
 
 
