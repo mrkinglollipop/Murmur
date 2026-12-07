@@ -12,6 +12,7 @@ struct OnboardingView: View {
     var onComplete: () -> Void
     @ObservedObject var settingsStore: SettingsStore
     @ObservedObject var modelManager: ModelManager
+    @ObservedObject var historyStore: HistoryStore
     /// True while the push-to-talk event tap is installed. Input Monitoring
     /// granted after launch only takes effect after a relaunch.
     var isHotkeyListening: () -> Bool
@@ -21,6 +22,7 @@ struct OnboardingView: View {
         onComplete: @escaping () -> Void,
         settingsStore: SettingsStore,
         modelManager: ModelManager,
+        historyStore: HistoryStore,
         isHotkeyListening: @escaping () -> Bool = { true },
         initialStep: OnboardingStep = .engine,
         permissionOverride: PermissionSnapshot? = nil
@@ -28,14 +30,19 @@ struct OnboardingView: View {
         self.onComplete = onComplete
         self.settingsStore = settingsStore
         self.modelManager = modelManager
+        self.historyStore = historyStore
         self.isHotkeyListening = isHotkeyListening
         self.permissionOverride = permissionOverride
         _step = State(initialValue: initialStep)
         let serverSelected = VoiceDefaults.shared.bool(forKey: SelfHostedServerSetup.useServerDefaultsKey)
         _engineKind = State(initialValue: OnboardingEngineCatalog.initialKind(
             useCloudEngine: settingsStore.useCloudEngine, serverSelected: serverSelected))
-        _localModel = State(initialValue: OnboardingEngineCatalog.initialLocalModel(
-            current: settingsStore.selectedLocalModel))
+        let current = settingsStore.selectedLocalModel
+        let initialModel = OnboardingEngineCatalog.initialLocalModel(
+            current: current,
+            currentIsChosen: current != .appleSpeech || modelManager.isDownloaded(current))
+        _localModel = State(initialValue: initialModel)
+        _localChoices = State(initialValue: OnboardingEngineCatalog.options(current: initialModel))
         _cloudModel = State(initialValue: CloudModel.selectableOrFallback(settingsStore.selectedCloudModel))
         _serverAddress = State(initialValue:
             VoiceDefaults.shared.string(forKey: SelfHostedServerSetup.addressDefaultsKey) ?? "")
@@ -50,7 +57,12 @@ struct OnboardingView: View {
     @State private var serverAddress: String
     @State private var serverToken = ""
     @State private var serverCheck: CheckState = .idle
+    @State private var localChoices: [OnboardingLocalOption]
     @State private var testText = ""
+    /// Newest History entry when Try it opened; a newer dictation proves
+    /// the whole chain worked (typing into the box does not count).
+    @State private var historyBaselineID: UUID?
+    @State private var askedPermissions: Set<PermissionDestination> = []
     @State private var permissionRefreshTick = 0
     @State private var permissionPollTimer: Timer?
     @FocusState private var testFieldFocused: Bool
@@ -86,6 +98,11 @@ struct OnboardingView: View {
     private var cloudProvider: CloudProvider { cloudModel.provider }
 
     private var keyLabel: String { settingsStore.activationKeyOption.hudLabel }
+
+    private var heardDictation: Bool {
+        guard let newest = historyStore.entries.first, newest.id != historyBaselineID else { return false }
+        return newest.kind == .dictation && !newest.failed
+    }
 
     private var needsRelaunch: Bool {
         _ = permissionRefreshTick
@@ -145,7 +162,7 @@ struct OnboardingView: View {
     }
 
     private var stepTitle: String {
-        if step == .tryIt, modelStatus.isUsable, !testText.isEmpty { return "You're set" }
+        if step == .tryIt, heardDictation { return "You're set" }
         return step.title
     }
 
@@ -236,7 +253,7 @@ struct OnboardingView: View {
     private var localOptions: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                ForEach(OnboardingEngineCatalog.localOptions) { option in
+                ForEach(localChoices) { option in
                     let on = option.model == localModel
                     Button {
                         localModel = option.model
@@ -336,6 +353,12 @@ struct OnboardingView: View {
                 checkButton(state: serverCheck) { checkServer() }
                     .disabled(SelfHostedServerSetup.normalizedBaseURL(serverAddress) == nil)
             }
+            if SelfHostedServerSetup.sendsTokenInClear(serverAddress) {
+                Text("Over http the token is sent unencrypted. Use it only on your own network, or use https.")
+                    .font(Theme.body(10.5))
+                    .foregroundColor(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             checkStatusLine(serverCheck)
         }
     }
@@ -400,25 +423,37 @@ struct OnboardingView: View {
             )
 
             if needsRelaunch {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "arrow.clockwise.circle.fill")
-                        .foregroundColor(Theme.amberText)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("macOS applies Input Monitoring after Murmur restarts.")
-                            .font(Theme.body(12))
-                            .foregroundColor(Theme.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Button("Restart Murmur") { AppRelauncher.relaunch(resumingOnboardingAt: .permissions) }
-                            .buttonStyle(.glass)
-                            .font(Theme.body(11, weight: .medium))
-                            .foregroundColor(Theme.primary)
-                    }
-                }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).fill(Theme.amberBgSubtle))
-                .padding(.top, 10)
+                restartNotice(resumeAt: .permissions)
+                    .padding(.top, 10)
             }
         }
+    }
+
+    private func restartNotice(resumeAt resumeStep: OnboardingStep) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "arrow.clockwise.circle.fill")
+                .foregroundColor(Theme.amberText)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(restartNoticeText)
+                    .font(Theme.body(12))
+                    .foregroundColor(Theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Restart Murmur") { AppRelauncher.relaunch(resumingOnboardingAt: resumeStep) }
+                    .buttonStyle(.glass)
+                    .font(Theme.body(11, weight: .medium))
+                    .foregroundColor(Theme.primary)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).fill(Theme.amberBgSubtle))
+    }
+
+    private var restartNoticeText: String {
+        if case .downloading = modelStatus {
+            return "macOS applies Input Monitoring after Murmur restarts. The model download starts over after the restart."
+        }
+        return "macOS applies Input Monitoring after Murmur restarts."
     }
 
     private func permissionRow(
@@ -453,8 +488,14 @@ struct OnboardingView: View {
                     .accessibilityLabel("\(title) allowed")
             } else {
                 Button("Allow") {
-                    request()
-                    NSWorkspace.shared.open(destination.url)
+                    // First press shows the macOS prompt (which has its own
+                    // Settings button); later presses open Settings directly.
+                    if askedPermissions.contains(destination) || !canPrompt(destination) {
+                        NSWorkspace.shared.open(destination.url)
+                    } else {
+                        askedPermissions.insert(destination)
+                        request()
+                    }
                     permissionRefreshTick += 1
                 }
                 .buttonStyle(.glass)
@@ -464,6 +505,16 @@ struct OnboardingView: View {
             }
         }
         .padding(.vertical, 10)
+    }
+
+    private func canPrompt(_ destination: PermissionDestination) -> Bool {
+        switch destination {
+        case .microphone:
+            // macOS prompts only while the answer is not yet known.
+            return AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
+        case .accessibility, .inputMonitoring:
+            return true
+        }
     }
 
     // MARK: Step 3 · Key and language
@@ -547,17 +598,22 @@ struct OnboardingView: View {
                     .foregroundColor(Theme.textSecondary)
             }
 
-            if !testText.isEmpty {
+            if heardDictation {
                 Label("Heard you. Every dictation is also saved to History.", systemImage: "checkmark.circle.fill")
                     .font(Theme.body(11))
                     .foregroundColor(Theme.successGreen)
+            } else if needsRelaunch {
+                restartNotice(resumeAt: .tryIt)
             } else if !permissionSnapshot.allGranted {
                 Label("Some permissions are still off, so dictation may not work yet.", systemImage: "exclamationmark.circle")
                     .font(Theme.body(11))
                     .foregroundColor(Theme.amberText)
             }
         }
-        .onAppear { testFieldFocused = true }
+        .onAppear {
+            historyBaselineID = historyStore.entries.first?.id
+            testFieldFocused = true
+        }
     }
 
     private var waitingText: String {
@@ -568,7 +624,7 @@ struct OnboardingView: View {
     }
 
     private var modelDisplayName: String {
-        OnboardingEngineCatalog.localOptions.first { $0.model == localModel }?.subtitle ?? localModel.displayName
+        localChoices.first { $0.model == localModel }?.subtitle ?? localModel.displayName
     }
 
     // MARK: Footer
@@ -758,15 +814,30 @@ struct OnboardingView: View {
 /// Restarts Murmur so a newly granted Input Monitoring permission takes
 /// effect, optionally reopening onboarding at a given step.
 enum AppRelauncher {
+    /// Runs before the new copy launches, so it never scans a half-written
+    /// model folder. `AppDelegate` sets it to abandon in-flight downloads.
+    @MainActor static var prepareForRelaunch: (() -> Void)?
+
+    @MainActor
     static func relaunch(resumingOnboardingAt step: OnboardingStep? = nil) {
         if let step {
             OnboardingStore.setResumeStep(step)
         }
+        prepareForRelaunch?()
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
-            guard error == nil else { return }
-            Task { @MainActor in NSApp.terminate(nil) }
+            Task { @MainActor in
+                guard let error else {
+                    NSApp.terminate(nil)
+                    return
+                }
+                OnboardingStore.clearResumeStep()
+                let alert = NSAlert()
+                alert.messageText = "Murmur couldn't restart itself"
+                alert.informativeText = "Quit Murmur and open it again. (\(error.localizedDescription))"
+                alert.runModal()
+            }
         }
     }
 }

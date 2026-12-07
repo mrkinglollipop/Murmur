@@ -41,14 +41,33 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertEqual(serverKind, SelfHostedServerSetup.isEngineAvailable ? .server : .local)
     }
 
-    func testInitialLocalModelKeepsOfferedSelectionElseRecommended() {
+    func testInitialLocalModelKeepsChosenModelElseRecommended() {
         let offered = OnboardingEngineCatalog.localOptions.last!.model
-        XCTAssertEqual(OnboardingEngineCatalog.initialLocalModel(current: offered), offered)
+        XCTAssertEqual(OnboardingEngineCatalog.initialLocalModel(current: offered, currentIsChosen: false), offered)
         let notOffered = LocalModel.allCases.first { model in
             !OnboardingEngineCatalog.localOptions.contains { $0.model == model }
         }!
-        XCTAssertEqual(OnboardingEngineCatalog.initialLocalModel(current: notOffered),
+        XCTAssertEqual(OnboardingEngineCatalog.initialLocalModel(current: notOffered, currentIsChosen: true), notOffered,
+                       "replaying setup must not switch someone off their model")
+        XCTAssertEqual(OnboardingEngineCatalog.initialLocalModel(current: notOffered, currentIsChosen: false),
                        OnboardingEngineCatalog.recommendedLocalModel)
+    }
+
+    func testOptionsShowUnofferedCurrentModelFirst() {
+        let offered = OnboardingEngineCatalog.localOptions
+        XCTAssertEqual(OnboardingEngineCatalog.options(current: offered[0].model), offered)
+        let notOffered = LocalModel.allCases.first { model in
+            !offered.contains { $0.model == model }
+        }!
+        let options = OnboardingEngineCatalog.options(current: notOffered)
+        XCTAssertEqual(options.first?.model, notOffered)
+        XCTAssertEqual(Array(options.dropFirst()), offered)
+    }
+
+    func testHTTPServerAddressIsFlaggedForCleartextToken() {
+        XCTAssertTrue(SelfHostedServerSetup.sendsTokenInClear("mini.local:8787"))
+        XCTAssertFalse(SelfHostedServerSetup.sendsTokenInClear("https://mini.example.com"))
+        XCTAssertFalse(SelfHostedServerSetup.sendsTokenInClear(""))
     }
 
     // MARK: Server address

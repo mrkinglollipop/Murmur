@@ -135,6 +135,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // ModelManager init runs WhisperKit Documents→App Support migration
         // before the activation tap starts accepting dictation.
         modelManager = ModelManager()
+        AppRelauncher.prepareForRelaunch = { [weak self] in
+            self?.modelManager?.abandonInFlightDownloads()
+        }
 
         // Clipboard history is opt-in (default off). While off, nothing is
         // activated (no Keychain or disk work) and nothing is watched. The
@@ -418,6 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        modelManager?.abandonInFlightDownloads()
         clipboardWatcher.stop()
         clipboardStore.flush()
         historyStore.flush()
@@ -669,9 +673,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.onboardingWindow?.close()
                 self?.onboardingWindow = nil
                 self?.openMainWindow()
+                // Skipped or finished with a dead push-to-talk key: say so now.
+                self?.activationController?.presentInputMonitoringNoticeIfNeeded()
             },
             settingsStore: settingsStore,
             modelManager: modelManager,
+            historyStore: historyStore,
             isHotkeyListening: { [weak self] in self?.activationController?.isListening ?? false },
             initialStep: initialStep
         ))

@@ -64,6 +64,20 @@ enum OnboardingEngineCatalog {
         ),
     ]
 
+    /// The offered options, plus the person's current model when setup is
+    /// replayed on a model the list doesn't offer, so pressing Continue
+    /// never switches their engine or starts a download they didn't pick.
+    static func options(current: LocalModel) -> [OnboardingLocalOption] {
+        guard !localOptions.contains(where: { $0.model == current }) else { return localOptions }
+        let currentOption = OnboardingLocalOption(
+            model: current,
+            title: "Current",
+            subtitle: current.displayName,
+            approximateSize: "already chosen"
+        )
+        return [currentOption] + localOptions
+    }
+
     /// The recommended local model: the first option.
     static var recommendedLocalModel: LocalModel { localOptions[0].model }
 
@@ -78,8 +92,12 @@ enum OnboardingEngineCatalog {
         return useCloudEngine ? .cloud : .local
     }
 
-    static func initialLocalModel(current: LocalModel) -> LocalModel {
-        localOptions.contains(where: { $0.model == current }) ? current : recommendedLocalModel
+    /// Keep the current model when the person chose it (a replay, or a
+    /// downloaded model); a fresh install, which starts on the built-in
+    /// Apple fallback, gets the recommended model.
+    static func initialLocalModel(current: LocalModel, currentIsChosen: Bool) -> LocalModel {
+        if localOptions.contains(where: { $0.model == current }) || currentIsChosen { return current }
+        return recommendedLocalModel
     }
 }
 
@@ -111,6 +129,11 @@ enum SelfHostedServerSetup {
 
     static func healthURL(for baseURL: URL) -> URL {
         baseURL.appendingPathComponent("health")
+    }
+
+    /// The token travels in plain text over http.
+    static func sendsTokenInClear(_ address: String) -> Bool {
+        normalizedBaseURL(address)?.scheme?.lowercased() == "http"
     }
 }
 

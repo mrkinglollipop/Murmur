@@ -810,6 +810,21 @@ final class ModelManager: ObservableObject {
         downloadTasks[model]?.cancel()
     }
 
+    /// Quit or relaunch mid-download: cancel every in-flight download and
+    /// delete its partial folder now, synchronously. The async cleanup in
+    /// `download`'s catch would never run before the process exits, and a
+    /// partial folder can pass the on-disk payload check next launch.
+    func abandonInFlightDownloads() {
+        for (model, task) in downloadTasks {
+            task.cancel()
+            downloadTickets.revoke(for: model)
+            Self.cleanupPartialDownload(for: model)
+            state[model] = .idle
+            downloadProgress[model] = nil
+        }
+        downloadTasks.removeAll()
+    }
+
     nonisolated static func downloadFailureState(cancelled: Bool, message: String) -> ModelDownloadState {
         cancelled ? .idle : .failed(message)
     }
