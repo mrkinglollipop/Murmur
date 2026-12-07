@@ -289,6 +289,7 @@ final class DictionaryStore: ObservableObject {
                 let backup = StoreRecovery.preserveCopy(of: fileURL)
                 saveFailure.announce(StoreRecovery.message(singular: "dictionary entry", plural: "dictionary entries", skipped: lossy.skippedCount, backupName: backup))
                 logger.error("dictionary.json: skipped \(lossy.skippedCount) unreadable records")
+                if backup == nil { dictionarySavesBlocked = true }
             }
             let cleaned = decoded.filter { entry in
                 !entry.isAutoLearned || entry.variants.isEmpty || !entry.variants.allSatisfy {
@@ -297,7 +298,7 @@ final class DictionaryStore: ObservableObject {
             }
             let merged = Self.mergingDuplicateTerms(cleaned)
             entries = merged
-            if merged != decoded || lossy.skippedCount > 0 {
+            if merged != decoded || (lossy.skippedCount > 0 && !dictionarySavesBlocked) {
                 save()
             }
         } catch {
