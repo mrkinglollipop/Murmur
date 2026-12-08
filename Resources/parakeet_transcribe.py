@@ -115,7 +115,7 @@ def _transcode_caf_to_wav(caf_path: Path) -> Path:
     print(f"Transcoding {caf_path.name} → WAV via afconvert…", file=sys.stderr, flush=True)
     try:
         subprocess.run(
-            ["afconvert", "-f", "WAVE", "-d", "LEI16", str(caf_path), str(wav_path)],
+            ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16", str(caf_path), str(wav_path)],
             check=True,
             capture_output=True,
             text=True,

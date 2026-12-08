@@ -255,6 +255,17 @@ final class CaretContextTests: XCTestCase {
         XCTAssertEqual(parsed?.selectionLength, .unreadable)
     }
 
+    func testSelectedTextRange_NSNotFoundLengthIsUnreadable() {
+        var cfRange = CFRange(location: 2, length: Int.max)
+        guard let axValue = AXValueCreate(.cfRange, &cfRange) else {
+            XCTFail("AXValueCreate failed")
+            return
+        }
+        let parsed = CaretContext.selectedTextRange(from: axValue)
+        XCTAssertEqual(parsed?.location, 2)
+        XCTAssertEqual(parsed?.selectionLength, .unreadable)
+    }
+
     func testSelectedTextRange_kCFNotFoundLocationReturnsNil() {
         var cfRange = CFRange(location: kCFNotFound, length: 0)
         guard let axValue = AXValueCreate(.cfRange, &cfRange) else {
