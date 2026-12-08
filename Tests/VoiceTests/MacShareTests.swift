@@ -98,6 +98,19 @@ final class PairedDeviceTests: XCTestCase {
         XCTAssertEqual(PairedDeviceList.decode(nil), [])
         XCTAssertEqual(PairedDeviceList.decode("garbage"), [])
     }
+
+    func testRepairingSameMacRevokesOldKey() {
+        let id = UUID().uuidString
+        let old = PairedDevice(id: id, name: "MacBook", tokenHash: PairedDevice.hash("old"), pairedAt: Date(), lastSeen: nil)
+        let other = PairedDevice(id: "x", name: "iMac", tokenHash: PairedDevice.hash("o"), pairedAt: Date(), lastSeen: nil)
+        let new = PairedDevice(id: id, name: "MacBook", tokenHash: PairedDevice.hash("new"), pairedAt: Date(), lastSeen: nil)
+        let list = PairedDeviceList.replacing(new, in: [old, other])
+        XCTAssertEqual(list.count, 2)
+        XCTAssertNil(PairedDeviceList.match("old", in: list))
+        XCTAssertEqual(PairedDeviceList.match("new", in: list)?.id, id)
+        XCTAssertNil(PairedDevice.validID("not-a-uuid"))
+        XCTAssertEqual(PairedDevice.validID(id), id)
+    }
 }
 
 final class MacShareDiscoveryTests: XCTestCase {
@@ -110,6 +123,18 @@ final class MacShareDiscoveryTests: XCTestCase {
         XCTAssertEqual(DiscoveredServer.from(txt: ["id": "a", "host": "h", "port": "8790"], serviceName: "svc")?.name, "svc")
         XCTAssertNil(DiscoveredServer.from(txt: ["id": "a", "host": "h", "port": "0"], serviceName: "s"))
         XCTAssertNil(DiscoveredServer.from(txt: ["host": "h", "port": "8790"], serviceName: "s"))
+    }
+
+    func testFollowsBonjourAddressButKeepsTypedHost() {
+        let moved = DiscoveredServer(id: "a", name: "Mini", host: "Mini-2.local", port: 8791, model: "")
+        XCTAssertEqual(MacShare.followedAddress(saved: "http://Mini.local:8790", discovered: moved), "http://Mini-2.local:8791")
+        XCTAssertEqual(MacShare.followedAddress(saved: "http://mini.tail1234.ts.net:8790", discovered: moved),
+                       "http://mini.tail1234.ts.net:8791")
+        XCTAssertEqual(MacShare.followedAddress(saved: "http://100.91.138.120:8790", discovered: moved),
+                       "http://100.91.138.120:8791")
+        let same = DiscoveredServer(id: "a", name: "Mini", host: "Mini.local", port: 8790, model: "")
+        XCTAssertNil(MacShare.followedAddress(saved: "http://Mini.local:8790", discovered: same))
+        XCTAssertNil(MacShare.followedAddress(saved: "http://100.91.138.120:8790", discovered: same))
     }
 
     func testTypedAddressGetsDefaultPort() {

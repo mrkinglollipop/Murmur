@@ -47,6 +47,33 @@ enum MacShare {
         return "\(host):\(preferredPort)"
     }
 
+    /// This Mac's id when it pairs with a server, so re-pairing replaces its old key.
+    static let deviceIDKey = "voice.settings.pairingDeviceID"
+    static func deviceID(_ defaults: UserDefaults) -> String {
+        if let id = defaults.string(forKey: deviceIDKey), UUID(uuidString: id) != nil { return id }
+        let id = UUID().uuidString
+        defaults.set(id, forKey: deviceIDKey)
+        return id
+    }
+
+    /// Where to send dictation after Bonjour saw the paired server at
+    /// `discovered`, or nil to keep `saved`. A Bonjour (.local) address follows
+    /// the server entirely; a typed name or IP (Tailscale, VPN) keeps its host
+    /// and only follows a port change.
+    static func followedAddress(saved: String, discovered: DiscoveredServer) -> String? {
+        guard let url = URL(string: saved), let host = url.host?.lowercased() else { return nil }
+        let next: String
+        if host.hasSuffix(".local") {
+            next = discovered.address
+        } else {
+            guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+            parts.port = discovered.port
+            guard let rebuilt = parts.string else { return nil }
+            next = rebuilt
+        }
+        return next == saved ? nil : next
+    }
+
     static func keepAwake(_ defaults: UserDefaults) -> Bool {
         defaults.object(forKey: keepAwakeKey) as? Bool ?? true
     }
@@ -232,6 +259,12 @@ struct PairedDevice: Codable, Equatable, Identifiable {
         SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// A client-sent id is used only if it's a UUID.
+    static func validID(_ raw: String?) -> String? {
+        guard let raw, let uuid = UUID(uuidString: raw) else { return nil }
+        return uuid.uuidString
+    }
+
     static func newToken() -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
@@ -251,6 +284,11 @@ enum PairedDeviceList {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         return String(data: (try? encoder.encode(devices)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+    }
+
+    /// Adds `device`, dropping any earlier entry for the same Mac.
+    static func replacing(_ device: PairedDevice, in devices: [PairedDevice]) -> [PairedDevice] {
+        devices.filter { $0.id != device.id } + [device]
     }
 
     static func match(_ token: String, in devices: [PairedDevice]) -> PairedDevice? {

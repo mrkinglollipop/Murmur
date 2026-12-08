@@ -65,8 +65,9 @@ final class MurmurServerBrowser: ObservableObject {
     private func followMovedServer() {
         guard let pairedID = defaults.string(forKey: MacShare.pairedServerIDKey),
               let server = servers.first(where: { $0.id == pairedID }),
-              defaults.string(forKey: SelfHostedConnection.addressKey) != server.address else { return }
-        defaults.set(server.address, forKey: SelfHostedConnection.addressKey)
+              let saved = defaults.string(forKey: SelfHostedConnection.addressKey),
+              let next = MacShare.followedAddress(saved: saved, discovered: server) else { return }
+        defaults.set(next, forKey: SelfHostedConnection.addressKey)
         defaults.set(server.name, forKey: MacShare.pairedServerNameKey)
         NotificationCenter.default.post(name: .murmurServerAddressFollowed, object: nil)
     }
@@ -114,6 +115,7 @@ enum MacServerPairing {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "code": PairingWindow.normalize(code), "device": deviceName(),
+            "device_id": MacShare.deviceID(VoiceDefaults.shared),
         ])
         let data: Data
         let response: URLResponse
@@ -209,7 +211,13 @@ enum ServerDiagnosis {
                     session: URLSession = HTTPClient.session,
                     update: @escaping @MainActor ([DiagnosisStep]) -> Void) async {
         var steps = initialSteps()
-        func set(_ i: Int, _ state: DiagnosisStep.State) { steps[i].state = state; update(steps) }
+        // A superseded run (re-run, Find it again, card closed) must not
+        // overwrite the newer run's steps.
+        func set(_ i: Int, _ state: DiagnosisStep.State) {
+            guard !Task.isCancelled else { return }
+            steps[i].state = state
+            update(steps)
+        }
 
         guard let config else {
             set(0, .failed(ServerProblem(title: "No server is set up on this Mac.",
@@ -235,6 +243,7 @@ enum ServerDiagnosis {
         }
 
         // 2. Paired (and 3. model)
+        if Task.isCancelled { return }
         set(2, .running)
         var check = URLRequest(url: config.baseURL.appendingPathComponent("v1/check"))
         check.timeoutInterval = 8
@@ -252,11 +261,13 @@ enum ServerDiagnosis {
             set(2, .failed(.unreachable(serverName))); return
         }
 
+        if Task.isCancelled { return }
         set(3, .running)
         guard modelReady else { set(3, .failed(.modelMissing(serverName))); return }
         set(3, .passed(""))
 
         // 4. End to end with half a second of silence.
+        if Task.isCancelled { return }
         set(4, .running)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("murmur-check-\(UUID().uuidString).wav")
         defer { try? FileManager.default.removeItem(at: file) }

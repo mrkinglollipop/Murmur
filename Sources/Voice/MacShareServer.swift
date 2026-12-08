@@ -303,7 +303,12 @@ final class MacShareServer: ObservableObject {
     }
 
     private func pair(_ request: MiniHTTPRequest) -> Data {
-        struct Body: Decodable { var code: String; var device: String? }
+        struct Body: Decodable {
+            var code: String
+            var device: String?
+            var deviceID: String?
+            enum CodingKeys: String, CodingKey { case code, device; case deviceID = "device_id" }
+        }
         guard let body = try? JSONDecoder().decode(Body.self, from: request.body) else {
             return MiniHTTP.response(status: 400, json: ["detail": "bad request"])
         }
@@ -316,8 +321,10 @@ final class MacShareServer: ObservableObject {
         case .paired:
             let token = PairedDevice.newToken()
             let name = String((body.device ?? "Mac").prefix(60))
-            devices.append(PairedDevice(
-                id: UUID().uuidString, name: name, tokenHash: PairedDevice.hash(token), pairedAt: Date(), lastSeen: Date()))
+            // Pairing the same Mac again replaces (and revokes) its old key.
+            let id = PairedDevice.validID(body.deviceID) ?? UUID().uuidString
+            devices = PairedDeviceList.replacing(PairedDevice(
+                id: id, name: name, tokenHash: PairedDevice.hash(token), pairedAt: Date(), lastSeen: Date()), in: devices)
             saveDevices()
             closePairing()
             pairingNote = "\(name) is paired."

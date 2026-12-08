@@ -114,7 +114,7 @@ private struct UseAnotherMacView: View {
             HStack(spacing: 10) {
                 Button("Check connection") { runDiagnosis() }
                     .disabled(steps.contains { $0.state == .running })
-                Button("Switch server") { choosingNew = true; steps = [] }
+                Button("Switch server") { choosingNew = true; diagnosis?.cancel(); steps = [] }
                     .buttonStyle(.link)
                 Button("Unpair") { unpair() }
                     .buttonStyle(.link)
@@ -164,7 +164,7 @@ private struct UseAnotherMacView: View {
     @ViewBuilder private func fixButton(_ fix: ServerProblem.Fix) -> some View {
         switch fix {
         case .pairAgain:
-            Button("Pair again") { target = Target(name: displayName, address: address); steps = [] }
+            Button("Pair again") { target = Target(name: displayName, address: address); diagnosis?.cancel(); steps = [] }
         case .findAgain:
             Button("Find it again") {
                 browser.restart()
@@ -177,7 +177,7 @@ private struct UseAnotherMacView: View {
                 }
             }
         case .useThisMac:
-            Button("Use this Mac for now") { enabled = false; steps = [] }
+            Button("Use this Mac for now") { enabled = false; diagnosis?.cancel(); steps = [] }
         case .none:
             EmptyView()
         }
@@ -301,7 +301,7 @@ private struct UseAnotherMacView: View {
         token = ""
         serverName = nil
         enabled = false
-        steps = []
+        diagnosis?.cancel(); steps = []
         persist()
     }
 
