@@ -1080,9 +1080,16 @@ final class AudioRecorder {
     static func shouldRetryBindIgnoringPersistedExclude(
         boundID: AudioDeviceID?,
         explicitExclude: AudioDeviceID?,
-        hadPersistedExclude: Bool
+        hadPersistedExclude: Bool,
+        isWatchdogRetry: Bool = false
     ) -> Bool {
-        boundID == nil && explicitExclude == nil && hadPersistedExclude
+        guard boundID == nil else { return false }
+        if explicitExclude == nil { return hadPersistedExclude }
+        // The zero-buffer watchdog excludes the device it just bound. On a
+        // single-input Mac that is the only mic, and it may merely have been
+        // slow to deliver: try it again rather than fail the whole take. If
+        // it really is dead, the watchdog's second pass ends the hold.
+        return isWatchdogRetry
     }
 
     /// Fail-closed persist: keep a known ghost ID for the next hold's bind.
@@ -2262,9 +2269,10 @@ final class AudioRecorder {
         if Self.shouldRetryBindIgnoringPersistedExclude(
             boundID: boundID,
             explicitExclude: failedDeviceID,
-            hadPersistedExclude: hadPersistedExclude
+            hadPersistedExclude: hadPersistedExclude,
+            isWatchdogRetry: isWatchdogRetry
         ) {
-            vlog("no input after persisted exclude \(exclude ?? 0) — retrying without it")
+            vlog("no input after exclude \(exclude ?? 0) — retrying without it")
             teardownMicEngine()
             boundID = rebuildEngine(excluding: nil)
         }

@@ -937,9 +937,13 @@ final class SettingsStore: ObservableObject {
     func applyOnLaunch() {
         applyActivationKey(restartTap: false)
         applyLanguage()
-        applyLocalModel()
-        ensureSelectedModelDownloaded()
+        // Cloud settings first: the local-model step decides whether to
+        // prewarm from the selector's cloud state.
         applyCloudSettings()
+        applyLocalModel()
+        // Never download a multi-GB local model silently for someone using
+        // cloud dictation; they opt in from Settings or onboarding.
+        if !useCloudEngine { ensureSelectedModelDownloaded() }
         applyCleanupSettings()
         applyLearnFromInlineCorrections()
         refreshEnrolledVoiceProfile(autoEnableGatingIfPresent: false)

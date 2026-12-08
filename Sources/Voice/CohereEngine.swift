@@ -714,6 +714,7 @@ actor CohereWorker {
     private var idleTask: Task<Void, Never>?
     private var stderrTail = CohereTail()
     private var fatalMessage: String?
+    private var loadTask: Task<Void, Error>?
 
     // MARK: Public API
 
@@ -786,9 +787,26 @@ actor CohereWorker {
 
     private func ensureLoaded(repo: String) async throws {
         try launchIfNeeded()
+        // The actor is reentrant across the awaits below. Loads are
+        // serialized so a second caller (a model switch, a History retry)
+        // cannot interleave its own load and leave `loadedRepo` wrong.
+        while loadedRepo != repo, let pending = loadTask {
+            _ = try? await pending.value
+        }
         if loadedRepo == repo { return }
         loadingRepo = repo
-        defer { loadingRepo = nil }
+        let task = Task { try await self.performLoad(repo: repo) }
+        loadTask = task
+        try await task.value
+    }
+
+    private func performLoad(repo: String) async throws {
+        // Cleared inside the task so waiters resuming after it finishes never
+        // observe a stale handle.
+        defer {
+            loadTask = nil
+            loadingRepo = nil
+        }
         let reply = try await send(
             CohereWorkerRequest(id: 0, op: "load", repo: repo),
             timeout: Self.loadTimeoutSeconds

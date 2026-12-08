@@ -54,6 +54,25 @@ final class UsageStatsAndRecoveryTests: XCTestCase {
         XCTAssertEqual(store.usage.totalWords, 2010)
     }
 
+    func testHistoryCapKeepsFailedRowWithRetryAudio() throws {
+        let store = HistoryStore(fileURL: historyFile())
+        let audio = tempDir.appendingPathComponent("failed.wav")
+        try Data([0]).write(to: audio)
+        store.append(text: "", engine: "test", injected: false, audioPath: audio.path, failed: true)
+        for i in 0..<1005 {
+            store.append(text: "word \(i)", engine: "test", injected: true)
+        }
+        XCTAssertEqual(store.entries.count, 1000)
+        XCTAssertTrue(store.entries.contains { $0.failed && $0.audioPath == audio.path })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+    }
+
+    func testWordCountSegmentsUnspacedScripts() {
+        XCTAssertEqual(UsageStats.wordCount("one two three"), 3)
+        XCTAssertGreaterThan(UsageStats.wordCount("今日は天気がいいですね"), 1)
+        XCTAssertEqual(UsageStats.wordCount("hello 世界"), UsageStats.wordCount("hello") + UsageStats.wordCount("世界"))
+    }
+
     func testFirstRunSeedsFromExistingHistory() throws {
         var entries = [
             HistoryEntry(text: "one two", engine: "test", injected: true),
