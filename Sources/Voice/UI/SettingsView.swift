@@ -196,6 +196,42 @@ struct SettingsView: View {
                     .labelsHidden()
                 }
 
+                // Downloads outlive the engine choice. The model list below is
+                // hidden on Cloud, so show running downloads here too.
+                if settingsStore.useCloudEngine, !modelManager.activeDownloads.isEmpty {
+                section(title: "Model Downloads") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("These keep downloading while you use Cloud.")
+                            .font(Theme.body(11))
+                            .foregroundColor(Theme.textSecondary)
+                        ForEach(modelManager.activeDownloads) { model in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(model.displayName)
+                                        .font(Theme.body(12))
+                                        .foregroundColor(Theme.textPrimary)
+                                    Spacer()
+                                    Text("\(Int((modelManager.downloadProgress[model] ?? 0) * 100))%")
+                                        .font(Theme.body(11))
+                                        .foregroundColor(Theme.textSecondary)
+                                    // System speech assets install through macOS, not a
+                                    // Murmur task, so Cancel would not stop them.
+                                    if !modelManager.isSystemAssetManaged(model) {
+                                        Button("Cancel") { modelManager.cancelDownload(model) }
+                                            .buttonStyle(.glass)
+                                            .font(Theme.body(11, weight: .medium))
+                                            .accessibilityLabel("Cancel \(model.displayName) download")
+                                    }
+                                }
+                                ProgressView(value: modelManager.downloadProgress[model] ?? 0, total: 1.0)
+                                    .progressViewStyle(.linear)
+                                    .tint(Theme.primary)
+                            }
+                        }
+                    }
+                }
+                }
+
                 if !settingsStore.useCloudEngine {
                 section(title: "Local Model") {
                     VStack(alignment: .leading, spacing: 12) {
