@@ -105,6 +105,8 @@ final class MacShareServer: ObservableObject {
     }
 
     private func stop() {
+        modelWatch?.cancel()
+        modelWatch = nil
         listener?.cancel()
         listener = nil
         status = .off
@@ -144,9 +146,11 @@ final class MacShareServer: ObservableObject {
             defaults.set(Int(port), forKey: "voice.settings.sharePort")
             listener.service = NWListener.Service(
                 name: displayName, type: MacShare.serviceType, txtRecord: txtRecord(port: port))
+            advertisedModel = Self.servingModel(defaults: defaults)?.displayName ?? ""
             restartAttempts = 0
             status = .on(port: port)
             logger.info("Sharing on port \(port)")
+            watchAdvertisedModel()
         case .failed(let error):
             listener.cancel()
             self.listener = nil
@@ -171,6 +175,31 @@ final class MacShareServer: ObservableObject {
         default:
             break
         }
+    }
+
+    private var advertisedModel = ""
+    private var modelWatch: Task<Void, Never>?
+
+    /// The model can be downloaded after sharing starts. Re-advertise when
+    /// it changes so other Macs' server lists stop saying "No model".
+    private func watchAdvertisedModel() {
+        modelWatch?.cancel()
+        modelWatch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                self.refreshAdvertisement()
+            }
+        }
+    }
+
+    func refreshAdvertisement() {
+        guard let listener, case .on(let port) = status else { return }
+        let model = Self.servingModel(defaults: defaults)?.displayName ?? ""
+        guard model != advertisedModel else { return }
+        advertisedModel = model
+        listener.service = NWListener.Service(
+            name: displayName, type: MacShare.serviceType, txtRecord: txtRecord(port: port))
     }
 
     private func txtRecord(port: UInt16) -> NWTXTRecord {
