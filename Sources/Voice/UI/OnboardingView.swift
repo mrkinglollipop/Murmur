@@ -370,9 +370,9 @@ struct OnboardingView: View {
 
     private var serverFields: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ServerConnectionView(settingsStore: settingsStore) { serverEnabled = $0 }
+            ServerConnectionView(settingsStore: settingsStore, showsSharing: false) { serverEnabled = $0 }
             if !serverEnabled {
-                Text("Enter the address, then turn on \u{201C}Use my Mac server for dictation\u{201D} to continue.")
+                Text("Choose your server Mac and enter the code it shows to continue.")
                     .font(Theme.body(10.5))
                     .foregroundColor(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)

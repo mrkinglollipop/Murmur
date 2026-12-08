@@ -41,8 +41,12 @@
 			</dict>
 		</dict>
 	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_murmur._tcp</string>
+	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Murmur connects to your own Murmur server on your local network when you turn on My Mac Server.</string>
+	<string>Murmur finds and connects to your own Macs on your network when you use or share a Mac with My Mac Server.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Murmur uses the microphone to capture audio while you hold the push-to-talk key.</string>
 	<key>NSPrincipalClass</key>
