@@ -169,6 +169,13 @@ final class CaretContextTests: XCTestCase {
         )
     }
 
+    func testShouldPrependSpace_curlyApostropheAttachesToWord() {
+        // "John" + "’s" must stay "John’s", not "John ’s".
+        XCTAssertFalse(
+            CaretContext.shouldPrependSpace(precedingChar: .known("n"), transcriptFirstChar: "\u{2019}")
+        )
+    }
+
     // MARK: - Start of field
 
     func testShouldPrependSpace_startOfField() {

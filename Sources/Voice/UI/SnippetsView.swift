@@ -8,6 +8,7 @@ struct SnippetsView: View {
     @State private var newTrigger: String = ""
     @State private var newExpansion: String = ""
     @State private var addError: String?
+    @State private var editError: String?
     @State private var searchText: String = ""
     @State private var editingID: UUID?
     @State private var editTrigger: String = ""
@@ -86,7 +87,7 @@ struct SnippetsView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .disabled(
                         newTrigger.trimmingCharacters(in: .whitespaces).isEmpty ||
-                        newExpansion.trimmingCharacters(in: .whitespaces).isEmpty
+                        newExpansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     )
             }
 
@@ -101,7 +102,7 @@ struct SnippetsView: View {
 
     private func addSnippet() {
         let trigger = newTrigger.trimmingCharacters(in: .whitespaces)
-        let expansion = newExpansion.trimmingCharacters(in: .whitespaces)
+        let expansion = newExpansion.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trigger.isEmpty, !expansion.isEmpty else { return }
         guard !store.hasTrigger(trigger) else {
             addError = "A snippet with that trigger already exists."
@@ -204,13 +205,20 @@ struct SnippetsView: View {
                 .focused($focusedEditID, equals: snippet.id)
                 .onSubmit { saveEdit(for: snippet) }
 
-            TextField("Expansion", text: $editExpansion)
+            TextField("Expansion", text: $editExpansion, axis: .vertical)
+                .lineLimit(1...4)
                 .textFieldStyle(.plain)
                 .font(Theme.body(13))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .murmurGlassCard(cornerRadius: Theme.cornerRadiusCompact)
                 .onSubmit { saveEdit(for: snippet) }
+
+            if let editError {
+                Text(editError)
+                    .font(Theme.body(11))
+                    .foregroundColor(Theme.amberText)
+            }
 
             HStack(spacing: 8) {
                 Spacer()
@@ -227,7 +235,7 @@ struct SnippetsView: View {
                     .keyboardShortcut(.return, modifiers: [])
                     .disabled(
                         editTrigger.trimmingCharacters(in: .whitespaces).isEmpty ||
-                        editExpansion.trimmingCharacters(in: .whitespaces).isEmpty
+                        editExpansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     )
             }
         }
@@ -254,6 +262,7 @@ struct SnippetsView: View {
     }
 
     private func beginEdit(_ snippet: Snippet) {
+        editError = nil
         editingID = snippet.id
         editTrigger = snippet.trigger
         editExpansion = snippet.expansion
@@ -261,7 +270,7 @@ struct SnippetsView: View {
     }
 
     private func cancelEdit() {
-        addError = nil
+        editError = nil
         editingID = nil
         focusedEditID = nil
     }
@@ -270,16 +279,16 @@ struct SnippetsView: View {
         // A blank expansion would make expand() replace the trigger phrase
         // with empty string — silently deleting it from dictations.
         let trigger = editTrigger.trimmingCharacters(in: .whitespaces)
-        let expansion = editExpansion.trimmingCharacters(in: .whitespaces)
+        let expansion = editExpansion.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trigger.isEmpty, !expansion.isEmpty else { return }
         var updated = snippet
         updated.trigger = trigger
         updated.expansion = expansion
         guard !store.triggerChangedToDuplicate(updated) else {
-            addError = "Another snippet already uses that trigger."
+            editError = "Another snippet already uses that trigger."
             return
         }
-        addError = nil
+        editError = nil
         store.update(updated)
         editingID = nil
         focusedEditID = nil

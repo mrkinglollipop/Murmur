@@ -106,6 +106,7 @@ final class SelfHostedEngine: ASREngine {
     }
 
     func transcribe(audioURL: URL) async throws -> String {
+        let requestStarted = ProcessInfo.processInfo.systemUptime
         do {
             let text = try await service.transcribe(
                 audioURL: audioURL,
@@ -117,7 +118,10 @@ final class SelfHostedEngine: ASREngine {
             if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
             guard let fallback else { throw error }
             vlog("self-hosted server failed (\(error.localizedDescription)) — falling back to local model")
-            NotificationCenter.default.post(name: .murmurServerFellBack, object: nil)
+            // Carries when this request began so the HUD can tell which take it belongs to.
+            NotificationCenter.default.post(
+                name: .murmurServerFellBack, object: nil,
+                userInfo: [Notification.fellBackRequestStartedKey: requestStarted])
             do {
                 let local = fallback()
                 let text = try await local.transcribe(audioURL: audioURL)
@@ -132,6 +136,11 @@ final class SelfHostedEngine: ASREngine {
 /// Reads the connection saved by onboarding / Settings:
 /// defaults `voice.settings.useSelfHostedServer` and `voice.settings.selfHostedAddress`,
 /// token in the Keychain under account `selfHostedServer`.
+extension Notification {
+    /// `systemUptime` at which the failed server request began.
+    static let fellBackRequestStartedKey = "requestStarted"
+}
+
 extension Notification.Name {
     /// Posted when a dictation used the local model because the server failed.
     static let murmurServerFellBack = Notification.Name("MurmurServerFellBack")

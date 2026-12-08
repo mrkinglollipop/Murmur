@@ -94,7 +94,9 @@ targets:
         NSMicrophoneUsageDescription: "Murmur uses the microphone to capture audio while you hold the push-to-talk key."
         NSLocalNetworkUsageDescription: "Murmur connects to your own Murmur server on your local network when you turn on My Mac Server."
         # Plain http to a Tailscale MagicDNS name (WireGuard already encrypts it).
+        # NSAllowsLocalNetworking covers .local hostnames and LAN / Tailscale IP literals.
         NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
           NSExceptionDomains:
             ts.net:
               NSIncludesSubdomains: true

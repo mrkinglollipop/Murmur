@@ -687,6 +687,8 @@ actor CohereWorker {
     private var generation = 0
     private var nextID = 1
     private var loadedRepo: String?
+    /// Repo whose load request is in flight, so Delete can stop a half-loaded worker.
+    private var loadingRepo: String?
     private var pending: [Int: CheckedContinuation<CohereWorkerReply, Error>] = [:]
     private var timeouts: [Int: Task<Void, Never>] = [:]
     private var idleTask: Task<Void, Never>?
@@ -747,7 +749,7 @@ actor CohereWorker {
     /// Stops the worker only if `model` is the one it holds, so deleting an
     /// unused model never interrupts a dictation on the other one.
     func shutdownIfHolding(_ model: LocalModel) {
-        guard let repo = model.cohereRepoID, loadedRepo == repo else { return }
+        guard let repo = model.cohereRepoID, loadedRepo == repo || loadingRepo == repo else { return }
         shutdown()
     }
 
@@ -763,6 +765,8 @@ actor CohereWorker {
     private func ensureLoaded(repo: String) async throws {
         try launchIfNeeded()
         if loadedRepo == repo { return }
+        loadingRepo = repo
+        defer { loadingRepo = nil }
         let reply = try await send(
             CohereWorkerRequest(id: 0, op: "load", repo: repo),
             timeout: Self.loadTimeoutSeconds
@@ -789,6 +793,7 @@ actor CohereWorker {
         generation += 1
         let myGeneration = generation
         loadedRepo = nil
+        loadingRepo = nil
         fatalMessage = nil
         stderrTail = CohereTail()
         let tail = stderrTail
@@ -983,7 +988,13 @@ final class CohereEngine: ASREngine {
         let model = model
         // A cold load (first dictation after launch or idle shutdown) has its
         // own budget; it must not eat the short decode deadline below.
-        try await worker.load(model)
+        // A crash or OOM kill while the weights load gets the same one retry
+        // that transcribe() gives a crash mid-decode.
+        do {
+            try await worker.load(model)
+        } catch CohereError.workerExited {
+            try await worker.load(model)
+        }
         return try await LocalTranscriptionDeadline.run(seconds: seconds, engineName: displayName) {
             try await worker.transcribe(
                 model: model, audioURL: audioURL, language: language, mode: mode, timeout: seconds
