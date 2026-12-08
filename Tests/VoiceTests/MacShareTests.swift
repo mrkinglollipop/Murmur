@@ -160,15 +160,19 @@ final class MacShareCryptoTests: XCTestCase {
 
     func testSignedHeadersVerifyAndRejectTampering() {
         let key = SymmetricKey(size: .bits256)
-        let signed = MacShareCrypto.requestHeaders(method: "POST", path: "/v1/check", deviceID: "D", key: key)
-        let lower = Dictionary(uniqueKeysWithValues: signed.headers.map { ($0.key.lowercased(), $0.value) })
+        let signed = MacShareCrypto.requestHeaders(method: "POST", path: "/v1/check", deviceID: "D", key: key, bodyLength: 28)
+        var lower = Dictionary(uniqueKeysWithValues: signed.headers.map { ($0.key.lowercased(), $0.value) })
+        lower["content-length"] = "28"
         XCTAssertEqual(MacShareCrypto.verifiedAAD(headers: lower, method: "POST", path: "/v1/check", deviceID: "D", key: key), signed.aad)
         XCTAssertNil(MacShareCrypto.verifiedAAD(headers: lower, method: "POST", path: "/v1/audio/transcriptions", deviceID: "D", key: key))
         XCTAssertNil(MacShareCrypto.verifiedAAD(headers: lower, method: "POST", path: "/v1/check", deviceID: "D", key: SymmetricKey(size: .bits256)))
         var noTag = lower; noTag[MacShareCrypto.headerAuth] = nil
         XCTAssertNil(MacShareCrypto.verifiedAAD(headers: noTag, method: "POST", path: "/v1/check", deviceID: "D", key: key))
+        // A Content-Length raised in transit no longer matches the tag.
+        var bigger = lower; bigger["content-length"] = String(MacShare.maxUploadBytes)
+        XCTAssertNil(MacShareCrypto.verifiedAAD(headers: bigger, method: "POST", path: "/v1/check", deviceID: "D", key: key))
         XCTAssertNotEqual(signed.headers[MacShareCrypto.headerNonce],
-                          MacShareCrypto.requestHeaders(method: "POST", path: "/v1/check", deviceID: "D", key: key).headers[MacShareCrypto.headerNonce])
+                          MacShareCrypto.requestHeaders(method: "POST", path: "/v1/check", deviceID: "D", key: key, bodyLength: 28).headers[MacShareCrypto.headerNonce])
     }
 
     func testFreshnessAndTokenFormat() {
@@ -324,9 +328,10 @@ final class MacShareServerExchangeTests: XCTestCase {
 
         // Sealed /v1/check works and is unreadable without the key.
         func signed(_ path: String, key: SymmetricKey) throws -> MiniHTTPRequest {
-            let h = MacShareCrypto.requestHeaders(method: "POST", path: path, deviceID: deviceID, key: key)
-            let body = try MacShareCrypto.seal(Data(), key: key, aad: h.aad)
-            return MiniHTTPRequest(method: "POST", path: path, headers: h.headers, body: body)
+            let r = try MacShareCrypto.sealedRequest(method: "POST", path: path, deviceID: deviceID, key: key, body: Data())
+            var headers = r.headers
+            headers["content-length"] = String(r.body.count)
+            return MiniHTTPRequest(method: "POST", path: path, headers: headers, body: r.body)
         }
         let checkRequest = try signed("/v1/check", key: key)
         XCTAssertNil(server.preflight(checkRequest))

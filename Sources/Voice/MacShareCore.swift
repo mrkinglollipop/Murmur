@@ -341,34 +341,52 @@ enum MacShareCrypto {
         Data("req|\(method.uppercased())|\(path)|\(time)|\(deviceID)|\(nonce)".utf8)
     }
 
-    /// HMAC over the request line and headers, sent as a header so the
-    /// server can refuse a forged request before reading its body. Uses a
-    /// key derived from (not equal to) the AES key.
-    static func authTag(_ aad: Data, key: SymmetricKey) -> String {
+    /// HMAC over the request line, headers and body length, sent as a
+    /// header so the server can refuse a forged request (or a genuine one
+    /// whose Content-Length was raised in transit) before reading its body.
+    /// Uses a key derived from (not equal to) the AES key.
+    static func authTag(_ aad: Data, bodyLength: Int, key: SymmetricKey) -> String {
         let authKey = SymmetricKey(data: Data(HMAC<SHA256>.authenticationCode(for: Data("murmur-auth-key".utf8), using: key)))
-        return Data(HMAC<SHA256>.authenticationCode(for: aad, using: authKey)).base64EncodedString()
+        return Data(HMAC<SHA256>.authenticationCode(for: aad + Data("|len=\(bodyLength)".utf8), using: authKey)).base64EncodedString()
     }
 
-    /// Headers for one request, and the associated data its body is sealed with.
+    /// AES-GCM combined output adds a 12-byte nonce and a 16-byte tag.
+    static let sealOverhead = 28
+
+    /// Headers for one request, and the associated data its body is sealed
+    /// with. `bodyLength` is the length of the sealed body that will be sent.
     static func requestHeaders(method: String, path: String, deviceID: String, key: SymmetricKey,
-                               now: Date = Date()) -> (headers: [String: String], aad: Data) {
+                               bodyLength: Int, now: Date = Date()) -> (headers: [String: String], aad: Data) {
         let time = String(Int(now.timeIntervalSince1970))
         var nonceBytes = [UInt8](repeating: 0, count: 16)
         _ = SecRandomCopyBytes(kSecRandomDefault, nonceBytes.count, &nonceBytes)
         let nonce = Data(nonceBytes).base64EncodedString()
         let aad = requestAAD(method: method, path: path, time: time, deviceID: deviceID, nonce: nonce)
-        return ([headerDevice: deviceID, headerTime: time, headerNonce: nonce, headerAuth: authTag(aad, key: key)], aad)
+        let tag = authTag(aad, bodyLength: bodyLength, key: key)
+        return ([headerDevice: deviceID, headerTime: time, headerNonce: nonce, headerAuth: tag], aad)
     }
 
-    /// The associated data for a request whose headers carry a valid tag and
-    /// a fresh time, else nil. Header names are lower-case (MiniHTTP).
+    /// Signed headers plus the sealed body for one request.
+    static func sealedRequest(method: String, path: String, deviceID: String, key: SymmetricKey,
+                              body: Data, now: Date = Date()) throws -> (headers: [String: String], body: Data) {
+        let signed = requestHeaders(method: method, path: path, deviceID: deviceID, key: key,
+                                    bodyLength: body.count + sealOverhead, now: now)
+        let sealed = try seal(body, key: key, aad: signed.aad)
+        guard sealed.count == body.count + sealOverhead else { throw CryptoKitError.incorrectParameterSize }
+        return (signed.headers, sealed)
+    }
+
+    /// The associated data for a request whose headers carry a valid tag
+    /// (covering its Content-Length) and a fresh time, else nil. Header
+    /// names are lower-case (MiniHTTP).
     static func verifiedAAD(headers: [String: String], method: String, path: String, deviceID: String,
                             key: SymmetricKey, now: Date = Date()) -> Data? {
         guard let time = headers[headerTime], timeIsFresh(time, now: now),
               let nonce = headers[headerNonce], !nonce.isEmpty, nonce.count <= 64,
-              let tag = headers[headerAuth] else { return nil }
+              let tag = headers[headerAuth],
+              let length = Int(headers["content-length"] ?? "0"), length >= 0 else { return nil }
         let aad = requestAAD(method: method, path: path, time: time, deviceID: deviceID, nonce: nonce)
-        return constantTimeEqual(Data(authTag(aad, key: key).utf8), Data(tag.utf8)) ? aad : nil
+        return constantTimeEqual(Data(authTag(aad, bodyLength: length, key: key).utf8), Data(tag.utf8)) ? aad : nil
     }
 
     static func responseAAD(path: String, time: String) -> Data {
