@@ -249,11 +249,12 @@ enum CaretContext {
         guard AXValueGetValue(axValue, .cfRange, &cfRange) else { return nil }
 
         let offset = cfRange.location
-        guard offset != kCFNotFound, offset >= 0 else { return nil }
+        guard offset != kCFNotFound, offset != Int.max, offset >= 0 else { return nil }
 
         let rawLength = cfRange.length
         let selectionLength: SelectionLength
-        if rawLength == kCFNotFound || rawLength < 0 {
+        // Some AppKit/WebKit bridges report NSNotFound (Int.max) instead of kCFNotFound.
+        if rawLength == kCFNotFound || rawLength == Int.max || rawLength < 0 {
             selectionLength = .unreadable
         } else {
             selectionLength = .readable(rawLength)

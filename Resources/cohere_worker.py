@@ -40,6 +40,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import wave
 from pathlib import Path
@@ -54,9 +55,15 @@ SUPPORTED_LANGUAGES = {
 }
 
 
+_emit_lock = threading.Lock()
+
+
 def emit(obj: dict) -> None:
-    _proto.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    _proto.flush()
+    # snapshot_download reports progress from several threads at once; keep
+    # each protocol line whole.
+    with _emit_lock:
+        _proto.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        _proto.flush()
 
 
 def log(msg: str) -> None:
