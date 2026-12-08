@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import Voice
 
@@ -85,31 +86,89 @@ final class PairingWindowTests: XCTestCase {
 }
 
 final class PairedDeviceTests: XCTestCase {
-    func testStoresHashOnlyAndMatches() {
-        let token = PairedDevice.newToken()
-        XCTAssertEqual(token.count, 64)
-        let d = PairedDevice(id: "1", name: "MacBook", tokenHash: PairedDevice.hash(token), pairedAt: Date(), lastSeen: nil)
-        XCTAssertNotEqual(d.tokenHash, token)
-        let json = PairedDeviceList.encode([d])
-        XCTAssertFalse(json.contains(token))
-        let decoded = PairedDeviceList.decode(json)
-        XCTAssertEqual(PairedDeviceList.match(token, in: decoded)?.id, "1")
-        XCTAssertNil(PairedDeviceList.match("nope", in: decoded))
+    private func device(_ id: String, _ byte: UInt8) -> PairedDevice {
+        PairedDevice(id: id, name: "Mac \(byte)", key: Data(repeating: byte, count: 32).base64EncodedString(),
+                     pairedAt: Date(), lastSeen: nil)
+    }
+
+    func testRoundTripsAndFinds() {
+        let id = UUID().uuidString
+        let decoded = PairedDeviceList.decode(PairedDeviceList.encode([device(id, 1)]))
+        XCTAssertEqual(PairedDeviceList.find(id, in: decoded)?.name, "Mac 1")
+        XCTAssertNotNil(decoded.first?.symmetricKey)
+        XCTAssertNil(PairedDeviceList.find("other", in: decoded))
+        XCTAssertNil(PairedDeviceList.find(nil, in: decoded))
         XCTAssertEqual(PairedDeviceList.decode(nil), [])
         XCTAssertEqual(PairedDeviceList.decode("garbage"), [])
     }
 
-    func testRepairingSameMacRevokesOldKey() {
+    func testRepairingSameMacReplacesItsKey() {
         let id = UUID().uuidString
-        let old = PairedDevice(id: id, name: "MacBook", tokenHash: PairedDevice.hash("old"), pairedAt: Date(), lastSeen: nil)
-        let other = PairedDevice(id: "x", name: "iMac", tokenHash: PairedDevice.hash("o"), pairedAt: Date(), lastSeen: nil)
-        let new = PairedDevice(id: id, name: "MacBook", tokenHash: PairedDevice.hash("new"), pairedAt: Date(), lastSeen: nil)
-        let list = PairedDeviceList.replacing(new, in: [old, other])
+        let list = PairedDeviceList.replacing(device(id, 2), in: [device(id, 1), device("x", 9)])
         XCTAssertEqual(list.count, 2)
-        XCTAssertNil(PairedDeviceList.match("old", in: list))
-        XCTAssertEqual(PairedDeviceList.match("new", in: list)?.id, id)
+        XCTAssertEqual(PairedDeviceList.find(id, in: list)?.key, Data(repeating: 2, count: 32).base64EncodedString())
         XCTAssertNil(PairedDevice.validID("not-a-uuid"))
         XCTAssertEqual(PairedDevice.validID(id), id)
+    }
+}
+
+final class MacShareCryptoTests: XCTestCase {
+    func testBothSidesDeriveTheSameKeyAndConfirm() throws {
+        let client = Curve25519.KeyAgreement.PrivateKey()
+        let server = Curve25519.KeyAgreement.PrivateKey()
+        let deviceID = UUID().uuidString
+        let k1 = try MacShareCrypto.deriveKey(privateKey: client, peerPublicKey: server.publicKey.rawRepresentation,
+                                              serverID: "S", deviceID: deviceID)
+        let k2 = try MacShareCrypto.deriveKey(privateKey: server, peerPublicKey: client.publicKey.rawRepresentation,
+                                              serverID: "S", deviceID: deviceID)
+        XCTAssertEqual(MacShareCrypto.confirmation(k1), MacShareCrypto.confirmation(k2))
+        // A different server id gives a different key.
+        let k3 = try MacShareCrypto.deriveKey(privateKey: client, peerPublicKey: server.publicKey.rawRepresentation,
+                                              serverID: "T", deviceID: deviceID)
+        XCTAssertNotEqual(MacShareCrypto.confirmation(k1), MacShareCrypto.confirmation(k3))
+    }
+
+    func testClientCompletesPairingFromServerAnswer() throws {
+        let client = Curve25519.KeyAgreement.PrivateKey()
+        let server = Curve25519.KeyAgreement.PrivateKey()
+        let deviceID = UUID().uuidString
+        let serverKey = try MacShareCrypto.deriveKey(privateKey: server, peerPublicKey: client.publicKey.rawRepresentation,
+                                                     serverID: "S", deviceID: deviceID)
+        let answer = MacServerPairing.Answer(serverID: "S", name: "Mini",
+                                             publicKey: server.publicKey.rawRepresentation.base64EncodedString(),
+                                             confirm: MacShareCrypto.confirmation(serverKey))
+        let result = try MacServerPairing.complete(answer, privateKey: client, deviceID: deviceID)
+        let parsed = try XCTUnwrap(MacShareCrypto.parseToken(result.token))
+        XCTAssertEqual(parsed.deviceID, deviceID)
+        XCTAssertEqual(MacShareCrypto.confirmation(parsed.key), MacShareCrypto.confirmation(serverKey))
+
+        var forged = answer
+        forged.confirm = MacShareCrypto.confirmation(SymmetricKey(size: .bits256))
+        XCTAssertThrowsError(try MacServerPairing.complete(forged, privateKey: client, deviceID: deviceID))
+    }
+
+    func testSealedRequestsBindMethodPathTimeAndDevice() throws {
+        let key = SymmetricKey(size: .bits256)
+        let aad = MacShareCrypto.requestAAD(method: "POST", path: "/v1/check", time: "100", deviceID: "D")
+        let sealed = try MacShareCrypto.seal(Data("hi".utf8), key: key, aad: aad)
+        XCTAssertFalse(sealed.range(of: Data("hi".utf8)) != nil)
+        XCTAssertEqual(try MacShareCrypto.open(sealed, key: key, aad: aad), Data("hi".utf8))
+        let otherPath = MacShareCrypto.requestAAD(method: "POST", path: "/v1/audio/transcriptions", time: "100", deviceID: "D")
+        XCTAssertThrowsError(try MacShareCrypto.open(sealed, key: key, aad: otherPath))
+        XCTAssertThrowsError(try MacShareCrypto.open(sealed, key: SymmetricKey(size: .bits256), aad: aad))
+    }
+
+    func testFreshnessAndTokenFormat() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertTrue(MacShareCrypto.timeIsFresh("1000100", now: now))
+        XCTAssertFalse(MacShareCrypto.timeIsFresh("999000", now: now))
+        XCTAssertFalse(MacShareCrypto.timeIsFresh(nil, now: now))
+        let id = UUID().uuidString
+        let token = MacShareCrypto.token(deviceID: id, key: SymmetricKey(size: .bits256))
+        XCTAssertTrue(token.hasPrefix("mm1:"))
+        XCTAssertEqual(MacShareCrypto.parseToken(token)?.deviceID, id)
+        XCTAssertNil(MacShareCrypto.parseToken("plain-bearer-token"))
+        XCTAssertNil(MacShareCrypto.parseToken("mm1:not-a-uuid:AAAA"))
     }
 }
 
@@ -151,8 +210,9 @@ final class MacShareDiscoveryTests: XCTestCase {
 final class MacServerPairingTests: XCTestCase {
     func testInterpretsAnswers() throws {
         let ok = try MacServerPairing.interpret(
-            status: 200, data: Data(#"{"token":"t","server_id":"s","name":"Mini"}"#.utf8))
-        XCTAssertEqual(ok, PairingResult(token: "t", serverID: "s", name: "Mini"))
+            status: 200, data: Data(#"{"server_id":"s","name":"Mini","public_key":"AA==","confirm":"c"}"#.utf8))
+        XCTAssertEqual(ok.serverID, "s")
+        XCTAssertEqual(ok.name, "Mini")
         XCTAssertThrowsError(try MacServerPairing.interpret(status: 403, data: Data(#"{"remaining":2}"#.utf8))) {
             XCTAssertEqual($0.localizedDescription, "That code isn't right. 2 tries left.")
         }
@@ -204,5 +264,74 @@ final class ServerProblemTests: XCTestCase {
 
     func testHistoryExportUsesFriendlyEngineName() {
         XCTAssertEqual(EngineDisplayName.displayName(for: "server:cohere"), "My Mac server")
+    }
+}
+
+/// Server and client halves together, without sockets.
+@MainActor
+final class MacShareServerExchangeTests: XCTestCase {
+    private func split(_ response: Data) -> (status: Int, body: Data) {
+        let sep = response.range(of: Data("\r\n\r\n".utf8))!
+        let head = String(data: response[..<sep.lowerBound], encoding: .utf8)!
+        let status = Int(head.split(separator: " ")[1])!
+        return (status, Data(response[sep.upperBound...]))
+    }
+
+    func testPairThenSealedCheckAndRefusals() async throws {
+        let defaults = UserDefaults(suiteName: "MacShareServerExchangeTests.\(UUID().uuidString)")!
+        let keychain = KeychainStore(service: "com.matt.voice-dictation.apikeys.TESTS")
+        keychain.deleteKey(for: MacShare.devicesAccount)
+        defer { keychain.deleteKey(for: MacShare.devicesAccount) }
+        let server = MacShareServer(defaults: defaults, keychain: keychain)
+
+        let deviceID = UUID().uuidString
+        let client = Curve25519.KeyAgreement.PrivateKey()
+        func pairRequest(_ code: String) -> MiniHTTPRequest {
+            let body = try! JSONSerialization.data(withJSONObject: [
+                "code": code, "device": "Test Mac", "device_id": deviceID,
+                "public_key": client.publicKey.rawRepresentation.base64EncodedString()])
+            return MiniHTTPRequest(method: "POST", path: "/v1/pair", headers: [:], body: body)
+        }
+
+        // Closed until "Pair a new Mac".
+        let closedPair = await server.respond(to: pairRequest("000000"))
+        XCTAssertEqual(split(closedPair).status, 410)
+        server.openPairing()
+        let code = try XCTUnwrap(server.pairing?.code)
+        let wrong = code == "000000" ? "111111" : "000000"
+        XCTAssertEqual(split(await server.respond(to: pairRequest(wrong))).status, 403)
+        let paired = split(await server.respond(to: pairRequest(code)))
+        XCTAssertEqual(paired.status, 200)
+        let answer = try JSONDecoder().decode(MacServerPairing.Answer.self, from: paired.body)
+        let result = try MacServerPairing.complete(answer, privateKey: client, deviceID: deviceID)
+        let key = try XCTUnwrap(MacShareCrypto.parseToken(result.token)).key
+        XCTAssertEqual(server.devices.count, 1)
+        XCTAssertNil(server.pairing)
+
+        // Sealed /v1/check works and is unreadable without the key.
+        let time = String(Int(Date().timeIntervalSince1970))
+        let sealedBody = try MacShareCrypto.seal(Data(), key: key, aad: MacShareCrypto.requestAAD(
+            method: "POST", path: "/v1/check", time: time, deviceID: deviceID))
+        let headers = [MacShareCrypto.headerDevice: deviceID, MacShareCrypto.headerTime: time]
+        let check = split(await server.respond(to: MiniHTTPRequest(method: "POST", path: "/v1/check", headers: headers, body: sealedBody)))
+        XCTAssertEqual(check.status, 200)
+        let json = try JSONSerialization.jsonObject(with: try MacShareCrypto.open(
+            check.body, key: key, aad: MacShareCrypto.responseAAD(path: "/v1/check", time: time))) as? [String: Any]
+        XCTAssertEqual(json?["ok"] as? Bool, true)
+
+        // Wrong key, unknown device, stale time, and a body moved to another path are refused.
+        let badKey = try MacShareCrypto.seal(Data(), key: SymmetricKey(size: .bits256), aad: MacShareCrypto.requestAAD(
+            method: "POST", path: "/v1/check", time: time, deviceID: deviceID))
+        XCTAssertEqual(split(await server.respond(to: MiniHTTPRequest(method: "POST", path: "/v1/check", headers: headers, body: badKey))).status, 401)
+        XCTAssertNotNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/check",
+            headers: [MacShareCrypto.headerDevice: UUID().uuidString, MacShareCrypto.headerTime: time], body: Data())))
+        XCTAssertNotNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/check",
+            headers: [MacShareCrypto.headerDevice: deviceID, MacShareCrypto.headerTime: "1"], body: Data())))
+        XCTAssertNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/check", headers: headers, body: Data())))
+        XCTAssertEqual(split(await server.respond(to: MiniHTTPRequest(
+            method: "POST", path: "/v1/audio/transcriptions", headers: headers, body: sealedBody))).status, 401)
+        // Unauthenticated endpoints refuse big bodies before reading them.
+        XCTAssertNotNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/pair",
+            headers: ["content-length": "999999"], body: Data())))
     }
 }

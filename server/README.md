@@ -16,7 +16,8 @@ large model (`cohere-transcribe-2.0-8bit`, 2.6 GB on disk), `ffmpeg` optional
 ## Install
 ```bash
 git clone https://github.com/mrkinglollipop/Murmur && cd Murmur/server
-bash install.sh                       # large model
+bash install.sh --host 100.x.y.z      # this Mac's Tailscale address (recommended)
+bash install.sh                       # this Mac only (127.0.0.1)
 bash install.sh --model mlx-community/cohere-transcribe-2.0-nano-8bit   # smaller
 ```
 The script creates `~/.murmur-server`, installs a launchd agent that starts at
@@ -33,9 +34,14 @@ freed 20 s after the last one, so an idle server uses almost no RAM. Pass
 `--keep-warm` to install.sh to keep it loaded for instant responses.
 
 ## Security
-The server checks the bearer token before reading any upload, caps uploads at 50 MB, and refuses to start on a network address without a token. It speaks
-plain HTTP: keep it on your LAN, or put it behind Tailscale or a reverse proxy
-with TLS before exposing it anywhere else. Use `--host 127.0.0.1` for local only.
+The server checks the bearer token before reading any upload, caps uploads at
+50 MB, and refuses to start on a network address without a token. It speaks
+**plain HTTP**, so the token and audio are readable by anyone on the same
+network. install.sh therefore listens on 127.0.0.1 unless you give it a
+Tailscale address (`--host 100.x.y.z`, encrypted by WireGuard); a LAN or
+0.0.0.0 address needs `--allow-plain-lan`. The token file, launchd plist and
+log are created owner-only (umask 077). For a LAN, use the Murmur app's Share
+this Mac instead: it encrypts every request with a per-Mac key from pairing.
 
 ## API
 `POST /v1/audio/transcriptions` (multipart: `file`, optional `language`,

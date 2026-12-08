@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - Self-hosted server transcription
@@ -24,35 +25,81 @@ struct SelfHostedConfig: Equatable {
 
 struct SelfHostedError: LocalizedError {
     let message: String
+    /// HTTP status when the server answered; nil when it couldn't be reached.
+    var status: Int? = nil
+    var unreachable = false
     var errorDescription: String? { "Murmur server: \(message)" }
 }
 
 final class SelfHostedTranscriptionService {
     private struct Response: Decodable { let text: String }
     let config: SelfHostedConfig
+    private let session: URLSession
 
-    init(config: SelfHostedConfig) { self.config = config }
+    init(config: SelfHostedConfig, session: URLSession = HTTPClient.session) {
+        self.config = config
+        self.session = session
+    }
 
-    /// `GET /v1/check` (needs the token); used by the Settings and onboarding "Test" buttons.
-    func checkConnection() async throws {
-        var req = URLRequest(url: config.baseURL.appendingPathComponent("v1/check"))
-        req.timeoutInterval = 8
-        if !config.token.isEmpty {
-            req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
+    /// Paired with a Murmur app ("Share this Mac"): requests are encrypted.
+    /// Otherwise the token is a Terminal-server bearer token.
+    private var sealed: (deviceID: String, key: SymmetricKey)? { MacShareCrypto.parseToken(config.token) }
+
+    /// Sends one request and returns the status and (decrypted) body.
+    private func send(path: String, body: Data, contentType: String?, timeout: TimeInterval) async throws -> (Int, Data) {
+        var req = URLRequest(url: config.baseURL.appendingPathComponent(path))
+        req.timeoutInterval = timeout
+        let fullPath = "/" + path
+        var time = ""
+        if let sealed {
+            time = String(Int(Date().timeIntervalSince1970))
+            req.httpMethod = "POST"
+            req.setValue(sealed.deviceID, forHTTPHeaderField: MacShareCrypto.headerDevice)
+            req.setValue(time, forHTTPHeaderField: MacShareCrypto.headerTime)
+            req.httpBody = try MacShareCrypto.seal(body, key: sealed.key, aad: MacShareCrypto.requestAAD(
+                method: "POST", path: fullPath, time: time, deviceID: sealed.deviceID))
+        } else {
+            req.httpMethod = body.isEmpty ? "GET" : "POST"
+            if !body.isEmpty { req.httpBody = body }
+            if !config.token.isEmpty {
+                req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
+            }
         }
-        let status: Int
+        if let contentType { req.setValue(contentType, forHTTPHeaderField: "Content-Type") }
+        let data: Data
+        let resp: URLResponse
         do {
-            let (_, resp) = try await HTTPClient.session.data(for: req)
-            status = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            (data, resp) = try await session.data(for: req)
         } catch {
-            throw SelfHostedError(message: "can't reach the server Mac. Check it's on, awake and sharing")
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+            throw SelfHostedError(message: "can't reach the server Mac. Check it's on, awake and sharing", unreachable: true)
         }
-        switch status {
-        case 200: return
-        case 401: throw SelfHostedError(message: "this Mac isn't paired with it (token rejected)")
-        default: throw SelfHostedError(message: "unexpected answer (HTTP \(status))")
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        guard let sealed, (200..<600).contains(status),
+              (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream"
+        else { return (status, data) }
+        do {
+            return (status, try MacShareCrypto.open(data, key: sealed.key,
+                                                    aad: MacShareCrypto.responseAAD(path: fullPath, time: time)))
+        } catch {
+            throw SelfHostedError(message: "the server's answer didn't decrypt. Pair again", status: 401)
         }
     }
+
+    /// `/v1/check`: proves the pairing (or token) works. Returns the server's
+    /// details, e.g. `model_ready`.
+    @discardableResult
+    func check() async throws -> [String: Any] {
+        let (status, data) = try await send(path: "v1/check", body: Data(), contentType: nil, timeout: 8)
+        switch status {
+        case 200: return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        case 401: throw SelfHostedError(message: "this Mac isn't paired with it anymore", status: 401)
+        default: throw SelfHostedError(message: "unexpected answer (HTTP \(status))", status: status)
+        }
+    }
+
+    /// Used by the Settings and onboarding "Test" buttons.
+    func checkConnection() async throws { try await check() }
 
     func transcribe(audioURL: URL, language: String, transcriptMode: String = "clean") async throws -> String {
         let payload: (data: Data, fileName: String, mimeType: String)
@@ -60,31 +107,17 @@ final class SelfHostedTranscriptionService {
         catch { throw SelfHostedError(message: "audio transcode failed: \(error.localizedDescription)") }
 
         let boundary = "Boundary-\(UUID().uuidString)"
-        var req = URLRequest(url: config.baseURL.appendingPathComponent("v1/audio/transcriptions"))
-        req.httpMethod = "POST"
-        // The server sends nothing while it loads the model and decodes; the
-        // session's 20 s idle timeout would cut a long dictation off.
-        req.timeoutInterval = 110
-        if !config.token.isEmpty {
-            req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
-        }
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        req.httpBody = HTTPClient.multipartBody(
+        let body = HTTPClient.multipartBody(
             boundary: boundary, fileData: payload.data, fileName: payload.fileName,
             mimeType: payload.mimeType, fields: ["language": language.isEmpty ? "auto" : language,
                      "transcript_mode": transcriptMode])
-
-        let data: Data
-        let resp: URLResponse
-        do {
-            (data, resp) = try await HTTPClient.session.data(for: req)
-        } catch {
-            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
-            throw SelfHostedError(message: "can't reach the server Mac. Check it's on, awake and sharing")
-        }
-        let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        // The server sends nothing while it loads the model and decodes; the
+        // session's 20 s idle timeout would cut a long dictation off.
+        let (status, data) = try await send(
+            path: "v1/audio/transcriptions", body: body,
+            contentType: "multipart/form-data; boundary=\(boundary)", timeout: 110)
         guard (200..<300).contains(status) else {
-            throw SelfHostedError(message: ServerProblem.dictationMessage(status: status))
+            throw SelfHostedError(message: ServerProblem.dictationMessage(status: status), status: status)
         }
         return try JSONDecoder().decode(Response.self, from: data).text
     }

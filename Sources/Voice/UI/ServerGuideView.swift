@@ -28,15 +28,15 @@ struct ServerGuideView: View {
         Entry(id: 4, question: "Can I use it away from home?",
               answer: "Yes, with Tailscale on both Macs. Press \u{201C}Not listed?\u{201D}, type the server's Tailscale name or 100.x address, then the code."),
         Entry(id: 5, question: "Why a code?",
-              answer: "So only your Macs can use it. The code works once, for 10 minutes, and closes after 5 wrong tries. Pairing gives each Mac its own key, kept in the Keychain; you never see or copy it."),
+              answer: "So only your Macs can use it. The code works once, for 10 minutes, and closes after 5 wrong tries. Pairing gives each Mac its own encryption key, kept in the Keychain; you never see or copy it."),
         Entry(id: 6, question: "Is my audio private?",
-              answer: "Audio goes only from your paired Macs to your server Mac, on your own network, and isn't kept there after transcribing. The server Mac sends nothing to the internet."),
+              answer: "Audio goes only from your paired Macs to your server Mac, encrypted with a key unique to each Mac, so others on the same Wi-Fi can't read it. It isn't kept after transcribing, and the server Mac sends nothing to the internet."),
         Entry(id: 7, question: "How do I remove a Mac?",
               answer: "On the server Mac, press Remove next to it under Paired Macs. On the other Mac, Unpair forgets the server."),
         Entry(id: 8, question: "It stopped working.",
               answer: "On the Mac you dictate on, press Check connection. It tests each step and offers the fix for the one that failed: Pair again, Find it again, or Local Network settings. On the server Mac, Restart sharing fixes most other problems."),
         Entry(id: 9, question: "I set up the Terminal server before.",
-              answer: "It still works: use Advanced: address and token. Sharing from the Murmur app is easier to keep running, updates itself, and needs no token."),
+              answer: "It still works under Advanced: address and token, but it isn't encrypted, so use it only over Tailscale. Sharing from the Murmur app encrypts everything, updates itself and needs no token."),
     ]
 
     var body: some View {

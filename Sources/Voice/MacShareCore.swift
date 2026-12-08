@@ -15,6 +15,7 @@ enum MacShare {
     static let pairingWindowSeconds: TimeInterval = 10 * 60
     /// Wrong codes allowed before the pairing window closes.
     static let maxPairingFailures = 5
+    /// Encrypted, paired-only endpoints.
     static let protectedPaths: Set<String> = ["/v1/check", "/v1/audio/transcriptions"]
 
     // Server Mac settings.
@@ -143,6 +144,10 @@ enum MiniHTTP {
 
     static func response(status: Int, json: [String: Any]) -> Data {
         let body = (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? Data("{}".utf8)
+        return rawResponse(status: status, contentType: "application/json", body: body)
+    }
+
+    static func rawResponse(status: Int, contentType: String, body: Data) -> Data {
         let reason: String
         switch status {
         case 200: reason = "OK"
@@ -152,13 +157,14 @@ enum MiniHTTP {
         case 404: reason = "Not Found"
         case 410: reason = "Gone"
         case 413: reason = "Payload Too Large"
+        case 500: reason = "Internal Server Error"
         case 415: reason = "Unsupported Media Type"
         case 429: reason = "Too Many Requests"
         case 503: reason = "Service Unavailable"
         default: reason = "Error"
         }
         var head = "HTTP/1.1 \(status) \(reason)\r\n"
-        head += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        head += "Content-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         return Data(head.utf8) + body
     }
 
@@ -247,28 +253,25 @@ func constantTimeEqual(_ a: Data, _ b: Data) -> Bool {
     return diff == 0
 }
 
-/// A Mac allowed to use this one. Only a SHA-256 of its key is stored.
+/// A Mac allowed to use this one, with the 256-bit key both sides derived
+/// at pairing. Stored only in the Keychain.
 struct PairedDevice: Codable, Equatable, Identifiable {
     var id: String
     var name: String
-    var tokenHash: String
+    /// Base64 AES-256 key shared with that Mac.
+    var key: String
     var pairedAt: Date
     var lastSeen: Date?
 
-    static func hash(_ token: String) -> String {
-        SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
+    var symmetricKey: SymmetricKey? {
+        guard let data = Data(base64Encoded: key), data.count == 32 else { return nil }
+        return SymmetricKey(data: data)
     }
 
     /// A client-sent id is used only if it's a UUID.
     static func validID(_ raw: String?) -> String? {
         guard let raw, let uuid = UUID(uuidString: raw) else { return nil }
         return uuid.uuidString
-    }
-
-    static func newToken() -> String {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        return bytes.map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -286,19 +289,88 @@ enum PairedDeviceList {
         return String(data: (try? encoder.encode(devices)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
     }
 
-    /// Adds `device`, dropping any earlier entry for the same Mac.
+    /// Adds `device`, dropping any earlier entry (and so its key) for the same Mac.
     static func replacing(_ device: PairedDevice, in devices: [PairedDevice]) -> [PairedDevice] {
         devices.filter { $0.id != device.id } + [device]
     }
 
-    static func match(_ token: String, in devices: [PairedDevice]) -> PairedDevice? {
-        let presented = Data(PairedDevice.hash(token).utf8)
-        // Compare against every entry so timing doesn't reveal which one matched.
-        var found: PairedDevice?
-        for device in devices where constantTimeEqual(presented, Data(device.tokenHash.utf8)) {
-            found = found ?? device
+    static func find(_ id: String?, in devices: [PairedDevice]) -> PairedDevice? {
+        guard let id else { return nil }
+        return devices.first { $0.id == id }
+    }
+}
+
+// MARK: - Encryption
+
+/// Everything after pairing is encrypted, so nothing useful crosses the
+/// network in the clear, even on shared Wi-Fi.
+///
+/// Pairing: an X25519 key agreement (fresh keys each time) plus the 6-digit
+/// code. The agreed secret goes through HKDF to an AES-256 key unique to that
+/// Mac and server. A passive listener learns nothing usable; the code limits
+/// who can pair at all.
+/// Requests: the body is sealed with AES-GCM; the method, path, time and
+/// device id are authenticated as associated data, and the server refuses
+/// times more than 5 minutes off. Responses are sealed the same way.
+enum MacShareCrypto {
+    static let headerDevice = "x-murmur-device"
+    static let headerTime = "x-murmur-time"
+    static let maxClockSkew: TimeInterval = 300
+    static let tokenPrefix = "mm1:"
+
+    static func deriveKey(privateKey: Curve25519.KeyAgreement.PrivateKey, peerPublicKey: Data,
+                          serverID: String, deviceID: String) throws -> SymmetricKey {
+        let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublicKey)
+        let secret = try privateKey.sharedSecretFromKeyAgreement(with: peer)
+        return secret.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: Data("murmur-pair-v1".utf8),
+            sharedInfo: Data("\(serverID)|\(deviceID)".utf8),
+            outputByteCount: 32)
+    }
+
+    /// Lets the client check it derived the same key as the server.
+    static func confirmation(_ key: SymmetricKey) -> String {
+        Data(HMAC<SHA256>.authenticationCode(for: Data("murmur-pair-confirm".utf8), using: key)).base64EncodedString()
+    }
+
+    static func requestAAD(method: String, path: String, time: String, deviceID: String) -> Data {
+        Data("req|\(method.uppercased())|\(path)|\(time)|\(deviceID)".utf8)
+    }
+
+    static func responseAAD(path: String, time: String) -> Data {
+        Data("resp|\(path)|\(time)".utf8)
+    }
+
+    static func seal(_ data: Data, key: SymmetricKey, aad: Data) throws -> Data {
+        guard let combined = try AES.GCM.seal(data, using: key, authenticating: aad).combined else {
+            throw CryptoKitError.incorrectParameterSize
         }
-        return found
+        return combined
+    }
+
+    static func open(_ data: Data, key: SymmetricKey, aad: Data) throws -> Data {
+        try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: key, authenticating: aad)
+    }
+
+    static func timeIsFresh(_ raw: String?, now: Date = Date()) -> Bool {
+        guard let raw, let seconds = TimeInterval(raw) else { return false }
+        return abs(now.timeIntervalSince1970 - seconds) <= maxClockSkew
+    }
+
+    /// The client keeps "mm1:<device id>:<base64 key>" in the existing
+    /// Keychain token slot; a token without the prefix is a Terminal-server
+    /// bearer token.
+    static func token(deviceID: String, key: SymmetricKey) -> String {
+        tokenPrefix + deviceID + ":" + key.withUnsafeBytes { Data($0) }.base64EncodedString()
+    }
+
+    static func parseToken(_ token: String) -> (deviceID: String, key: SymmetricKey)? {
+        guard token.hasPrefix(tokenPrefix) else { return nil }
+        let parts = token.dropFirst(tokenPrefix.count).split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2, UUID(uuidString: parts[0]) != nil,
+              let data = Data(base64Encoded: parts[1]), data.count == 32 else { return nil }
+        return (parts[0], SymmetricKey(data: data))
     }
 }
 

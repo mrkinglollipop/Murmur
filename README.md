@@ -136,8 +136,9 @@ Keys are stored in the macOS login Keychain. They can migrate with the login-key
 Run the large Cohere model on an always-on Mac (a Mac mini, say) and dictate
 with it from your other Macs. On the server Mac: Settings → My Mac Server →
 **Share this Mac**. On the Mac you dictate on: **Use another Mac**, pick it
-from the list (Bonjour) and type the 6-digit code it shows. Pairing gives each
-Mac its own key in the Keychain; nothing to copy. **Check connection** tests
+from the list (Bonjour) and type the 6-digit code it shows. Pairing agrees a
+per-Mac key (X25519 + HKDF) kept in the Keychain, and every request and answer
+is encrypted with it (AES-GCM); nothing to copy. **Check connection** tests
 each step and offers a fix; the card's "How it works and FAQ" covers Tailscale
 and troubleshooting. If the server can't be reached, this Mac transcribes
 locally. A Terminal-only server for Macs without the app lives in

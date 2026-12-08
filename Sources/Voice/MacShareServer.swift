@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import IOKit.pwr_mgt
 import Network
@@ -261,55 +262,77 @@ final class MacShareServer: ObservableObject {
         handler.start()
     }
 
-    /// Called once headers are in: refuse bad keys before reading any audio.
-    fileprivate func preflight(_ head: MiniHTTPRequest) -> Data? {
+    /// Called once headers are in: refuse unknown Macs before reading any audio.
+    func preflight(_ head: MiniHTTPRequest) -> Data? {
         guard MacShare.protectedPaths.contains(head.path) else {
             // Unauthenticated endpoints (/health, /v1/pair) take tiny bodies only.
             let length = Int(head.headers["content-length"] ?? "0") ?? 0
             return length > MacShare.maxUnauthenticatedBody
                 ? MiniHTTP.response(status: 413, json: ["detail": "too large"]) : nil
         }
-        guard let token = head.bearerToken, PairedDeviceList.match(token, in: devices) != nil else {
+        guard PairedDeviceList.find(head.headers[MacShareCrypto.headerDevice], in: devices) != nil,
+              MacShareCrypto.timeIsFresh(head.headers[MacShareCrypto.headerTime]) else {
             return MiniHTTP.response(status: 401, json: ["detail": "not paired"])
         }
         return nil
     }
 
-    fileprivate func respond(to request: MiniHTTPRequest) async -> Data {
+    func respond(to request: MiniHTTPRequest) async -> Data {
         switch (request.method, request.path) {
         case ("GET", "/health"):
             return MiniHTTP.response(status: 200, json: ["ok": true])
         case ("POST", "/v1/pair"):
             return pair(request)
-        case (_, let path) where MacShare.protectedPaths.contains(path):
-            guard let token = request.bearerToken, let device = PairedDeviceList.match(token, in: devices) else {
+        case ("POST", let path) where MacShare.protectedPaths.contains(path):
+            let time = request.headers[MacShareCrypto.headerTime] ?? ""
+            guard let device = PairedDeviceList.find(request.headers[MacShareCrypto.headerDevice], in: devices),
+                  let key = device.symmetricKey, MacShareCrypto.timeIsFresh(time),
+                  let body = try? MacShareCrypto.open(request.body, key: key, aad: MacShareCrypto.requestAAD(
+                      method: request.method, path: path, time: time, deviceID: device.id))
+            else {
                 return MiniHTTP.response(status: 401, json: ["detail": "not paired"])
             }
             touch(device)
-            if request.method == "GET", path == "/v1/check" {
+            let (status, json): (Int, [String: Any])
+            if path == "/v1/check" {
                 let model = Self.servingModel(defaults: defaults)
-                return MiniHTTP.response(status: 200, json: [
+                (status, json) = (200, [
                     "ok": true, "server": "murmur-app", "name": displayName,
                     "model": model?.cohereRepoID ?? "", "model_ready": model != nil,
                 ])
+            } else {
+                (status, json) = await transcribe(body: body, contentType: request.headers["content-type"] ?? "",
+                                                  device: device)
             }
-            if request.method == "POST", path == "/v1/audio/transcriptions" {
-                return await transcribe(request, device: device)
-            }
-            return MiniHTTP.response(status: 404, json: ["detail": "not found"])
+            return Self.sealedResponse(status: status, json: json, key: key, path: path, time: time)
         default:
             return MiniHTTP.response(status: 404, json: ["detail": "not found"])
         }
+    }
+
+    private static func sealedResponse(status: Int, json: [String: Any], key: SymmetricKey,
+                                       path: String, time: String) -> Data {
+        let plain = (try? JSONSerialization.data(withJSONObject: json)) ?? Data("{}".utf8)
+        guard let sealed = try? MacShareCrypto.seal(plain, key: key, aad: MacShareCrypto.responseAAD(path: path, time: time))
+        else { return MiniHTTP.response(status: 500, json: ["detail": "encryption failed"]) }
+        return MiniHTTP.rawResponse(status: status, contentType: "application/octet-stream", body: sealed)
     }
 
     private func pair(_ request: MiniHTTPRequest) -> Data {
         struct Body: Decodable {
             var code: String
             var device: String?
-            var deviceID: String?
-            enum CodingKeys: String, CodingKey { case code, device; case deviceID = "device_id" }
+            var deviceID: String
+            var publicKey: String
+            enum CodingKeys: String, CodingKey {
+                case code, device
+                case deviceID = "device_id"
+                case publicKey = "public_key"
+            }
         }
-        guard let body = try? JSONDecoder().decode(Body.self, from: request.body) else {
+        guard let body = try? JSONDecoder().decode(Body.self, from: request.body),
+              let deviceID = PairedDevice.validID(body.deviceID),
+              let clientPublic = Data(base64Encoded: body.publicKey) else {
             return MiniHTTP.response(status: 400, json: ["detail": "bad request"])
         }
         guard var window = pairing else {
@@ -319,18 +342,26 @@ final class MacShareServer: ObservableObject {
         pairing = window.isOpen ? window : nil
         switch outcome {
         case .paired:
-            let token = PairedDevice.newToken()
+            let serverID = MacShare.serverID(defaults)
+            let ours = Curve25519.KeyAgreement.PrivateKey()
+            guard let key = try? MacShareCrypto.deriveKey(
+                privateKey: ours, peerPublicKey: clientPublic, serverID: serverID, deviceID: deviceID) else {
+                closePairing()
+                return MiniHTTP.response(status: 400, json: ["detail": "bad public key"])
+            }
             let name = String((body.device ?? "Mac").prefix(60))
             // Pairing the same Mac again replaces (and revokes) its old key.
-            let id = PairedDevice.validID(body.deviceID) ?? UUID().uuidString
             devices = PairedDeviceList.replacing(PairedDevice(
-                id: id, name: name, tokenHash: PairedDevice.hash(token), pairedAt: Date(), lastSeen: Date()), in: devices)
+                id: deviceID, name: name, key: key.withUnsafeBytes { Data($0) }.base64EncodedString(),
+                pairedAt: Date(), lastSeen: Date()), in: devices)
             saveDevices()
             closePairing()
             pairingNote = "\(name) is paired."
             note(name, "paired")
             return MiniHTTP.response(status: 200, json: [
-                "token": token, "server_id": MacShare.serverID(defaults), "name": displayName,
+                "server_id": serverID, "name": displayName,
+                "public_key": ours.publicKey.rawRepresentation.base64EncodedString(),
+                "confirm": MacShareCrypto.confirmation(key),
             ])
         case .wrongCode(let remaining):
             return MiniHTTP.response(status: 403, json: ["detail": "wrong code", "remaining": remaining])
@@ -341,14 +372,14 @@ final class MacShareServer: ObservableObject {
         }
     }
 
-    private func transcribe(_ request: MiniHTTPRequest, device: PairedDevice) async -> Data {
+    private func transcribe(body: Data, contentType: String, device: PairedDevice) async -> (Int, [String: Any]) {
         guard let model = Self.servingModel(defaults: defaults) else {
             note(device.name, "failed: no model downloaded")
-            return MiniHTTP.response(status: 503, json: ["detail": "no model downloaded on the server Mac"])
+            return (503, ["detail": "no model downloaded on the server Mac"])
         }
-        guard let parts = MiniHTTP.multipart(body: request.body, contentType: request.headers["content-type"] ?? ""),
+        guard let parts = MiniHTTP.multipart(body: body, contentType: contentType),
               let audio = parts.file, !audio.isEmpty else {
-            return MiniHTTP.response(status: 400, json: ["detail": "no audio"])
+            return (400, ["detail": "no audio"])
         }
         let mode = parts.fields["transcript_mode"] == "verbatim" ? "verbatim" : "clean"
         let language = CohereEngine.workerLanguage(for: parts.fields["language"] ?? "auto")
@@ -364,11 +395,11 @@ final class MacShareServer: ObservableObject {
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             let words = text.split(whereSeparator: \.isWhitespace).count
             note(device.name, "\(words) words · \(String(format: "%.1f", Double(ms) / 1000)) s")
-            return MiniHTTP.response(status: 200, json: ["text": text, "duration_ms": ms])
+            return (200, ["text": text, "duration_ms": ms])
         } catch {
             logger.error("Share transcription failed: \(error.localizedDescription, privacy: .public)")
             note(device.name, "failed: \(error.localizedDescription)")
-            return MiniHTTP.response(status: 500, json: ["detail": "transcription failed"])
+            return (500, ["detail": "transcription failed"])
         }
     }
 }

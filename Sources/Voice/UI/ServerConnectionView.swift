@@ -327,7 +327,7 @@ private struct UseAnotherMacView: View {
                     }
                     .disabled(config == nil)
                 }
-                Text("For the Terminal server (server/install.sh) on a Mac without Murmur. Plain http works on your home network and over Tailscale; use https anywhere else.")
+                Text("For the Terminal server (server/install.sh) on a Mac without Murmur. It isn't encrypted: use its Tailscale address, or https. Macs running Murmur should use Share this Mac instead.")
                     .font(Theme.body(10)).foregroundColor(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

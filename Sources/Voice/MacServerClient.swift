@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 
@@ -87,15 +88,11 @@ extension Notification.Name {
 
 // MARK: - Pairing
 
-struct PairingResult: Decodable, Equatable {
+struct PairingResult: Equatable {
+    /// "mm1:…" token holding this Mac's id and the derived key.
     var token: String
     var serverID: String
     var name: String
-
-    enum CodingKeys: String, CodingKey {
-        case token, name
-        case serverID = "server_id"
-    }
 }
 
 enum MacServerPairing {
@@ -104,18 +101,33 @@ enum MacServerPairing {
         var errorDescription: String? { message }
     }
 
+    /// The server's answer to a correct code.
+    struct Answer: Decodable {
+        var serverID: String
+        var name: String
+        var publicKey: String
+        var confirm: String
+        enum CodingKeys: String, CodingKey {
+            case name, confirm
+            case serverID = "server_id"
+            case publicKey = "public_key"
+        }
+    }
+
     static func deviceName() -> String {
         Host.current().localizedName ?? "Mac"
     }
 
     static func pair(baseURL: URL, code: String, session: URLSession = HTTPClient.session) async throws -> PairingResult {
+        let deviceID = MacShare.deviceID(VoiceDefaults.shared)
+        let ours = Curve25519.KeyAgreement.PrivateKey()
         var req = URLRequest(url: baseURL.appendingPathComponent("v1/pair"))
         req.httpMethod = "POST"
         req.timeoutInterval = 10
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "code": PairingWindow.normalize(code), "device": deviceName(),
-            "device_id": MacShare.deviceID(VoiceDefaults.shared),
+            "code": PairingWindow.normalize(code), "device": deviceName(), "device_id": deviceID,
+            "public_key": ours.publicKey.rawRepresentation.base64EncodedString(),
         ])
         let data: Data
         let response: URLResponse
@@ -125,23 +137,38 @@ enum MacServerPairing {
             throw Failure(message: "Can't reach that Mac. Check it's on, awake and has Share this Mac turned on.")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-        return try interpret(status: status, data: data)
+        let answer = try interpret(status: status, data: data)
+        return try complete(answer, privateKey: ours, deviceID: deviceID)
     }
 
-    static func interpret(status: Int, data: Data) throws -> PairingResult {
+    /// Derives the shared key and checks the server derived the same one.
+    static func complete(_ answer: Answer, privateKey: Curve25519.KeyAgreement.PrivateKey,
+                         deviceID: String) throws -> PairingResult {
+        guard let serverPublic = Data(base64Encoded: answer.publicKey),
+              let key = try? MacShareCrypto.deriveKey(privateKey: privateKey, peerPublicKey: serverPublic,
+                                                      serverID: answer.serverID, deviceID: deviceID),
+              constantTimeEqual(Data(MacShareCrypto.confirmation(key).utf8), Data(answer.confirm.utf8))
+        else {
+            throw Failure(message: "Pairing didn't complete securely. Press Pair a new Mac on the server and try again.")
+        }
+        return PairingResult(token: MacShareCrypto.token(deviceID: deviceID, key: key),
+                             serverID: answer.serverID, name: answer.name)
+    }
+
+    static func interpret(status: Int, data: Data) throws -> Answer {
         switch status {
         case 200:
-            guard let result = try? JSONDecoder().decode(PairingResult.self, from: data), !result.token.isEmpty else {
+            guard let answer = try? JSONDecoder().decode(Answer.self, from: data) else {
                 throw Failure(message: "That Mac answered in a way Murmur didn't expect. Update Murmur on both Macs.")
             }
-            return result
+            return answer
         case 403:
             let remaining = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["remaining"] as? Int
             let tries = remaining.map { " \($0) \($0 == 1 ? "try" : "tries") left." } ?? ""
             throw Failure(message: "That code isn't right.\(tries)")
         case 410:
             throw Failure(message: "Pairing isn't open on that Mac. On it, press Pair a new Mac to get a fresh code.")
-        case 404:
+        case 404, 405, 422:
             throw Failure(message: "That server doesn't support pairing codes (it may be the Terminal server). Use Advanced: address and token.")
         default:
             throw Failure(message: "Pairing failed (HTTP \(status)).")
@@ -245,18 +272,16 @@ enum ServerDiagnosis {
         // 2. Paired (and 3. model)
         if Task.isCancelled { return }
         set(2, .running)
-        var check = URLRequest(url: config.baseURL.appendingPathComponent("v1/check"))
-        check.timeoutInterval = 8
-        if !config.token.isEmpty { check.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization") }
         var modelReady = true
         do {
-            let (data, resp) = try await session.data(for: check)
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
-            if status == 401 { set(2, .failed(.notPaired(serverName))); return }
-            guard status == 200 else { set(2, .failed(.failed(serverName, status: status))); return }
-            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            modelReady = json?["model_ready"] as? Bool ?? true  // the Terminal server always has its model
+            let info = try await SelfHostedTranscriptionService(config: config, session: session).check()
+            modelReady = info["model_ready"] as? Bool ?? true  // the Terminal server always has its model
             set(2, .passed(""))
+        } catch let error as SelfHostedError {
+            if error.unreachable { set(2, .failed(.unreachable(serverName))) }
+            else if error.status == 401 { set(2, .failed(.notPaired(serverName))) }
+            else { set(2, .failed(.failed(serverName, status: error.status ?? -1))) }
+            return
         } catch {
             set(2, .failed(.unreachable(serverName))); return
         }
@@ -274,7 +299,8 @@ enum ServerDiagnosis {
         do {
             try SilentWAV.data().write(to: file)
             let t0 = Date()
-            _ = try await SelfHostedTranscriptionService(config: config).transcribe(audioURL: file, language: "en")
+            _ = try await SelfHostedTranscriptionService(config: config, session: session)
+                .transcribe(audioURL: file, language: "en")
             set(4, .passed(String(format: "%.1f s", Date().timeIntervalSince(t0))))
         } catch let error as SelfHostedError {
             set(4, .failed(ServerProblem(title: "\(serverName) couldn't transcribe the test.",
