@@ -55,6 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     /// "Sharing this Mac · 1 paired" and, while pairing is open, the code.
     private var shareMenuTitles: [String] = []
     private var shareMenuCancellable: AnyCancellable?
+    /// Looks for the paired server briefly after a fallback, in case it moved.
+    private let serverFinder = MurmurServerBrowser()
+    private var serverFinderStop: Task<Void, Never>?
     private var serverFallbackObservers: [NSObjectProtocol] = []
     private let settingsStore = SettingsStore()
     private let correctionWatcher = CorrectionWatcher()
@@ -220,6 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                     self.activationController?.audioRecorder.hud.noteServerFellBack(requestStarted: started)
                     self.serverFallbackMenuTitle = Self.serverFallbackMenuLine
                     self.rebuildStatusMenu()
+                    self.lookForMovedServer()
                 }
             },
             NotificationCenter.default.addObserver(forName: .murmurServerAnswered, object: nil, queue: .main) { [weak self] _ in
@@ -618,6 +622,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             serverFallbackTitle: serverFallbackMenuTitle,
             shareTitles: shareMenuTitles
         )
+    }
+
+    /// The server may have changed port or address (DHCP, port clash). A short
+    /// Bonjour look updates the saved address so the next dictation reaches it.
+    private func lookForMovedServer() {
+        guard VoiceDefaults.shared.string(forKey: MacShare.pairedServerIDKey) != nil else { return }
+        serverFinder.start()
+        serverFinderStop?.cancel()
+        serverFinderStop = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.serverFinder.stop()
+        }
     }
 
     private func clearServerFallbackMenuLine() {

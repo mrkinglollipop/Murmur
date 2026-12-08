@@ -53,11 +53,7 @@ final class MurmurServerBrowser: ObservableObject {
         for result in results {
             guard case .service(let name, _, _, _) = result.endpoint,
                   case .bonjour(let record) = result.metadata else { continue }
-            var txt: [String: String] = [:]
-            for (key, entry) in record {
-                if case .string(let value) = entry { txt[key] = value }
-            }
-            guard let server = DiscoveredServer.from(txt: txt, serviceName: name), server.id != ownID else { continue }
+            guard let server = DiscoveredServer.from(txt: record.dictionary, serviceName: name), server.id != ownID else { continue }
             found.append(server)
         }
         servers = found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
