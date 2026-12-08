@@ -1,0 +1,354 @@
+import CryptoKit
+import Foundation
+
+// Pure pieces of "Share this Mac" (the in-app Murmur server) and of pairing
+// with one. No sockets or UI here, so all of it is unit-tested.
+
+enum MacShare {
+    /// Bonjour service type. Must match `NSBonjourServices` in project.yml.
+    static let serviceType = "_murmur._tcp"
+    static let preferredPort: UInt16 = 8790
+    static let maxUploadBytes = 50 * 1024 * 1024
+    static let maxHeaderBytes = 16 * 1024
+    static let maxUnauthenticatedBody = 4 * 1024
+    /// Pairing codes are accepted for this long after "Pair a new Mac".
+    static let pairingWindowSeconds: TimeInterval = 10 * 60
+    /// Wrong codes allowed before the pairing window closes.
+    static let maxPairingFailures = 5
+    static let protectedPaths: Set<String> = ["/v1/check", "/v1/audio/transcriptions"]
+
+    // Server Mac settings.
+    static let enabledKey = "voice.settings.shareThisMac"
+    static let keepAwakeKey = "voice.settings.shareKeepAwake"
+    static let serverIDKey = "voice.settings.shareServerID"
+    static let devicesAccount = "macShareDevices"
+
+    // Client Mac: which paired server the saved address belongs to.
+    static let pairedServerIDKey = "voice.settings.pairedServerID"
+    static let pairedServerNameKey = "voice.settings.pairedServerName"
+
+    /// Stable id for this Mac's server, created on first use.
+    static func serverID(_ defaults: UserDefaults) -> String {
+        if let id = defaults.string(forKey: serverIDKey), !id.isEmpty { return id }
+        let id = UUID().uuidString
+        defaults.set(id, forKey: serverIDKey)
+        return id
+    }
+
+    /// "mini.local" → "mini.local:8790" for typed names; explicit ports,
+    /// URLs and bracketed IPv6 stay as typed.
+    static func addressWithDefaultPort(_ entry: String) -> String {
+        let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("://") else { return trimmed }
+        let host = trimmed.split(separator: "/").first.map(String.init) ?? trimmed
+        let colons = host.filter { $0 == ":" }.count
+        if host.contains("]") || colons == 1 { return trimmed }
+        if colons > 1 { return "[\(host)]:\(preferredPort)" }  // bare IPv6
+        return "\(host):\(preferredPort)"
+    }
+
+    static func keepAwake(_ defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: keepAwakeKey) as? Bool ?? true
+    }
+}
+
+// MARK: - Minimal HTTP/1.1
+
+struct MiniHTTPRequest: Equatable {
+    var method: String
+    var path: String
+    /// Lower-cased names.
+    var headers: [String: String]
+    var body: Data
+
+    var bearerToken: String? {
+        guard let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") else { return nil }
+        let token = auth.dropFirst(7).trimmingCharacters(in: .whitespaces)
+        return token.isEmpty ? nil : token
+    }
+}
+
+enum MiniHTTPParse: Equatable {
+    /// Need more bytes. `head` is set once the headers are complete, so the
+    /// server can check the token before the body arrives.
+    case incomplete(head: MiniHTTPRequest?)
+    case done(MiniHTTPRequest)
+    case tooLarge
+    case bad
+}
+
+enum MiniHTTP {
+    private static let separator = Data("\r\n\r\n".utf8)
+
+    static func parse(_ buffer: Data, maxBody: Int = MacShare.maxUploadBytes) -> MiniHTTPParse {
+        guard let end = buffer.range(of: separator) else {
+            return buffer.count > MacShare.maxHeaderBytes ? .bad : .incomplete(head: nil)
+        }
+        guard end.lowerBound <= MacShare.maxHeaderBytes,
+              let headText = String(data: buffer[buffer.startIndex..<end.lowerBound], encoding: .utf8) else { return .bad }
+        var lines = headText.components(separatedBy: "\r\n")
+        let requestLine = lines.removeFirst().split(separator: " ", omittingEmptySubsequences: true)
+        guard requestLine.count == 3, requestLine[2].hasPrefix("HTTP/1.") else { return .bad }
+        var headers: [String: String] = [:]
+        for line in lines where !line.isEmpty {
+            guard let colon = line.firstIndex(of: ":") else { return .bad }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            headers[name] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        if headers["transfer-encoding"] != nil { return .bad }  // our client never chunks
+        let length: Int
+        if let raw = headers["content-length"] {
+            guard let n = Int(raw), n >= 0 else { return .bad }
+            length = n
+        } else {
+            length = 0
+        }
+        guard length <= maxBody else { return .tooLarge }
+        var path = String(requestLine[1])
+        if let q = path.firstIndex(of: "?") { path = String(path[..<q]) }
+        var request = MiniHTTPRequest(method: String(requestLine[0]).uppercased(), path: path, headers: headers, body: Data())
+        let bodyStart = end.upperBound
+        let available = buffer.endIndex - bodyStart
+        guard available >= length else { return .incomplete(head: request) }
+        request.body = Data(buffer[bodyStart..<(bodyStart + length)])
+        return .done(request)
+    }
+
+    static func response(status: Int, json: [String: Any]) -> Data {
+        let body = (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? Data("{}".utf8)
+        let reason: String
+        switch status {
+        case 200: reason = "OK"
+        case 400: reason = "Bad Request"
+        case 401: reason = "Unauthorized"
+        case 403: reason = "Forbidden"
+        case 404: reason = "Not Found"
+        case 410: reason = "Gone"
+        case 413: reason = "Payload Too Large"
+        case 415: reason = "Unsupported Media Type"
+        case 429: reason = "Too Many Requests"
+        case 503: reason = "Service Unavailable"
+        default: reason = "Error"
+        }
+        var head = "HTTP/1.1 \(status) \(reason)\r\n"
+        head += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        return Data(head.utf8) + body
+    }
+
+    /// Splits a `multipart/form-data` body into text fields and the `file` part.
+    static func multipart(body: Data, contentType: String) -> (fields: [String: String], file: Data?)? {
+        guard let range = contentType.range(of: "boundary=") else { return nil }
+        var boundary = String(contentType[range.upperBound...])
+        if let semi = boundary.firstIndex(of: ";") { boundary = String(boundary[..<semi]) }
+        boundary = boundary.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+        guard !boundary.isEmpty else { return nil }
+        let delimiter = Data("--\(boundary)".utf8)
+        var fields: [String: String] = [:]
+        var file: Data?
+        var cursor = body.startIndex
+        guard let first = body.range(of: delimiter, in: cursor..<body.endIndex) else { return nil }
+        cursor = first.upperBound
+        while cursor < body.endIndex {
+            // "--" after a delimiter ends the body.
+            if body[cursor...].starts(with: Data("--".utf8)) { break }
+            guard let headEnd = body.range(of: separator, in: cursor..<body.endIndex),
+                  let next = body.range(of: Data("\r\n".utf8) + delimiter, in: headEnd.upperBound..<body.endIndex)
+            else { return nil }
+            let head = String(data: body[cursor..<headEnd.lowerBound], encoding: .utf8) ?? ""
+            let content = Data(body[headEnd.upperBound..<next.lowerBound])
+            if let name = partName(head) {
+                if name == "file" { file = content } else { fields[name] = String(data: content, encoding: .utf8) }
+            }
+            cursor = next.upperBound
+        }
+        return (fields, file)
+    }
+
+    private static func partName(_ head: String) -> String? {
+        guard let range = head.range(of: "name=\"") else { return nil }
+        let rest = head[range.upperBound...]
+        guard let close = rest.firstIndex(of: "\"") else { return nil }
+        return String(rest[..<close])
+    }
+}
+
+// MARK: - Pairing
+
+/// The 6-digit code window the server opens with "Pair a new Mac".
+struct PairingWindow: Equatable {
+    enum Outcome: Equatable { case paired, wrongCode(remaining: Int), closed }
+
+    let code: String
+    let expiresAt: Date
+    private(set) var failures = 0
+    private(set) var isOpen = true
+
+    init(code: String = PairingWindow.randomCode(), now: Date = Date()) {
+        self.code = code
+        self.expiresAt = now.addingTimeInterval(MacShare.pairingWindowSeconds)
+    }
+
+    static func randomCode() -> String {
+        var generator = SystemRandomNumberGenerator()
+        return String(format: "%06d", Int.random(in: 0..<1_000_000, using: &generator))
+    }
+
+    /// Accepts "482 913", "482-913" or "482913".
+    static func normalize(_ entered: String) -> String { entered.filter(\.isNumber) }
+
+    func isActive(now: Date = Date()) -> Bool { isOpen && now < expiresAt }
+
+    /// Each window pairs one Mac; it closes on success or after too many wrong codes.
+    mutating func attempt(_ entered: String, now: Date = Date()) -> Outcome {
+        guard isActive(now: now) else { return .closed }
+        let given = Data(Self.normalize(entered).utf8)
+        let expected = Data(code.utf8)
+        if given.count == expected.count, constantTimeEqual(given, expected) {
+            isOpen = false
+            return .paired
+        }
+        failures += 1
+        if failures >= MacShare.maxPairingFailures { isOpen = false; return .closed }
+        return .wrongCode(remaining: MacShare.maxPairingFailures - failures)
+    }
+}
+
+func constantTimeEqual(_ a: Data, _ b: Data) -> Bool {
+    guard a.count == b.count else { return false }
+    var diff: UInt8 = 0
+    for (x, y) in zip(a, b) { diff |= x ^ y }
+    return diff == 0
+}
+
+/// A Mac allowed to use this one. Only a SHA-256 of its key is stored.
+struct PairedDevice: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var tokenHash: String
+    var pairedAt: Date
+    var lastSeen: Date?
+
+    static func hash(_ token: String) -> String {
+        SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func newToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+enum PairedDeviceList {
+    static func decode(_ json: String?) -> [PairedDevice] {
+        guard let data = json?.data(using: .utf8) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode([PairedDevice].self, from: data)) ?? []
+    }
+
+    static func encode(_ devices: [PairedDevice]) -> String {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return String(data: (try? encoder.encode(devices)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+    }
+
+    static func match(_ token: String, in devices: [PairedDevice]) -> PairedDevice? {
+        let presented = Data(PairedDevice.hash(token).utf8)
+        // Compare against every entry so timing doesn't reveal which one matched.
+        var found: PairedDevice?
+        for device in devices where constantTimeEqual(presented, Data(device.tokenHash.utf8)) {
+            found = found ?? device
+        }
+        return found
+    }
+}
+
+// MARK: - Discovery
+
+/// A Murmur server seen over Bonjour.
+struct DiscoveredServer: Equatable, Identifiable {
+    var id: String
+    var name: String
+    var host: String
+    var port: Int
+    var model: String
+
+    var address: String { "http://\(host):\(port)" }
+
+    /// TXT keys: id, name, host, port, model, v.
+    static func from(txt: [String: String], serviceName: String) -> DiscoveredServer? {
+        guard let id = txt["id"], !id.isEmpty, let host = txt["host"], !host.isEmpty,
+              let portText = txt["port"], let port = Int(portText), (1...65535).contains(port) else { return nil }
+        let name = (txt["name"]?.isEmpty == false ? txt["name"]! : serviceName)
+        return DiscoveredServer(id: id, name: name, host: host, port: port, model: txt["model"] ?? "")
+    }
+}
+
+// MARK: - Plain-language problems
+
+/// One failed step of "Check connection" and what fixes it.
+struct ServerProblem: Equatable {
+    enum Fix: Equatable { case pairAgain, findAgain, openLocalNetworkSettings, useThisMac, none }
+    var title: String
+    var detail: String
+    var fixes: [Fix]
+
+    static func unreachable(_ name: String) -> ServerProblem {
+        ServerProblem(
+            title: "Can't reach \(name).",
+            detail: "Make sure it is on and awake, on the same network as this Mac (or on Tailscale), and that Murmur there has Share this Mac turned on. If macOS asked about Local Network access, allow it.",
+            fixes: [.findAgain, .openLocalNetworkSettings, .useThisMac])
+    }
+
+    static func notPaired(_ name: String) -> ServerProblem {
+        ServerProblem(
+            title: "This Mac's pairing was removed on \(name).",
+            detail: "Someone pressed Remove there, or its sharing was reset. Pair again with the code shown on it.",
+            fixes: [.pairAgain])
+    }
+
+    static func modelMissing(_ name: String) -> ServerProblem {
+        ServerProblem(
+            title: "\(name) has no Cohere model downloaded.",
+            detail: "On that Mac, open Murmur → Settings → Local Model and download Cohere Transcribe 2. Sharing starts using it as soon as it finishes.",
+            fixes: [.useThisMac])
+    }
+
+    static func failed(_ name: String, status: Int) -> ServerProblem {
+        ServerProblem(
+            title: "\(name) answered but couldn't transcribe (error \(status)).",
+            detail: "On that Mac, open Murmur → Settings → My Mac Server and press Restart sharing. If it keeps happening, restart that Mac.",
+            fixes: [.useThisMac])
+    }
+
+    /// Plain-language reason for an HTTP status during dictation.
+    static func dictationMessage(status: Int) -> String {
+        switch status {
+        case 401: return "this Mac isn't paired with it anymore. Open Settings → My Mac Server and pair again"
+        case 410, 403: return "pairing was refused. Get a new code on the server Mac and try again"
+        case 413: return "the recording was too long to send"
+        case 503: return "the server Mac has no Cohere model downloaded yet"
+        default: return "the server Mac had a problem (HTTP \(status)). Try Check connection in Settings → My Mac Server"
+        }
+    }
+}
+
+// MARK: - Test audio
+
+enum SilentWAV {
+    /// 16 kHz mono 16-bit PCM silence, for the end-to-end check.
+    static func data(seconds: Double = 0.5) -> Data {
+        let rate: UInt32 = 16_000
+        let samples = UInt32(Double(rate) * seconds)
+        let dataBytes = samples * 2
+        var d = Data()
+        func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
+        func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+        d.append(Data("RIFF".utf8)); u32(36 + dataBytes); d.append(Data("WAVE".utf8))
+        d.append(Data("fmt ".utf8)); u32(16); u16(1); u16(1); u32(rate); u32(rate * 2); u16(2); u16(16)
+        d.append(Data("data".utf8)); u32(dataBytes)
+        d.append(Data(count: Int(dataBytes)))
+        return d
+    }
+}

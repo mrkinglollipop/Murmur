@@ -1,7 +1,12 @@
-# Murmur server (self-hosted)
+# Murmur server (self-hosted, Terminal version)
 
-Run Murmur's transcription model on a Mac mini (or any Apple Silicon Mac) and
-point Murmur at it. Same setup for everyone.
+**Most people don't need this folder.** The easy way is in the Murmur app:
+on the server Mac, Settings → My Mac Server → **Share this Mac**; on the Mac
+you dictate on, **Use another Mac**, pick it from the list and type the
+6-digit code. No Terminal, no token. See "How it works and FAQ" in that card.
+
+This folder is the advanced alternative for a Mac that won't run the Murmur
+app. It runs the same model behind the same API.
 
 ## Requirements
 Apple Silicon Mac, macOS 14+, Python 3.11+ (set `PYTHON=/path/to/python3.12` if your default is older), ~4 GB free RAM for the default
@@ -19,7 +24,8 @@ login and restarts on crash, and prints the **address** and **token**.
 Re-running it updates in place and keeps your token.
 
 ## Connect Murmur
-Settings -> My Mac Server: enter the address and token, then Test.
+Settings -> My Mac Server -> Use another Mac -> Advanced: address and token.
+Enter both, then Save and test.
 
 ## Memory
 By default the model loads on the first request (a couple of seconds) and is
@@ -37,4 +43,4 @@ with TLS before exposing it anywhere else. Use `--host 127.0.0.1` for local only
 One transcription runs at a time (greedy decoding, no batching).
 
 ## Operate
-Logs: `~/.murmur-server/server.log`. Stop: `launchctl bootout gui/$(id -u)/com.murmur.server`.
+Logs: `~/.murmur-server/server.log` (every line is timestamped). Stop: `launchctl bootout gui/$(id -u)/com.murmur.server`.

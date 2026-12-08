@@ -11,6 +11,7 @@ over an OpenAI-compatible endpoint, so Murmur on any of your devices can use it
 """
 import asyncio
 import gc
+import logging
 import os
 import secrets
 import shutil
@@ -39,6 +40,24 @@ KEEP_WARM = os.environ.get("MURMUR_KEEP_WARM", "0") == "1"
 IDLE_UNLOAD_SECONDS = float(os.environ.get("MURMUR_IDLE_UNLOAD_SECONDS", "20"))
 MAX_BYTES = int(os.environ.get("MURMUR_MAX_BYTES", str(50 * 1024 * 1024)))
 PROTECTED = ("/v1/audio/transcriptions", "/v1/check")
+
+# Every line in server.log gets a local timestamp, so problems can be matched
+# to the dictation that hit them. Same format for our lines and uvicorn's.
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
+LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
+logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATEFMT, stream=sys.stderr)
+log = logging.getLogger("murmur")
+UVICORN_LOG_CONFIG = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"ts": {"format": LOG_FORMAT, "datefmt": LOG_DATEFMT}},
+    "handlers": {"err": {"class": "logging.StreamHandler", "formatter": "ts", "stream": "ext://sys.stderr"}},
+    "loggers": {
+        "uvicorn": {"handlers": ["err"], "level": "INFO", "propagate": False},
+        "uvicorn.error": {"handlers": ["err"], "level": "INFO", "propagate": False},
+        "uvicorn.access": {"handlers": ["err"], "level": "INFO", "propagate": False},
+    },
+}
 
 app = FastAPI(title="Murmur server")
 bearer = HTTPBearer(auto_error=False)
@@ -107,7 +126,9 @@ def _load():
                 except Exception:
                     _snapshot = snapshot_download(MODEL_REPO, revision=REVISION)
             source = _snapshot
+        t0 = time.time()
         _model = load(source)
+        log.info("model loaded in %.1f s", time.time() - t0)
     return _model
 
 
@@ -131,6 +152,7 @@ async def _reaper():
             async with _lock:
                 if time.time() - _last_used > IDLE_UNLOAD_SECONDS:
                     _unload()
+                    log.info("model unloaded after %.0f s idle", IDLE_UNLOAD_SECONDS)
 
 
 @app.on_event("startup")
@@ -194,7 +216,7 @@ async def transcriptions(
         try:
             wav = await asyncio.to_thread(_to_wav16k, src, os.path.join(tmp, "out.wav"))
         except (subprocess.SubprocessError, OSError) as e:
-            print(f"decode failed: {e}", file=sys.stderr)
+            log.warning("decode failed: %s", e)
             raise HTTPException(status_code=415, detail="could not decode audio")
         t0 = time.time()
         async with _lock:
@@ -203,11 +225,14 @@ async def transcriptions(
                     None, _transcribe, wav, language or "auto", transcript_mode)
             finally:
                 _last_used = time.time()
-    return {"text": text, "duration_ms": int((time.time() - t0) * 1000)}
+    ms = int((time.time() - t0) * 1000)
+    log.info("transcribed %d words in %d ms", len(text.split()), ms)
+    return {"text": text, "duration_ms": ms}
 
 
 if __name__ == "__main__":
     if not TOKEN and HOST not in ("127.0.0.1", "localhost", "::1"):
         sys.exit("Refusing to listen on a network address without MURMUR_TOKEN set.")
     import uvicorn
-    uvicorn.run(app, host=HOST, port=PORT)
+    log.info("Murmur server starting on %s:%s (model %s, keep warm %s)", HOST, PORT, MODEL_REPO, KEEP_WARM)
+    uvicorn.run(app, host=HOST, port=PORT, log_config=UVICORN_LOG_CONFIG)

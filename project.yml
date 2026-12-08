@@ -92,7 +92,10 @@ targets:
         # running and quits with Cmd-Q / Dock → Quit, like Wispr. It still
         # installs a menu-bar status item and the floating HUD pill.
         NSMicrophoneUsageDescription: "Murmur uses the microphone to capture audio while you hold the push-to-talk key."
-        NSLocalNetworkUsageDescription: "Murmur connects to your own Murmur server on your local network when you turn on My Mac Server."
+        NSLocalNetworkUsageDescription: "Murmur finds and connects to your own Macs on your network when you use or share a Mac with My Mac Server."
+        # Bonjour type for My Mac Server (MacShare.serviceType).
+        NSBonjourServices:
+          - _murmur._tcp
         # Plain http to a Tailscale MagicDNS name (WireGuard already encrypts it).
         # NSAllowsLocalNetworking covers .local hostnames and LAN / Tailscale IP literals.
         NSAppTransportSecurity:

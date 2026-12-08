@@ -52,6 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     /// Set when a dictation fell back from the Mac server to this Mac;
     /// cleared when the server answers again.
     private var serverFallbackMenuTitle: String?
+    /// "Sharing this Mac · 1 paired" and, while pairing is open, the code.
+    private var shareMenuTitles: [String] = []
+    private var shareMenuCancellable: AnyCancellable?
     private var serverFallbackObservers: [NSObjectProtocol] = []
     private let settingsStore = SettingsStore()
     private let correctionWatcher = CorrectionWatcher()
@@ -227,6 +230,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                 MainActor.assumeIsolated { self?.clearServerFallbackMenuLine() }
             },
         ]
+
+        serverFallbackObservers.append(
+            // The paired server moved (new port or host): use the new address.
+            NotificationCenter.default.addObserver(forName: .murmurServerAddressFollowed, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.settingsStore.applySelfHostedSettings() }
+            })
+
+        // Share this Mac: start serving if it was on, and show its state in the menu.
+        let share = MacShareServer.shared
+        shareMenuCancellable = share.$status
+            .combineLatest(share.$devices, share.$pairing)
+            .map { status, devices, pairing in Self.shareMenuTitles(status: status, pairedCount: devices.count, pairing: pairing) }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] titles in
+                self?.shareMenuTitles = titles
+                self?.rebuildStatusMenu()
+            }
+        share.startIfEnabled()
 
         clipboardSettingCancellable = settingsStore.$clipboardHistoryEnabled
             .removeDuplicates()
@@ -593,7 +615,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             updater: updaterController,
             outage: outageNotice,
             downloadTitle: modelDownloadMenuTitle,
-            serverFallbackTitle: serverFallbackMenuTitle
+            serverFallbackTitle: serverFallbackMenuTitle,
+            shareTitles: shareMenuTitles
         )
     }
 
@@ -601,6 +624,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         guard serverFallbackMenuTitle != nil else { return }
         serverFallbackMenuTitle = nil
         rebuildStatusMenu()
+    }
+
+    nonisolated static func shareMenuTitles(status: MacShareServer.Status, pairedCount: Int, pairing: PairingWindow?) -> [String] {
+        var titles: [String]
+        switch status {
+        case .off: return []
+        case .starting: titles = ["Sharing this Mac · starting…"]
+        case .on: titles = ["Sharing this Mac · \(pairedCount) paired"]
+        case .failed: titles = ["Sharing this Mac stopped · open Settings → My Mac Server"]
+        }
+        if let pairing, pairing.isActive() {
+            titles.append("Pairing code \(pairing.code.prefix(3)) \(pairing.code.suffix(3))")
+        }
+        return titles
     }
 
     nonisolated static let serverFallbackMenuLine = "Mac server unreachable · using this Mac"
@@ -626,7 +663,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         updater: AnyObject?,
         outage: ProviderNotice? = nil,
         downloadTitle: String? = nil,
-        serverFallbackTitle: String? = nil
+        serverFallbackTitle: String? = nil,
+        shareTitles: [String] = []
     ) -> NSMenu {
         let menu = NSMenu()
         if let outage, let title = outage.menuTitle {
@@ -644,6 +682,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         }
         if let serverFallbackTitle {
             menu.addItem(withTitle: serverFallbackTitle, action: nil, keyEquivalent: "").isEnabled = false
+        }
+        for title in shareTitles {
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
         }
         menu.addItem(.separator())
         let open = menu.addItem(withTitle: "Open Murmur", action: #selector(openVoiceMenuItemClicked), keyEquivalent: "")

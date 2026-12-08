@@ -45,11 +45,11 @@ final class SelfHostedTranscriptionService {
             let (_, resp) = try await HTTPClient.session.data(for: req)
             status = (resp as? HTTPURLResponse)?.statusCode ?? -1
         } catch {
-            throw SelfHostedError(message: "can't reach the server (\(error.localizedDescription))")
+            throw SelfHostedError(message: "can't reach the server Mac. Check it's on, awake and sharing")
         }
         switch status {
         case 200: return
-        case 401: throw SelfHostedError(message: "token rejected")
+        case 401: throw SelfHostedError(message: "this Mac isn't paired with it (token rejected)")
         default: throw SelfHostedError(message: "unexpected answer (HTTP \(status))")
         }
     }
@@ -74,10 +74,17 @@ final class SelfHostedTranscriptionService {
             mimeType: payload.mimeType, fields: ["language": language.isEmpty ? "auto" : language,
                      "transcript_mode": transcriptMode])
 
-        let (data, resp) = try await HTTPClient.session.data(for: req)
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await HTTPClient.session.data(for: req)
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+            throw SelfHostedError(message: "can't reach the server Mac. Check it's on, awake and sharing")
+        }
         let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
         guard (200..<300).contains(status) else {
-            throw SelfHostedError(message: status == 401 ? "token rejected (HTTP 401)" : "HTTP \(status)")
+            throw SelfHostedError(message: ServerProblem.dictationMessage(status: status))
         }
         return try JSONDecoder().decode(Response.self, from: data).text
     }

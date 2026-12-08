@@ -481,7 +481,7 @@ final class HistoryStore: ObservableObject {
         for entry in entries {
             lines.append("## \(formatter.string(from: entry.date))")
             lines.append("")
-            lines.append("- Engine: `\(entry.engine)`")
+            lines.append("- Engine: \(EngineDisplayName.displayName(for: entry.engine))")
             lines.append("- Injected: \(entry.injected ? "yes" : "no")")
             if entry.failed { lines.append("- Status: transcription failed") }
             lines.append("")

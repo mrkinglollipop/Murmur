@@ -1,63 +1,340 @@
 import SwiftUI
 
-/// Address, token, Test and on/off for the user's Murmur server (`server/README.md`).
-/// One view shared by Settings and onboarding; it reads and writes the same
-/// defaults keys and Keychain account the engine uses (`SelfHostedConnection`).
+/// Settings → My Mac Server, and the onboarding server step.
+///
+/// "Use another Mac": pick a Mac that shares Murmur on the network, type the
+/// 6-digit code it shows, done. "Share this Mac": the server side, in-app.
+/// The old address + token form stays under Advanced for the Terminal server
+/// (`server/README.md`). Everything writes the same defaults keys and Keychain
+/// account the engine uses (`SelfHostedConnection`).
 struct ServerConnectionView: View {
     @ObservedObject var settingsStore: SettingsStore
+    /// Onboarding only offers the dictating side.
+    var showsSharing = true
     /// Called with the saved on/off after each change (onboarding gates
     /// Continue on it).
     var onEnabledChange: ((Bool) -> Void)? = nil
 
-    private enum Check: Equatable { case idle, testing, ok, failed(String) }
+    private enum Mode: Hashable { case use, share }
+    @State private var mode: Mode = VoiceDefaults.shared.bool(forKey: MacShare.enabledKey) ? .share : .use
+    @State private var showGuide = false
 
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if showsSharing {
+                Picker("", selection: $mode) {
+                    Text("Use another Mac").tag(Mode.use)
+                    Text("Share this Mac").tag(Mode.share)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+            if mode == .share && showsSharing {
+                ShareThisMacView(settingsStore: settingsStore)
+            } else {
+                UseAnotherMacView(settingsStore: settingsStore, onEnabledChange: onEnabledChange)
+            }
+            Button("How it works and FAQ") { showGuide = true }
+                .buttonStyle(.link)
+                .font(Theme.body(11))
+        }
+        .sheet(isPresented: $showGuide) { ServerGuideView { showGuide = false } }
+    }
+}
+
+// MARK: - Use another Mac
+
+private struct UseAnotherMacView: View {
+    @ObservedObject var settingsStore: SettingsStore
+    var onEnabledChange: ((Bool) -> Void)?
+
+    private struct Target: Equatable { var name: String; var address: String }
+
+    @StateObject private var browser = MurmurServerBrowser()
     @State private var enabled = VoiceDefaults.shared.bool(forKey: SelfHostedConnection.useKey)
+    @State private var fallback = SelfHostedConnection.fallbackEnabled(VoiceDefaults.shared)
     @State private var address = VoiceDefaults.shared.string(forKey: SelfHostedConnection.addressKey) ?? ""
     @State private var token = KeychainStore().key(for: SelfHostedConnection.tokenAccount) ?? ""
-    @State private var fallback = SelfHostedConnection.fallbackEnabled(VoiceDefaults.shared)
-    @State private var check: Check = .idle
-    @State private var testTask: Task<Void, Never>?
-    @State private var savedToken = KeychainStore().key(for: SelfHostedConnection.tokenAccount) ?? ""
+    @State private var serverName = VoiceDefaults.shared.string(forKey: MacShare.pairedServerNameKey)
+
+    @State private var target: Target?
+    @State private var code = ""
+    @State private var pairError: String?
+    @State private var isPairing = false
+    @State private var manualEntry = ""
+    @State private var showManual = false
+    @State private var choosingNew = false
+
+    @State private var steps: [DiagnosisStep] = []
+    @State private var diagnosis: Task<Void, Never>?
+
+    @State private var showAdvanced = false
+    @State private var advancedTest: String?
 
     private var config: SelfHostedConfig? { SelfHostedConfig.parse(address: address, token: token) }
+    private var isSetUp: Bool { config != nil && !token.isEmpty && !choosingNew }
+    private var displayName: String { serverName ?? config?.baseURL.host ?? "your server Mac" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle("Use my Mac server for dictation", isOn: $enabled)
-                .toggleStyle(.switch)
-                .font(Theme.body(12))
-                .foregroundColor(Theme.textPrimary)
-                .disabled(config == nil)
-
-            TextField("Address, e.g. mac-mini.local:8790", text: $address)
-                .textFieldStyle(.roundedBorder)
-            SecureField("Token", text: $token)
-                .textFieldStyle(.roundedBorder)
-
-            HStack(spacing: 10) {
-                Button("Test") { runTest() }
-                    .disabled(config == nil || check == .testing)
-                switch check {
-                case .idle: EmptyView()
-                case .testing: Text("Testing…").font(Theme.body(11)).foregroundColor(Theme.textSecondary)
-                case .ok: Text("Connected").font(Theme.body(11)).foregroundColor(Theme.textPrimary)
-                case .failed(let why): Text(why).font(Theme.body(11)).foregroundColor(Theme.textSecondary)
-                }
+            if let target {
+                pairingForm(target)
+            } else if isSetUp {
+                connectedCard
+            } else {
+                serverList
             }
-
-            Toggle("If the server is unreachable, use the local model", isOn: $fallback)
-                .toggleStyle(.switch)
-                .font(Theme.body(12))
-                .foregroundColor(Theme.textPrimary)
-
-            Text("The token is stored in your macOS Keychain. Plain http works on your home network and over Tailscale (names ending in ts.net, or the 100.x address); use https anywhere else. The first Test asks macOS for Local Network access: allow it. Setup: server/README.md in the Murmur repository.")
-                .font(Theme.body(10))
-                .foregroundColor(Theme.textSecondary)
+            advanced
+        }
+        .onAppear { browser.start() }
+        .onDisappear { browser.stop(); diagnosis?.cancel() }
+        .onReceive(NotificationCenter.default.publisher(for: .murmurServerAddressFollowed)) { _ in
+            address = VoiceDefaults.shared.string(forKey: SelfHostedConnection.addressKey) ?? address
+            serverName = VoiceDefaults.shared.string(forKey: MacShare.pairedServerNameKey)
+            settingsStore.applySelfHostedSettings()
         }
         .onChange(of: enabled) { _, _ in persist() }
-        .onChange(of: address) { _, _ in testTask?.cancel(); check = .idle; persist() }
-        .onChange(of: token) { _, _ in testTask?.cancel(); check = .idle; persist() }
         .onChange(of: fallback) { _, _ in persist() }
+    }
+
+    // Connected
+
+    private var connectedCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle().fill(enabled ? Theme.successGreen : Theme.textSecondary).frame(width: 7, height: 7)
+                Text(enabled ? "Dictating with \(displayName)" : "\(displayName) is paired but turned off")
+                    .font(Theme.body(12.5, weight: .semibold))
+                    .foregroundColor(Theme.textPrimary)
+            }
+            Toggle("Use it for dictation", isOn: $enabled)
+                .toggleStyle(.switch).font(Theme.body(12)).foregroundColor(Theme.textPrimary)
+            Toggle("If it can't be reached, use this Mac", isOn: $fallback)
+                .toggleStyle(.switch).font(Theme.body(12)).foregroundColor(Theme.textPrimary)
+            HStack(spacing: 10) {
+                Button("Check connection") { runDiagnosis() }
+                    .disabled(steps.contains { $0.state == .running })
+                Button("Switch server") { choosingNew = true; steps = [] }
+                    .buttonStyle(.link)
+                Button("Unpair") { unpair() }
+                    .buttonStyle(.link)
+            }
+            .font(Theme.body(11.5))
+            if !steps.isEmpty { diagnosisList }
+        }
+    }
+
+    private var diagnosisList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(steps) { step in
+                HStack(alignment: .top, spacing: 8) {
+                    stepIcon(step.state).frame(width: 14)
+                    VStack(alignment: .leading, spacing: 3) {
+                        switch step.state {
+                        case .failed(let problem):
+                            Text(problem.title).font(Theme.body(11.5, weight: .semibold)).foregroundColor(Theme.textPrimary)
+                            Text(problem.detail).font(Theme.body(10.5)).foregroundColor(Theme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 8) {
+                                ForEach(problem.fixes.indices, id: \.self) { i in fixButton(problem.fixes[i]) }
+                            }
+                        case .passed(let detail):
+                            Text(detail.isEmpty ? step.title : "\(step.title) · \(detail)")
+                                .font(Theme.body(11.5)).foregroundColor(Theme.textPrimary)
+                        default:
+                            Text(step.title).font(Theme.body(11.5)).foregroundColor(Theme.textSecondary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).fill(Theme.surface))
+    }
+
+    @ViewBuilder private func stepIcon(_ state: DiagnosisStep.State) -> some View {
+        switch state {
+        case .pending: Image(systemName: "circle").foregroundColor(Theme.textSecondary)
+        case .running: ProgressView().controlSize(.mini)
+        case .passed: Image(systemName: "checkmark").foregroundColor(Theme.successGreen)
+        case .failed: Image(systemName: "xmark").foregroundColor(Theme.errorText)
+        }
+    }
+
+    @ViewBuilder private func fixButton(_ fix: ServerProblem.Fix) -> some View {
+        switch fix {
+        case .pairAgain:
+            Button("Pair again") { target = Target(name: displayName, address: address); steps = [] }
+        case .findAgain:
+            Button("Find it again") {
+                browser.restart()
+                Task { try? await Task.sleep(nanoseconds: 2_500_000_000); runDiagnosis() }
+            }
+        case .openLocalNetworkSettings:
+            Button("Local Network settings") {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        case .useThisMac:
+            Button("Use this Mac for now") { enabled = false; steps = [] }
+        case .none:
+            EmptyView()
+        }
+    }
+
+    private func runDiagnosis() {
+        diagnosis?.cancel()
+        steps = ServerDiagnosis.initialSteps()
+        let config = self.config
+        let name = displayName
+        diagnosis = Task { @MainActor in
+            await ServerDiagnosis.run(config: config, serverName: name) { steps = $0 }
+        }
+    }
+
+    // Choosing a server
+
+    private var serverList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Macs sharing Murmur").font(Theme.body(12.5, weight: .semibold)).foregroundColor(Theme.textPrimary)
+            if let problem = browser.problem {
+                Text(problem).font(Theme.body(10.5)).foregroundColor(Theme.amberText)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if browser.servers.isEmpty {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Looking on your network… On your server Mac, open Murmur → Settings → My Mac Server → Share this Mac.")
+                        .font(Theme.body(10.5)).foregroundColor(Theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            ForEach(browser.servers) { server in
+                HStack {
+                    Image(systemName: "desktopcomputer").foregroundColor(Theme.primary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(server.name).font(Theme.body(12)).foregroundColor(Theme.textPrimary)
+                        Text(server.model.isEmpty ? "No model downloaded yet" : server.model)
+                            .font(Theme.body(10)).foregroundColor(Theme.textSecondary)
+                    }
+                    Spacer()
+                    Button("Pair") { target = Target(name: server.name, address: server.address) }
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).fill(Theme.surface))
+            }
+            if showManual {
+                HStack {
+                    TextField("Name or address, e.g. mac-mini.local or a Tailscale name", text: $manualEntry)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Continue") {
+                        guard let parsed = SelfHostedConfig.parse(address: MacShare.addressWithDefaultPort(manualEntry), token: "") else {
+                            pairError = "That doesn't look like a Mac name or address."
+                            return
+                        }
+                        pairError = nil
+                        target = Target(name: parsed.baseURL.host ?? manualEntry, address: parsed.baseURL.absoluteString)
+                    }
+                    .disabled(manualEntry.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            } else {
+                Button("Not listed? Enter its name or address") { showManual = true }
+                    .buttonStyle(.link).font(Theme.body(11))
+            }
+            if choosingNew, config != nil {
+                Button("Cancel") { choosingNew = false }.buttonStyle(.link).font(Theme.body(11))
+            }
+        }
+    }
+
+    private func pairingForm(_ target: Target) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Pair with \(target.name)").font(Theme.body(12.5, weight: .semibold)).foregroundColor(Theme.textPrimary)
+            Text("Enter the 6-digit code shown on \(target.name) in Murmur → Settings → My Mac Server (or in its menu-bar menu). No code there? Press Pair a new Mac on it.")
+                .font(Theme.body(10.5)).foregroundColor(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                TextField("123 456", text: $code)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                    .frame(width: 120)
+                    .onSubmit { pair(target) }
+                Button(isPairing ? "Pairing…" : "Pair") { pair(target) }
+                    .disabled(PairingWindow.normalize(code).count != 6 || isPairing)
+                Button("Cancel") { self.target = nil; code = ""; pairError = nil }
+                    .buttonStyle(.link)
+            }
+            if let pairError {
+                Text(pairError).font(Theme.body(10.5)).foregroundColor(Theme.errorText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func pair(_ target: Target) {
+        guard let url = SelfHostedConfig.parse(address: target.address, token: "")?.baseURL else { return }
+        isPairing = true
+        pairError = nil
+        Task { @MainActor in
+            defer { isPairing = false }
+            do {
+                let result = try await MacServerPairing.pair(baseURL: url, code: code)
+                MacServerPairing.save(result, address: url.absoluteString)
+                address = url.absoluteString
+                token = result.token
+                serverName = result.name
+                enabled = true
+                choosingNew = false
+                self.target = nil
+                code = ""
+                persist()
+                runDiagnosis()
+            } catch {
+                pairError = error.localizedDescription
+            }
+        }
+    }
+
+    private func unpair() {
+        MacServerPairing.forget()
+        address = ""
+        token = ""
+        serverName = nil
+        enabled = false
+        steps = []
+        persist()
+    }
+
+    // Advanced: the Terminal server
+
+    private var advanced: some View {
+        DisclosureGroup(isExpanded: $showAdvanced) {
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("Address, e.g. mac-mini.local:8790", text: $address)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("Token from ~/.murmur-server/token", text: $token)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Button("Save and test") {
+                        // A typed token belongs to no paired server.
+                        VoiceDefaults.shared.removeObject(forKey: MacShare.pairedServerIDKey)
+                        VoiceDefaults.shared.removeObject(forKey: MacShare.pairedServerNameKey)
+                        serverName = nil
+                        choosingNew = false
+                        enabled = config != nil
+                        persist()
+                        runDiagnosis()
+                    }
+                    .disabled(config == nil)
+                }
+                Text("For the Terminal server (server/install.sh) on a Mac without Murmur. Plain http works on your home network and over Tailscale; use https anywhere else.")
+                    .font(Theme.body(10)).foregroundColor(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.top, 6)
+        } label: {
+            Text("Advanced: address and token").font(Theme.body(11)).foregroundColor(Theme.textSecondary)
+        }
     }
 
     private func persist() {
@@ -66,26 +343,144 @@ struct ServerConnectionView: View {
         defaults.set(enabled && config != nil, forKey: SelfHostedConnection.useKey)
         defaults.set(fallback, forKey: SelfHostedConnection.fallbackKey)
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed != savedToken {
-            KeychainStore().setKey(trimmed, for: SelfHostedConnection.tokenAccount)
-            savedToken = trimmed
+        let keychain = KeychainStore()
+        if trimmed != (keychain.key(for: SelfHostedConnection.tokenAccount) ?? "") {
+            if trimmed.isEmpty { keychain.deleteKey(for: SelfHostedConnection.tokenAccount) }
+            else { keychain.setKey(trimmed, for: SelfHostedConnection.tokenAccount) }
         }
         settingsStore.applySelfHostedSettings()
         NotificationCenter.default.post(name: .murmurServerSettingsChanged, object: nil)
         onEnabledChange?(enabled && config != nil)
     }
+}
 
-    private func runTest() {
-        guard let config else { return }
-        check = .testing
-        testTask?.cancel()
-        testTask = Task {
-            do {
-                try await SelfHostedTranscriptionService(config: config).checkConnection()
-                if !Task.isCancelled { check = .ok }
-            } catch {
-                if !Task.isCancelled { check = .failed(error.localizedDescription) }
+// MARK: - Share this Mac
+
+private struct ShareThisMacView: View {
+    @ObservedObject var settingsStore: SettingsStore
+    @ObservedObject private var server = MacShareServer.shared
+    @State private var on = MacShareServer.shared.isEnabled
+    @State private var keepAwake = MacShare.keepAwake(VoiceDefaults.shared)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("Share this Mac with my other Macs", isOn: $on)
+                .toggleStyle(.switch).font(Theme.body(12.5, weight: .semibold)).foregroundColor(Theme.textPrimary)
+                .onChange(of: on) { _, value in
+                    server.setEnabled(value)
+                    // A server that isn't running after a restart helps nobody.
+                    if value, !settingsStore.launchAtLogin { settingsStore.launchAtLogin = true }
+                }
+            Text("Your other Macs send their dictation here and get text back, using this Mac's Cohere model. Only Macs you pair with a code can connect. The model loads only while it transcribes.")
+                .font(Theme.body(10.5)).foregroundColor(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if MacShareServer.servingModel() == nil {
+                Text("Download Cohere Transcribe 2 under Local Model first. Sharing answers as soon as it's downloaded.")
+                    .font(Theme.body(10.5)).foregroundColor(Theme.amberText)
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).fill(Theme.amberBg))
+            }
+
+            if on {
+                statusRow
+                pairingCard
+                devicesCard
+                Toggle("Keep this Mac awake while sharing", isOn: $keepAwake)
+                    .toggleStyle(.switch).font(Theme.body(12)).foregroundColor(Theme.textPrimary)
+                    .onChange(of: keepAwake) { _, value in server.setKeepAwake(value) }
+                if !server.recent.isEmpty { recentCard }
             }
         }
+    }
+
+    private var statusRow: some View {
+        HStack(spacing: 6) {
+            switch server.status {
+            case .on:
+                Circle().fill(Theme.successGreen).frame(width: 7, height: 7)
+                Text("Sharing is on · found on your network as “\(server.displayName)”")
+                    .font(Theme.body(11.5)).foregroundColor(Theme.textPrimary)
+            case .starting:
+                ProgressView().controlSize(.mini)
+                Text("Starting…").font(Theme.body(11.5)).foregroundColor(Theme.textSecondary)
+            case .failed(let why):
+                Circle().fill(Theme.amberBorder).frame(width: 7, height: 7)
+                Text(why).font(Theme.body(11.5)).foregroundColor(Theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Restart sharing") { server.restart() }
+            case .off:
+                Text("Sharing is off").font(Theme.body(11.5)).foregroundColor(Theme.textSecondary)
+            }
+        }
+    }
+
+    private var pairingCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let window = server.pairing, window.isActive() {
+                Text("To pair a Mac, choose this one in its My Mac Server settings and enter:")
+                    .font(Theme.body(10.5)).foregroundColor(Theme.textSecondary)
+                Text(Self.spaced(window.code))
+                    .font(.system(size: 26, weight: .semibold, design: .monospaced))
+                    .foregroundColor(Theme.textPrimary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity)
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    let minutes = max(1, Int(ceil(window.expiresAt.timeIntervalSince(context.date) / 60)))
+                    HStack {
+                        Text("Works for \(minutes) more min, for one Mac.")
+                        Button("Cancel") { server.closePairing() }.buttonStyle(.link)
+                    }
+                    .font(Theme.body(10.5)).foregroundColor(Theme.textSecondary)
+                    .frame(maxWidth: .infinity)
+                }
+            } else {
+                Button("Pair a new Mac") { server.openPairing() }
+            }
+            if let note = server.pairingNote {
+                Text(note).font(Theme.body(10.5)).foregroundColor(Theme.textSecondary)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).fill(Theme.surface))
+    }
+
+    private var devicesCard: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Paired Macs").font(Theme.body(11.5, weight: .semibold)).foregroundColor(Theme.textPrimary)
+            if server.devices.isEmpty {
+                Text("None yet.").font(Theme.body(10.5)).foregroundColor(Theme.textSecondary)
+            }
+            ForEach(server.devices) { device in
+                HStack {
+                    Text(device.name).font(Theme.body(11.5)).foregroundColor(Theme.textPrimary)
+                    Spacer()
+                    if let seen = device.lastSeen {
+                        Text(seen, style: .relative).font(Theme.body(10)).foregroundColor(Theme.textSecondary)
+                    }
+                    Button("Remove") { server.remove(device) }.buttonStyle(.link).font(Theme.body(10.5))
+                }
+            }
+        }
+    }
+
+    private var recentCard: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Recent requests").font(Theme.body(11.5, weight: .semibold)).foregroundColor(Theme.textPrimary)
+            ForEach(server.recent) { item in
+                HStack {
+                    Text("\(item.device) · \(item.summary)").lineLimit(1)
+                    Spacer()
+                    Text(item.date, style: .time)
+                }
+                .font(Theme.body(10)).foregroundColor(Theme.textSecondary)
+            }
+        }
+    }
+
+    static func spaced(_ code: String) -> String {
+        code.count == 6 ? "\(code.prefix(3)) \(code.suffix(3))" : code
     }
 }
