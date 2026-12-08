@@ -788,6 +788,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         ) { [weak self, weak window] _ in
             guard let self, let window, self.onboardingWindow === window else { return }
             self.onboardingWindow = nil
+            // A permission restart writes the resume step and then terminates,
+            // which closes this window too. That is not a skip: leave the
+            // flow incomplete so the relaunched copy resumes it.
+            guard OnboardingStore.resumeStep == nil else { return }
             VoiceDefaults.shared.set(true, forKey: OnboardingStore.completeKey)
             OnboardingStore.clearResumeStep()
             self.openMainWindow()
