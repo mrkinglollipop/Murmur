@@ -71,12 +71,18 @@ final class TransformsStore: ObservableObject {
 
     // MARK: - Load / save
 
+    /// False when this launch skipped records or could not read the file; the
+    /// persisted auto-run id must then be kept, since its transform may be
+    /// among the unreadable ones.
+    private var loadedCleanly = true
+
     private func load() {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             seedDefaults()
             return
         }
         guard let data = try? Data(contentsOf: fileURL) else {
+            loadedCleanly = false
             savesBlocked = true
             reportSaveFailure()
             logger.error("transforms.json exists but is unreadable — saves disabled this session")
@@ -86,6 +92,7 @@ final class TransformsStore: ObservableObject {
             let lossy = try JSONDecoder().decode(LossyArray<Transform>.self, from: data)
             transforms = lossy.elements
             if lossy.skippedCount > 0 {
+                loadedCleanly = false
                 let backup = StoreRecovery.preserveCopy(of: fileURL)
                 saveFailure.announce(StoreRecovery.message(singular: "transform", plural: "transforms", skipped: lossy.skippedCount, backupName: backup))
                 logger.error("transforms.json: skipped \(lossy.skippedCount) unreadable records")
@@ -98,6 +105,7 @@ final class TransformsStore: ObservableObject {
     }
 
     private func quarantineCorruptFile(error: Error) {
+        loadedCleanly = false
         let bak = URL(fileURLWithPath: fileURL.path + ".corrupt.\(Int(Date().timeIntervalSince1970))")
         do {
             if FileManager.default.fileExists(atPath: bak.path) {
@@ -210,7 +218,7 @@ final class TransformsStore: ObservableObject {
         // A persisted auto-run id can outlive its transform (deleted in a
         // prior session, or a corrupt-file reseed). Clear it so the Picker
         // doesn't render an empty selection and the UserDefaults key resets.
-        if let id = autoRunTransformID, transform(withID: id) == nil {
+        if loadedCleanly, let id = autoRunTransformID, transform(withID: id) == nil {
             autoRunTransformID = nil
         }
         pushAutoRunTransform()

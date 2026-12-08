@@ -410,7 +410,9 @@ final class StorePersistenceTests: XCTestCase {
         var entries = (0..<998).map { HistoryEntry(text: "row \($0)", engine: "test", injected: true) }
         entries[0].audioPath = sharedAudio.path
         entries.append(HistoryEntry(text: "old shared", engine: "test", injected: true, audioPath: sharedAudio.path))
-        entries.append(HistoryEntry(text: "", engine: "test", injected: false, audioPath: droppedAudio.path, failed: true))
+        // A failed row holding retry audio is now protected from the cap, so the
+        // dropped row here is an ordinary one (see testHistoryCapKeepsFailedRowWithRetryAudio).
+        entries.append(HistoryEntry(text: "old dropped", engine: "test", injected: true, audioPath: droppedAudio.path))
         let file = directory.appendingPathComponent("history.json")
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

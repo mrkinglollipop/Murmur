@@ -133,6 +133,10 @@ final class ActivationController {
     /// The notice shows at most once per launch.
     private var didShowInputMonitoringAlert = false
     private var inputMonitoringGrantTimer: Timer?
+    /// Polls for Accessibility while the tap is listen-only, so the fn press
+    /// starts being consumed (no emoji picker) as soon as it is granted.
+    private var accessibilityUpgradeTimer: Timer?
+    private var accessibilityUpgradeAttempted = false
     private var runLoopSource: CFRunLoopSource?
 
     private var fnLogicState = FnActivationLogic.State()
@@ -209,6 +213,8 @@ final class ActivationController {
     }
 
     func stop() {
+        accessibilityUpgradeTimer?.invalidate()
+        accessibilityUpgradeTimer = nil
         holdTimer?.cancel()
         holdTimer = nil
 
@@ -291,6 +297,13 @@ final class ActivationController {
                 callback: activationEventCallback,
                 userInfo: ptr.toOpaque()
             )
+            if tap != nil {
+                // One rebuild attempt per grant: if the consuming tap still
+                // cannot be created after Accessibility reads as trusted,
+                // stay listen-only instead of tearing the tap down forever.
+                if !AXIsProcessTrusted() { accessibilityUpgradeAttempted = false }
+                if !accessibilityUpgradeAttempted { watchForAccessibilityUpgrade() }
+            }
         }
 
         guard let tap = tap else {
@@ -591,6 +604,23 @@ final class ActivationController {
             default:
                 break
             }
+        }
+    }
+
+    /// The listen-only fallback never consumes fn on its own. Once
+    /// Accessibility is granted, rebuild the tap (when idle) so it does.
+    private func watchForAccessibilityUpgrade() {
+        accessibilityUpgradeTimer?.invalidate()
+        accessibilityUpgradeTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            guard AXIsProcessTrusted() else { return }
+            // Never tear the tap down mid-hold; try again on the next tick.
+            guard !self.fnLogicState.isRecording, !self.rightOptionRecording else { return }
+            timer.invalidate()
+            self.accessibilityUpgradeTimer = nil
+            self.accessibilityUpgradeAttempted = true
+            self.stop()
+            self.start()
         }
     }
 

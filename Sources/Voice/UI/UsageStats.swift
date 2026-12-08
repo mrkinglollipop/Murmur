@@ -13,7 +13,29 @@ struct UsageStats: Codable, Equatable {
     var totalWords: Int { wordsByDayKey.values.reduce(0, +) }
 
     static func wordCount(_ text: String) -> Int {
-        text.split(whereSeparator: \.isWhitespace).count
+        // Whitespace tokens, except that unspaced scripts (Chinese, Japanese,
+        // Korean) are segmented, otherwise a whole sentence counts as 1 word.
+        var count = 0
+        for token in text.split(whereSeparator: \.isWhitespace) {
+            if token.unicodeScalars.contains(where: isUnspacedScript) {
+                var words = 0
+                let string = String(token)
+                string.enumerateSubstrings(in: string.startIndex..., options: .byWords) { _, _, _, _ in words += 1 }
+                count += max(words, 1)
+            } else {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    private static func isUnspacedScript(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x3040...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xAC00...0xD7AF, 0xF900...0xFAFF:
+            return true
+        default:
+            return false
+        }
     }
 
     static func dayKey(for date: Date, calendar: Calendar = .current) -> String {

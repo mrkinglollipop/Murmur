@@ -306,8 +306,27 @@ final class HistoryStore: ObservableObject {
             self.entries.insert(entry, at: 0)
             self.recordUsage(for: entry)
             if self.entries.count > self.maxEntries {
-                let droppedPaths = Set(self.entries.suffix(self.entries.count - self.maxEntries).compactMap(\.audioPath))
-                self.entries.removeLast(self.entries.count - self.maxEntries)
+                // Evict oldest first, but keep failed rows that still hold the
+                // only copy of their audio (they are waiting on Retry) unless
+                // there is nothing else to drop.
+                var overflow = self.entries.count - self.maxEntries
+                var droppedPaths = Set<String>()
+                var index = self.entries.count - 1
+                while overflow > 0 && index >= 0 {
+                    let candidate = self.entries[index]
+                    if candidate.failed, let path = candidate.audioPath, !path.isEmpty {
+                        index -= 1
+                        continue
+                    }
+                    if let path = candidate.audioPath { droppedPaths.insert(path) }
+                    self.entries.remove(at: index)
+                    overflow -= 1
+                    index -= 1
+                }
+                if overflow > 0 {
+                    droppedPaths.formUnion(self.entries.suffix(overflow).compactMap(\.audioPath))
+                    self.entries.removeLast(overflow)
+                }
                 let remainingPaths = Set(self.entries.compactMap(\.audioPath))
                 for path in droppedPaths.subtracting(remainingPaths) where !path.isEmpty {
                     try? FileManager.default.removeItem(atPath: path)

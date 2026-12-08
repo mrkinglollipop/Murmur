@@ -687,6 +687,13 @@ final class MicWatchdogTests: XCTestCase {
             boundID: nil, explicitExclude: nil, hadPersistedExclude: false))
     }
 
+    func testWatchdogRetryWithOnlyInputRetriesWithoutExplicitExclude() {
+        XCTAssertTrue(AudioRecorder.shouldRetryBindIgnoringPersistedExclude(
+            boundID: nil, explicitExclude: 261, hadPersistedExclude: false, isWatchdogRetry: true))
+        XCTAssertFalse(AudioRecorder.shouldRetryBindIgnoringPersistedExclude(
+            boundID: 86, explicitExclude: 261, hadPersistedExclude: false, isWatchdogRetry: true))
+    }
+
     // MARK: - Max hold length
 
     func testMaxHoldIsBoundedAndAboveLongDictation() {
