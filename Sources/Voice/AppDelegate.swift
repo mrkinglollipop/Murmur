@@ -757,8 +757,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         OnboardingStore.clearResumeStep()
         let hosting = NSHostingController(rootView: OnboardingView(
             onComplete: { [weak self] in
-                self?.onboardingWindow?.close()
+                // Clear the reference first so the willClose observer below
+                // knows this close is the normal finish, not the red X.
+                let window = self?.onboardingWindow
                 self?.onboardingWindow = nil
+                window?.close()
                 self?.openMainWindow()
                 // Skipped or finished with a dead push-to-talk key: say so now.
                 self?.activationController?.presentInputMonitoringNoticeIfNeeded()
@@ -777,6 +780,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         window.appearance = NSAppearance(named: .darkAqua)
         window.center()
         onboardingWindow = window
+        // Closing with the red X counts as skipping. Otherwise onboarding
+        // stays "incomplete" forever: it re-opens on every launch and the
+        // dead-push-to-talk-key notice (gated on completion) never shows.
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: window, queue: .main
+        ) { [weak self, weak window] _ in
+            guard let self, let window, self.onboardingWindow === window else { return }
+            self.onboardingWindow = nil
+            // A permission restart writes the resume step and then terminates,
+            // which closes this window too. That is not a skip: leave the
+            // flow incomplete so the relaunched copy resumes it.
+            guard OnboardingStore.resumeStep == nil else { return }
+            VoiceDefaults.shared.set(true, forKey: OnboardingStore.completeKey)
+            OnboardingStore.clearResumeStep()
+            self.openMainWindow()
+            self.activationController?.presentInputMonitoringNoticeIfNeeded()
+        }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }

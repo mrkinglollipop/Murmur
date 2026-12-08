@@ -442,17 +442,37 @@ enum CohereRuntime {
 private actor CohereInstaller {
     static let shared = CohereInstaller()
     private var inFlight: Task<Void, Error>?
+    /// Callers currently waiting on `inFlight`. The install is cancelled only
+    /// when the last of them cancels, so one cancelled download cannot fail
+    /// another that still needs the runtime.
+    private var waiters = 0
 
     func ensureInstalled() async throws {
         if CohereRuntime.isInstalled { return }
-        if let inFlight {
-            try await inFlight.value
-            return
+        let task: Task<Void, Error>
+        if let existing = inFlight {
+            task = existing
+        } else {
+            task = Task { try await CohereRuntime.performInstall() }
+            inFlight = task
         }
-        let task = Task { try await CohereRuntime.performInstall() }
-        inFlight = task
-        defer { inFlight = nil }
-        try await task.value
+        waiters += 1
+        defer {
+            waiters -= 1
+            if waiters == 0 { inFlight = nil }
+        }
+        // `task.value` does not throw when the caller is cancelled, so
+        // forward cancellation (from the last waiter only) into the install.
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            Task { await self.waiterCancelled(task) }
+        }
+    }
+
+    private func waiterCancelled(_ task: Task<Void, Error>) {
+        // This waiter is still counted until its `defer` runs.
+        if waiters <= 1 { task.cancel() }
     }
 }
 
@@ -700,8 +720,10 @@ actor CohereWorker {
     /// Loads `model` if it is not already resident. Used for prewarming.
     func load(_ model: LocalModel) async throws {
         guard let repo = model.cohereRepoID else { return }
+        // Schedule the idle shutdown even when the load throws, so a failed
+        // load cannot leave the worker process resident forever.
+        defer { scheduleIdleShutdown() }
         try await ensureLoaded(repo: repo)
-        scheduleIdleShutdown()
     }
 
     func transcribe(

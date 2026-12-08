@@ -233,7 +233,11 @@ enum SpokenPunctuation {
     private static func isPunctuationMention(prefix: String) -> Bool {
         // Articles, quantifiers and verbs that take the mark as an object
         // ("remove every exclamation point") mean the symbol is being named.
-        let pattern = #"\b(a|an|the|every|each|any|all|no|this|that|these|those|my|your|our|their|another|some|remove|delete|add|insert|use|type)\s+\z"#
+        // Pronouns and quantifiers ("this", "all", "no") only mean a mention
+        // right after a verb that takes the mark as an object. On their own
+        // they are ordinary prose before a real command: "is that all
+        // question mark" must still produce "?".
+        let pattern = #"\b(a|an|the|every|each|another|remove|delete|add|insert|use|type)\s+\z|\b(remove|delete|add|insert|use|type|replace|without|with)\s+(all|any|no|some|this|that|these|those|my|your|our|their)\s+\z"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
             return false
         }

@@ -616,7 +616,7 @@ fi
 echo "  signature verified against murmur key"
 
 ENCLOSURE_URL="https://github.com/${UPDATES_REPO}/releases/download/v${SHORT}/Murmur-${SHORT}.dmg"
-PUB_DATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
+PUB_DATE="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 NEW_ITEM_FILE="$ROOT/build/appcast-new-item.xml"
 RELEASES_JSON="$ROOT/Resources/WhatsNew/releases.json"
 

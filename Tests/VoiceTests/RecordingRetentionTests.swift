@@ -326,6 +326,15 @@ final class RetentionInFlightAndPunctuationTests: XCTestCase {
         )
     }
 
+    func testSentenceEndingCommandAfterPronounStillConverts() {
+        XCTAssertEqual(SpokenPunctuation.apply("Is that all question mark", codeAware: false), "Is that all?")
+        XCTAssertEqual(SpokenPunctuation.apply("Do you really want to do this question mark", codeAware: false), "Do you really want to do this?")
+        XCTAssertEqual(
+            SpokenPunctuation.apply("Remove this exclamation point.", codeAware: false),
+            "Remove this exclamation point."
+        )
+    }
+
     func testTimePeriodOfIsNotJoined() {
         XCTAssertEqual(SpokenPunctuation.apply("the time period of the lease", codeAware: true), "the time period of the lease")
         XCTAssertEqual(SpokenPunctuation.apply("open conduct dot m d c", codeAware: true), "open conduct.mdc")

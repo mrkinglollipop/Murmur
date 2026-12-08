@@ -191,7 +191,14 @@ struct SaveFailureNotice: Equatable {
     /// Shows a one-off notice (such as records skipped on load) without using
     /// up the once-per-session slot a later save failure needs.
     mutating func announce(_ message: String) {
-        self.message = message
+        // Several stores can announce load-time problems at launch; keep
+        // each one visible instead of letting the last replace the rest.
+        guard let current = self.message, !current.isEmpty else {
+            self.message = message
+            return
+        }
+        guard !current.components(separatedBy: "\n").contains(message) else { return }
+        self.message = current + "\n" + message
     }
 
     mutating func dismiss() {
