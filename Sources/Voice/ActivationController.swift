@@ -171,6 +171,11 @@ final class ActivationController {
     }
 
     private func resetAfterCaptureFailure() {
+        // The failure callback runs a main-queue turn late. A press that
+        // arrived in between has armed this timer but not started capture
+        // (wantsRecording is still false); resetting now would cancel it and
+        // swallow that press.
+        guard holdTimer == nil else { return }
         holdTimer?.cancel()
         holdTimer = nil
         FnActivationLogic.resetAfterCaptureFailure(state: &fnLogicState)

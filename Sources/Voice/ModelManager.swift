@@ -882,7 +882,9 @@ final class ModelManager: ObservableObject {
     /// delete its partial folder now, synchronously. The async cleanup in
     /// `download`'s catch would never run before the process exits, and a
     /// partial folder can pass the on-disk payload check next launch.
-    func abandonInFlightDownloads() {
+    @discardableResult
+    func abandonInFlightDownloads() -> Bool {
+        let hadDownloads = !downloadTasks.isEmpty
         for (model, task) in downloadTasks {
             task.cancel()
             downloadTickets.revoke(for: model)
@@ -891,6 +893,7 @@ final class ModelManager: ObservableObject {
             downloadProgress[model] = nil
         }
         downloadTasks.removeAll()
+        return hadDownloads
     }
 
     nonisolated static func downloadFailureState(cancelled: Bool, message: String) -> ModelDownloadState {

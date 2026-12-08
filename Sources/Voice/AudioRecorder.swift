@@ -1966,8 +1966,13 @@ final class AudioRecorder {
     /// produced and delivered. Quit and Sparkle relaunch wait on this so the
     /// take reaches History instead of dying with the process.
     var hasTakeInFlight: Bool {
-        wantsRecording || hud.isProcessing
+        wantsRecording || hud.isProcessing || pendingStopCount > 0
     }
+
+    /// Stops queued by `stopRecording()` whose `doStop` has not run yet. In
+    /// that gap `wantsRecording` is already false and the HUD is not yet
+    /// processing, so a quit would otherwise see "idle" and drop the take.
+    private var pendingStopCount = 0
 
     func stopRecording() {
         wantsRecording = false
@@ -1987,7 +1992,12 @@ final class AudioRecorder {
         }
         invalidateSecureInputPollTimer()
         endVoiceGateRecordingSession()
+        // Counted only from main (the quit and update paths); an off-main
+        // caller cannot race the counter.
+        let counted = Thread.isMainThread
+        if counted { pendingStopCount += 1 }
         DispatchQueue.main.async { [weak self] in
+            if counted { self?.pendingStopCount = max(0, (self?.pendingStopCount ?? 1) - 1) }
             self?.doStop(capturedGeneration: generation)
         }
     }

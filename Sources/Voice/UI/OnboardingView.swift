@@ -93,6 +93,24 @@ struct OnboardingView: View {
         )
     }
 
+    /// What to show for a download. With the Mac server chosen and local
+    /// fallback on, the fallback model still downloads in the background:
+    /// show that progress, but keep `modelStatus` (which gates "usable") at
+    /// `.notNeeded` because the server works without it.
+    private var visibleDownloadStatus: OnboardingModelStatus {
+        guard engineKind == .server, SelfHostedConnection.fallbackEnabled(VoiceDefaults.shared) else {
+            return modelStatus
+        }
+        let local = OnboardingModelStatus.make(
+            kind: .local,
+            isDownloaded: modelManager.isDownloaded(localModel),
+            state: modelManager.state[localModel],
+            progress: modelManager.downloadProgress[localModel]
+        )
+        if case .downloading = local { return local }
+        return modelStatus
+    }
+
     private var cloudProvider: CloudProvider { cloudModel.provider }
 
     private var keyLabel: String { settingsStore.activationKeyOption.hudLabel }
@@ -450,7 +468,7 @@ struct OnboardingView: View {
     }
 
     private var restartNoticeText: String {
-        if case .downloading = modelStatus {
+        if case .downloading = visibleDownloadStatus {
             return OnboardingPermissions.restartNotice(downloadResumes: localModel.engineID == .cohere)
         }
         return "macOS applies Input Monitoring after Murmur restarts."
@@ -590,10 +608,10 @@ struct OnboardingView: View {
             .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).stroke(Theme.hairline, lineWidth: 0.5))
             .accessibilityLabel("Test box")
 
-            if case .downloading(let fraction) = modelStatus {
+            if case .downloading(let fraction) = visibleDownloadStatus {
                 ProgressView(value: fraction)
                     .tint(Theme.primary)
-                Text("\(modelDisplayName) · \(modelStatus.percentText ?? "")")
+                Text("\(modelDisplayName) · \(visibleDownloadStatus.percentText ?? "")")
                     .font(Theme.body(11))
                     .foregroundColor(Theme.textSecondary)
             }
@@ -632,7 +650,12 @@ struct OnboardingView: View {
     private var footer: some View {
         HStack(spacing: 10) {
             if step == .engine {
-                Button("Skip") { completeOnboarding() }
+                Button("Skip") {
+                    // Skip keeps the engine the card selected, not whatever
+                    // the server toggle was last left on.
+                    if engineKind != .server { turnOffServer() }
+                    completeOnboarding()
+                }
                     .buttonStyle(.plain)
                     .font(Theme.body(11))
                     .foregroundColor(Theme.textSecondary)
@@ -645,17 +668,17 @@ struct OnboardingView: View {
                 .foregroundColor(Theme.textSecondary)
             }
 
-            if step != .engine, step != .tryIt, case .downloading(let fraction) = modelStatus {
+            if step != .engine, step != .tryIt, case .downloading(let fraction) = visibleDownloadStatus {
                 HStack(spacing: 6) {
                     ProgressView(value: fraction)
                         .tint(Theme.primary)
                         .frame(width: 80)
-                    Text(modelStatus.percentText ?? "")
+                    Text(visibleDownloadStatus.percentText ?? "")
                         .font(Theme.body(10.5))
                         .foregroundColor(Theme.textSecondary)
                 }
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("Downloading \(modelDisplayName), \(modelStatus.percentText ?? "")")
+                .accessibilityLabel("Downloading \(modelDisplayName), \(visibleDownloadStatus.percentText ?? "")")
             }
 
             Spacer()
@@ -805,6 +828,9 @@ enum AppRelauncher {
     /// Runs before the new copy launches, so it never scans a half-written
     /// model folder. `AppDelegate` sets it to abandon in-flight downloads.
     @MainActor static var prepareForRelaunch: (() -> Void)?
+    /// True when `prepareForRelaunch` cancelled a model download. If the new
+    /// copy then fails to open, the person is told to restart it.
+    @MainActor static var droppedDownloads = false
 
     @MainActor
     static func relaunch(resumingOnboardingAt step: OnboardingStep? = nil) {
@@ -823,7 +849,12 @@ enum AppRelauncher {
                 OnboardingStore.clearResumeStep()
                 let alert = NSAlert()
                 alert.messageText = "Murmur couldn't restart itself"
-                alert.informativeText = "Quit Murmur and open it again. (\(error.localizedDescription))"
+                var detail = "Quit Murmur and open it again. (\(error.localizedDescription))"
+                if droppedDownloads {
+                    detail += " The model download was stopped; start it again from onboarding or Settings."
+                    droppedDownloads = false
+                }
+                alert.informativeText = detail
                 alert.runModal()
             }
         }

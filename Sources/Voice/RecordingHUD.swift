@@ -222,6 +222,7 @@ final class RecordingHUD {
     /// Safe to call repeatedly (e.g. re-show for a new recording).
     func show() {
         _ = beginTransition()
+        lastShowUptime = ProcessInfo.processInfo.systemUptime
         pendingCorrectionCount = 0
         pendingLocalFallback = false
         waveformView.setCorrectionCount(0)
@@ -402,7 +403,12 @@ final class RecordingHUD {
     /// transcribed it; the success pill says so (neutral, not a warning).
     private var pendingLocalFallback = false
 
-    func noteServerFellBack() {
+    /// `systemUptime` of the latest `show()`: a fallback whose server request
+    /// began before it belongs to an earlier take and must not tag this one.
+    private var lastShowUptime: TimeInterval = 0
+
+    func noteServerFellBack(requestStarted: TimeInterval? = nil) {
+        if let requestStarted, requestStarted < lastShowUptime { return }
         pendingLocalFallback = true
     }
 

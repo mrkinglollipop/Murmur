@@ -191,7 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         // before the activation tap starts accepting dictation.
         modelManager = ModelManager()
         AppRelauncher.prepareForRelaunch = { [weak self] in
-            self?.modelManager?.abandonInFlightDownloads()
+            AppRelauncher.droppedDownloads = self?.modelManager?.abandonInFlightDownloads() ?? false
         }
 
         // Clipboard history is opt-in (default off). While off, nothing is
@@ -210,10 +210,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             }
 
         serverFallbackObservers = [
-            NotificationCenter.default.addObserver(forName: .murmurServerFellBack, object: nil, queue: .main) { [weak self] _ in
+            NotificationCenter.default.addObserver(forName: .murmurServerFellBack, object: nil, queue: .main) { [weak self] note in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    self.activationController?.audioRecorder.hud.noteServerFellBack()
+                    let started = note.userInfo?[Notification.fellBackRequestStartedKey] as? TimeInterval
+                    self.activationController?.audioRecorder.hud.noteServerFellBack(requestStarted: started)
                     self.serverFallbackMenuTitle = Self.serverFallbackMenuLine
                     self.rebuildStatusMenu()
                 }
