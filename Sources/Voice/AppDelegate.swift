@@ -190,14 +190,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         // ModelManager init runs WhisperKit Documents→App Support migration
         // before the activation tap starts accepting dictation.
         modelManager = ModelManager()
-        var abandonedForRelaunch: [LocalModel] = []
+        var abandonedForRelaunch: [ModelManager.AbandonedDownload] = []
         AppRelauncher.prepareForRelaunch = { [weak self] in
             abandonedForRelaunch = self?.modelManager?.abandonInFlightDownloads() ?? []
         }
         // The new copy never started, so this process keeps running: resume
         // the downloads that were dropped for it.
         AppRelauncher.relaunchFailed = { [weak self] in
-            for model in abandonedForRelaunch { self?.modelManager?.download(model) }
+            self?.modelManager?.resumeAbandonedDownloads(abandonedForRelaunch)
             abandonedForRelaunch = []
         }
 
