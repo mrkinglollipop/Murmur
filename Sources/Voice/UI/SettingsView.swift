@@ -214,10 +214,14 @@ struct SettingsView: View {
                                     Text("\(Int((modelManager.downloadProgress[model] ?? 0) * 100))%")
                                         .font(Theme.body(11))
                                         .foregroundColor(Theme.textSecondary)
-                                    Button("Cancel") { modelManager.cancelDownload(model) }
-                                        .buttonStyle(.glass)
-                                        .font(Theme.body(11, weight: .medium))
-                                        .accessibilityLabel("Cancel \(model.displayName) download")
+                                    // System speech assets install through macOS, not a
+                                    // Murmur task, so Cancel would not stop them.
+                                    if !modelManager.isSystemAssetManaged(model) {
+                                        Button("Cancel") { modelManager.cancelDownload(model) }
+                                            .buttonStyle(.glass)
+                                            .font(Theme.body(11, weight: .medium))
+                                            .accessibilityLabel("Cancel \(model.displayName) download")
+                                    }
                                 }
                                 ProgressView(value: modelManager.downloadProgress[model] ?? 0, total: 1.0)
                                     .progressViewStyle(.linear)
