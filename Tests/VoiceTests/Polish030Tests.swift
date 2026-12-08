@@ -87,6 +87,18 @@ final class Polish030Tests: XCTestCase {
         XCTAssertEqual(notice.message, "Third failure")
     }
 
+    func testSaveFailureNoticeAnnouncementsAccumulate() {
+        var notice = SaveFailureNotice()
+        notice.announce("History entries were skipped.")
+        notice.announce("Insights totals were rebuilt.")
+        XCTAssertEqual(notice.message, "History entries were skipped.\nInsights totals were rebuilt.")
+        notice.announce("Insights totals were rebuilt.")
+        XCTAssertEqual(notice.message, "History entries were skipped.\nInsights totals were rebuilt.")
+        notice.dismiss()
+        notice.announce("Fresh")
+        XCTAssertEqual(notice.message, "Fresh")
+    }
+
     @MainActor
     func testHistoryFailedWriteReportsOnceAndPreservesInMemoryEntry() {
         let store = HistoryStore(fileURL: directory.appendingPathComponent("missing/history.json"))

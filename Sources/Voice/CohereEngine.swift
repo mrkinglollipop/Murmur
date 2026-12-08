@@ -446,13 +446,24 @@ private actor CohereInstaller {
     func ensureInstalled() async throws {
         if CohereRuntime.isInstalled { return }
         if let inFlight {
-            try await inFlight.value
+            try await Self.wait(for: inFlight)
             return
         }
         let task = Task { try await CohereRuntime.performInstall() }
         inFlight = task
         defer { inFlight = nil }
-        try await task.value
+        try await Self.wait(for: task)
+    }
+
+    /// `task.value` does not throw when the *caller* is cancelled, so a
+    /// cancelled download would sit behind the install for up to its full
+    /// timeout. Forward the cancellation into the install task.
+    private static func wait(for task: Task<Void, Error>) async throws {
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 }
 
@@ -700,8 +711,10 @@ actor CohereWorker {
     /// Loads `model` if it is not already resident. Used for prewarming.
     func load(_ model: LocalModel) async throws {
         guard let repo = model.cohereRepoID else { return }
+        // Schedule the idle shutdown even when the load throws, so a failed
+        // load cannot leave the worker process resident forever.
+        defer { scheduleIdleShutdown() }
         try await ensureLoaded(repo: repo)
-        scheduleIdleShutdown()
     }
 
     func transcribe(
