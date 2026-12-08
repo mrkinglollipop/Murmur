@@ -299,7 +299,8 @@ final class MacShareServerExchangeTests: XCTestCase {
         server.openPairing()
         let code = try XCTUnwrap(server.pairing?.code)
         let wrong = code == "000000" ? "111111" : "000000"
-        XCTAssertEqual(split(await server.respond(to: pairRequest(wrong))).status, 403)
+        let wrongReply = await server.respond(to: pairRequest(wrong))
+        XCTAssertEqual(split(wrongReply).status, 403)
         let paired = split(await server.respond(to: pairRequest(code)))
         XCTAssertEqual(paired.status, 200)
         let answer = try JSONDecoder().decode(MacServerPairing.Answer.self, from: paired.body)
@@ -322,14 +323,16 @@ final class MacShareServerExchangeTests: XCTestCase {
         // Wrong key, unknown device, stale time, and a body moved to another path are refused.
         let badKey = try MacShareCrypto.seal(Data(), key: SymmetricKey(size: .bits256), aad: MacShareCrypto.requestAAD(
             method: "POST", path: "/v1/check", time: time, deviceID: deviceID))
-        XCTAssertEqual(split(await server.respond(to: MiniHTTPRequest(method: "POST", path: "/v1/check", headers: headers, body: badKey))).status, 401)
+        let badKeyReply = await server.respond(to: MiniHTTPRequest(method: "POST", path: "/v1/check", headers: headers, body: badKey))
+        XCTAssertEqual(split(badKeyReply).status, 401)
         XCTAssertNotNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/check",
             headers: [MacShareCrypto.headerDevice: UUID().uuidString, MacShareCrypto.headerTime: time], body: Data())))
         XCTAssertNotNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/check",
             headers: [MacShareCrypto.headerDevice: deviceID, MacShareCrypto.headerTime: "1"], body: Data())))
         XCTAssertNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/check", headers: headers, body: Data())))
-        XCTAssertEqual(split(await server.respond(to: MiniHTTPRequest(
-            method: "POST", path: "/v1/audio/transcriptions", headers: headers, body: sealedBody))).status, 401)
+        let movedReply = await server.respond(to: MiniHTTPRequest(
+            method: "POST", path: "/v1/audio/transcriptions", headers: headers, body: sealedBody))
+        XCTAssertEqual(split(movedReply).status, 401)
         // Unauthenticated endpoints refuse big bodies before reading them.
         XCTAssertNotNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/pair",
             headers: ["content-length": "999999"], body: Data())))
