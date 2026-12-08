@@ -878,6 +878,25 @@ final class ModelManager: ObservableObject {
         downloadTasks[model]?.cancel()
     }
 
+    /// Models whose download is running now, in menu order. Only an explicit
+    /// Cancel, Delete, quit or relaunch ends a download; switching engine
+    /// (Local, Cloud or Mac server) never does.
+    var activeDownloads: [LocalModel] {
+        LocalModel.allCases.filter { state[$0] == .downloading }
+    }
+
+    /// Test seam: registers a stand-in download so tests can check what
+    /// cancels it without a multi-GB transfer.
+    func adoptDownloadTaskForTesting(_ task: Task<Void, Never>, model: LocalModel) {
+        state[model] = .downloading
+        downloadProgress[model] = 0.5
+        downloadTasks[model] = task
+    }
+
+    func isDownloadTaskCancelledForTesting(_ model: LocalModel) -> Bool {
+        downloadTasks[model]?.isCancelled ?? false
+    }
+
     /// Quit or relaunch mid-download: cancel every in-flight download and
     /// delete its partial folder now, synchronously. The async cleanup in
     /// `download`'s catch would never run before the process exits, and a
