@@ -193,12 +193,12 @@ struct SaveFailureNotice: Equatable {
     mutating func announce(_ message: String) {
         // Several stores can announce load-time problems at launch; keep
         // each one visible instead of letting the last replace the rest.
-        if let current = self.message, !current.isEmpty, current != message,
-           !current.contains(message) {
-            self.message = current + "\n" + message
-        } else {
+        guard let current = self.message, !current.isEmpty else {
             self.message = message
+            return
         }
+        guard !current.components(separatedBy: "\n").contains(message) else { return }
+        self.message = current + "\n" + message
     }
 
     mutating func dismiss() {
