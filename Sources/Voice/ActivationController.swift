@@ -136,6 +136,7 @@ final class ActivationController {
     /// Polls for Accessibility while the tap is listen-only, so the fn press
     /// starts being consumed (no emoji picker) as soon as it is granted.
     private var accessibilityUpgradeTimer: Timer?
+    private var accessibilityUpgradeAttempted = false
     private var runLoopSource: CFRunLoopSource?
 
     private var fnLogicState = FnActivationLogic.State()
@@ -296,7 +297,13 @@ final class ActivationController {
                 callback: activationEventCallback,
                 userInfo: ptr.toOpaque()
             )
-            if tap != nil { watchForAccessibilityUpgrade() }
+            if tap != nil {
+                // One rebuild attempt per grant: if the consuming tap still
+                // cannot be created after Accessibility reads as trusted,
+                // stay listen-only instead of tearing the tap down forever.
+                if !AXIsProcessTrusted() { accessibilityUpgradeAttempted = false }
+                if !accessibilityUpgradeAttempted { watchForAccessibilityUpgrade() }
+            }
         }
 
         guard let tap = tap else {
@@ -611,6 +618,7 @@ final class ActivationController {
             guard !self.fnLogicState.isRecording, !self.rightOptionRecording else { return }
             timer.invalidate()
             self.accessibilityUpgradeTimer = nil
+            self.accessibilityUpgradeAttempted = true
             self.stop()
             self.start()
         }

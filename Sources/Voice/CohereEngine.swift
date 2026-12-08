@@ -715,6 +715,7 @@ actor CohereWorker {
     private var stderrTail = CohereTail()
     private var fatalMessage: String?
     private var loadTask: Task<Void, Error>?
+    private var loadSerial = 0
 
     // MARK: Public API
 
@@ -780,6 +781,9 @@ actor CohereWorker {
     func shutdown() {
         idleTask?.cancel()
         idleTask = nil
+        loadTask?.cancel()
+        loadTask = nil
+        loadingRepo = nil
         stopProcess(failPendingWith: CancellationError())
     }
 
@@ -790,23 +794,32 @@ actor CohereWorker {
         // The actor is reentrant across the awaits below. Loads are
         // serialized so a second caller (a model switch, a History retry)
         // cannot interleave its own load and leave `loadedRepo` wrong.
-        while loadedRepo != repo, let pending = loadTask {
+        // Wait out any load in flight, even one for another model: until it
+        // finishes `loadedRepo` is not trustworthy for this caller either.
+        while let pending = loadTask {
             _ = try? await pending.value
         }
         if loadedRepo == repo { return }
         loadingRepo = repo
-        let task = Task { try await self.performLoad(repo: repo) }
+        loadSerial += 1
+        let serial = loadSerial
+        let task = Task { try await self.performLoad(repo: repo, serial: serial) }
         loadTask = task
         try await task.value
     }
 
-    private func performLoad(repo: String) async throws {
+    private func performLoad(repo: String, serial: Int) async throws {
         // Cleared inside the task so waiters resuming after it finishes never
-        // observe a stale handle.
+        // observe a stale handle. A newer load (after a shutdown) keeps its own.
         defer {
-            loadTask = nil
-            loadingRepo = nil
+            if loadSerial == serial {
+                loadTask = nil
+                loadingRepo = nil
+            }
         }
+        // `shutdown()` cancels a load that has not reached the worker yet, so
+        // it cannot relaunch the process behind a Delete.
+        try Task.checkCancellation()
         let reply = try await send(
             CohereWorkerRequest(id: 0, op: "load", repo: repo),
             timeout: Self.loadTimeoutSeconds
