@@ -270,11 +270,29 @@ final class MacShareServer: ObservableObject {
             return length > MacShare.maxUnauthenticatedBody
                 ? MiniHTTP.response(status: 413, json: ["detail": "too large"]) : nil
         }
-        guard PairedDeviceList.find(head.headers[MacShareCrypto.headerDevice], in: devices) != nil,
-              MacShareCrypto.timeIsFresh(head.headers[MacShareCrypto.headerTime]) else {
+        // The device id is public; the HMAC tag proves the sender holds that
+        // Mac's key, and each nonce is accepted once, so a captured header
+        // can't be replayed to make this Mac read a large body.
+        guard let device = PairedDeviceList.find(head.headers[MacShareCrypto.headerDevice], in: devices),
+              let key = device.symmetricKey,
+              MacShareCrypto.verifiedAAD(headers: head.headers, method: head.method, path: head.path,
+                                         deviceID: device.id, key: key) != nil,
+              let nonce = head.headers[MacShareCrypto.headerNonce], noteNonce(nonce, device: device.id) else {
             return MiniHTTP.response(status: 401, json: ["detail": "not paired"])
         }
         return nil
+    }
+
+    private var seenNonces: [String: Date] = [:]
+
+    /// True the first time a nonce is seen within the freshness window.
+    private func noteNonce(_ nonce: String, device: String, now: Date = Date()) -> Bool {
+        let window = MacShareCrypto.maxClockSkew * 2
+        if seenNonces.count > 2000 { seenNonces = seenNonces.filter { now.timeIntervalSince($0.value) < window } }
+        let key = device + "|" + nonce
+        if let seen = seenNonces[key], now.timeIntervalSince(seen) < window { return false }
+        seenNonces[key] = now
+        return true
     }
 
     func respond(to request: MiniHTTPRequest) async -> Data {
@@ -286,9 +304,10 @@ final class MacShareServer: ObservableObject {
         case ("POST", let path) where MacShare.protectedPaths.contains(path):
             let time = request.headers[MacShareCrypto.headerTime] ?? ""
             guard let device = PairedDeviceList.find(request.headers[MacShareCrypto.headerDevice], in: devices),
-                  let key = device.symmetricKey, MacShareCrypto.timeIsFresh(time),
-                  let body = try? MacShareCrypto.open(request.body, key: key, aad: MacShareCrypto.requestAAD(
-                      method: request.method, path: path, time: time, deviceID: device.id))
+                  let key = device.symmetricKey,
+                  let aad = MacShareCrypto.verifiedAAD(headers: request.headers, method: request.method, path: path,
+                                                       deviceID: device.id, key: key),
+                  let body = try? MacShareCrypto.open(request.body, key: key, aad: aad)
             else {
                 return MiniHTTP.response(status: 401, json: ["detail": "not paired"])
             }

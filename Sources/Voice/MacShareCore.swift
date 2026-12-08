@@ -334,8 +334,41 @@ enum MacShareCrypto {
         Data(HMAC<SHA256>.authenticationCode(for: Data("murmur-pair-confirm".utf8), using: key)).base64EncodedString()
     }
 
-    static func requestAAD(method: String, path: String, time: String, deviceID: String) -> Data {
-        Data("req|\(method.uppercased())|\(path)|\(time)|\(deviceID)".utf8)
+    static let headerNonce = "x-murmur-nonce"
+    static let headerAuth = "x-murmur-auth"
+
+    static func requestAAD(method: String, path: String, time: String, deviceID: String, nonce: String) -> Data {
+        Data("req|\(method.uppercased())|\(path)|\(time)|\(deviceID)|\(nonce)".utf8)
+    }
+
+    /// HMAC over the request line and headers, sent as a header so the
+    /// server can refuse a forged request before reading its body. Uses a
+    /// key derived from (not equal to) the AES key.
+    static func authTag(_ aad: Data, key: SymmetricKey) -> String {
+        let authKey = SymmetricKey(data: Data(HMAC<SHA256>.authenticationCode(for: Data("murmur-auth-key".utf8), using: key)))
+        return Data(HMAC<SHA256>.authenticationCode(for: aad, using: authKey)).base64EncodedString()
+    }
+
+    /// Headers for one request, and the associated data its body is sealed with.
+    static func requestHeaders(method: String, path: String, deviceID: String, key: SymmetricKey,
+                               now: Date = Date()) -> (headers: [String: String], aad: Data) {
+        let time = String(Int(now.timeIntervalSince1970))
+        var nonceBytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, nonceBytes.count, &nonceBytes)
+        let nonce = Data(nonceBytes).base64EncodedString()
+        let aad = requestAAD(method: method, path: path, time: time, deviceID: deviceID, nonce: nonce)
+        return ([headerDevice: deviceID, headerTime: time, headerNonce: nonce, headerAuth: authTag(aad, key: key)], aad)
+    }
+
+    /// The associated data for a request whose headers carry a valid tag and
+    /// a fresh time, else nil. Header names are lower-case (MiniHTTP).
+    static func verifiedAAD(headers: [String: String], method: String, path: String, deviceID: String,
+                            key: SymmetricKey, now: Date = Date()) -> Data? {
+        guard let time = headers[headerTime], timeIsFresh(time, now: now),
+              let nonce = headers[headerNonce], !nonce.isEmpty, nonce.count <= 64,
+              let tag = headers[headerAuth] else { return nil }
+        let aad = requestAAD(method: method, path: path, time: time, deviceID: deviceID, nonce: nonce)
+        return constantTimeEqual(Data(authTag(aad, key: key).utf8), Data(tag.utf8)) ? aad : nil
     }
 
     static func responseAAD(path: String, time: String) -> Data {

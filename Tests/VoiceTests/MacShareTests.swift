@@ -149,13 +149,26 @@ final class MacShareCryptoTests: XCTestCase {
 
     func testSealedRequestsBindMethodPathTimeAndDevice() throws {
         let key = SymmetricKey(size: .bits256)
-        let aad = MacShareCrypto.requestAAD(method: "POST", path: "/v1/check", time: "100", deviceID: "D")
+        let aad = MacShareCrypto.requestAAD(method: "POST", path: "/v1/check", time: "100", deviceID: "D", nonce: "n")
         let sealed = try MacShareCrypto.seal(Data("hi".utf8), key: key, aad: aad)
         XCTAssertFalse(sealed.range(of: Data("hi".utf8)) != nil)
         XCTAssertEqual(try MacShareCrypto.open(sealed, key: key, aad: aad), Data("hi".utf8))
-        let otherPath = MacShareCrypto.requestAAD(method: "POST", path: "/v1/audio/transcriptions", time: "100", deviceID: "D")
+        let otherPath = MacShareCrypto.requestAAD(method: "POST", path: "/v1/audio/transcriptions", time: "100", deviceID: "D", nonce: "n")
         XCTAssertThrowsError(try MacShareCrypto.open(sealed, key: key, aad: otherPath))
         XCTAssertThrowsError(try MacShareCrypto.open(sealed, key: SymmetricKey(size: .bits256), aad: aad))
+    }
+
+    func testSignedHeadersVerifyAndRejectTampering() {
+        let key = SymmetricKey(size: .bits256)
+        let signed = MacShareCrypto.requestHeaders(method: "POST", path: "/v1/check", deviceID: "D", key: key)
+        let lower = Dictionary(uniqueKeysWithValues: signed.headers.map { ($0.key.lowercased(), $0.value) })
+        XCTAssertEqual(MacShareCrypto.verifiedAAD(headers: lower, method: "POST", path: "/v1/check", deviceID: "D", key: key), signed.aad)
+        XCTAssertNil(MacShareCrypto.verifiedAAD(headers: lower, method: "POST", path: "/v1/audio/transcriptions", deviceID: "D", key: key))
+        XCTAssertNil(MacShareCrypto.verifiedAAD(headers: lower, method: "POST", path: "/v1/check", deviceID: "D", key: SymmetricKey(size: .bits256)))
+        var noTag = lower; noTag[MacShareCrypto.headerAuth] = nil
+        XCTAssertNil(MacShareCrypto.verifiedAAD(headers: noTag, method: "POST", path: "/v1/check", deviceID: "D", key: key))
+        XCTAssertNotEqual(signed.headers[MacShareCrypto.headerNonce],
+                          MacShareCrypto.requestHeaders(method: "POST", path: "/v1/check", deviceID: "D", key: key).headers[MacShareCrypto.headerNonce])
     }
 
     func testFreshnessAndTokenFormat() {
@@ -310,28 +323,35 @@ final class MacShareServerExchangeTests: XCTestCase {
         XCTAssertNil(server.pairing)
 
         // Sealed /v1/check works and is unreadable without the key.
-        let time = String(Int(Date().timeIntervalSince1970))
-        let sealedBody = try MacShareCrypto.seal(Data(), key: key, aad: MacShareCrypto.requestAAD(
-            method: "POST", path: "/v1/check", time: time, deviceID: deviceID))
-        let headers = [MacShareCrypto.headerDevice: deviceID, MacShareCrypto.headerTime: time]
-        let check = split(await server.respond(to: MiniHTTPRequest(method: "POST", path: "/v1/check", headers: headers, body: sealedBody)))
+        func signed(_ path: String, key: SymmetricKey) throws -> MiniHTTPRequest {
+            let h = MacShareCrypto.requestHeaders(method: "POST", path: path, deviceID: deviceID, key: key)
+            let body = try MacShareCrypto.seal(Data(), key: key, aad: h.aad)
+            return MiniHTTPRequest(method: "POST", path: path, headers: h.headers, body: body)
+        }
+        let checkRequest = try signed("/v1/check", key: key)
+        XCTAssertNil(server.preflight(checkRequest))
+        let time = checkRequest.headers[MacShareCrypto.headerTime]!
+        let check = split(await server.respond(to: checkRequest))
         XCTAssertEqual(check.status, 200)
         let json = try JSONSerialization.jsonObject(with: try MacShareCrypto.open(
             check.body, key: key, aad: MacShareCrypto.responseAAD(path: "/v1/check", time: time))) as? [String: Any]
         XCTAssertEqual(json?["ok"] as? Bool, true)
 
-        // Wrong key, unknown device, stale time, and a body moved to another path are refused.
-        let badKey = try MacShareCrypto.seal(Data(), key: SymmetricKey(size: .bits256), aad: MacShareCrypto.requestAAD(
-            method: "POST", path: "/v1/check", time: time, deviceID: deviceID))
-        let badKeyReply = await server.respond(to: MiniHTTPRequest(method: "POST", path: "/v1/check", headers: headers, body: badKey))
+        // A replayed header is refused before the body is read.
+        XCTAssertNotNil(server.preflight(checkRequest))
+        // Wrong key, unknown device, a bare device id, and a request moved to another path are refused.
+        let badKey = try signed("/v1/check", key: SymmetricKey(size: .bits256))
+        XCTAssertNotNil(server.preflight(badKey))
+        let badKeyReply = await server.respond(to: badKey)
         XCTAssertEqual(split(badKeyReply).status, 401)
         XCTAssertNotNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/check",
             headers: [MacShareCrypto.headerDevice: UUID().uuidString, MacShareCrypto.headerTime: time], body: Data())))
-        XCTAssertNotNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/check",
-            headers: [MacShareCrypto.headerDevice: deviceID, MacShareCrypto.headerTime: "1"], body: Data())))
-        XCTAssertNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/check", headers: headers, body: Data())))
-        let movedReply = await server.respond(to: MiniHTTPRequest(
-            method: "POST", path: "/v1/audio/transcriptions", headers: headers, body: sealedBody))
+        XCTAssertNotNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/audio/transcriptions",
+            headers: [MacShareCrypto.headerDevice: deviceID, MacShareCrypto.headerTime: time], body: Data())))
+        var moved = try signed("/v1/check", key: key)
+        moved.path = "/v1/audio/transcriptions"
+        XCTAssertNotNil(server.preflight(moved))
+        let movedReply = await server.respond(to: moved)
         XCTAssertEqual(split(movedReply).status, 401)
         // Unauthenticated endpoints refuse big bodies before reading them.
         XCTAssertNotNil(server.preflight(MiniHTTPRequest(method: "POST", path: "/v1/pair",

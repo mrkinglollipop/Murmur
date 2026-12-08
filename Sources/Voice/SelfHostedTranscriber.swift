@@ -52,12 +52,11 @@ final class SelfHostedTranscriptionService {
         let fullPath = "/" + path
         var time = ""
         if let sealed {
-            time = String(Int(Date().timeIntervalSince1970))
             req.httpMethod = "POST"
-            req.setValue(sealed.deviceID, forHTTPHeaderField: MacShareCrypto.headerDevice)
-            req.setValue(time, forHTTPHeaderField: MacShareCrypto.headerTime)
-            req.httpBody = try MacShareCrypto.seal(body, key: sealed.key, aad: MacShareCrypto.requestAAD(
-                method: "POST", path: fullPath, time: time, deviceID: sealed.deviceID))
+            let signed = MacShareCrypto.requestHeaders(method: "POST", path: fullPath, deviceID: sealed.deviceID, key: sealed.key)
+            for (name, value) in signed.headers { req.setValue(value, forHTTPHeaderField: name) }
+            time = signed.headers[MacShareCrypto.headerTime] ?? ""
+            req.httpBody = try MacShareCrypto.seal(body, key: sealed.key, aad: signed.aad)
         } else {
             req.httpMethod = body.isEmpty ? "GET" : "POST"
             if !body.isEmpty { req.httpBody = body }
