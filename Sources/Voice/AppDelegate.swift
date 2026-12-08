@@ -190,15 +190,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         // ModelManager init runs WhisperKit Documents→App Support migration
         // before the activation tap starts accepting dictation.
         modelManager = ModelManager()
-        var abandonedForRelaunch: [ModelManager.AbandonedDownload] = []
         AppRelauncher.prepareForRelaunch = { [weak self] in
-            abandonedForRelaunch = self?.modelManager?.abandonInFlightDownloads() ?? []
-        }
-        // The new copy never started, so this process keeps running: resume
-        // the downloads that were dropped for it.
-        AppRelauncher.relaunchFailed = { [weak self] in
-            self?.modelManager?.resumeAbandonedDownloads(abandonedForRelaunch)
-            abandonedForRelaunch = []
+            AppRelauncher.droppedDownloads = self?.modelManager?.abandonInFlightDownloads() ?? false
         }
 
         // Clipboard history is opt-in (default off). While off, nothing is

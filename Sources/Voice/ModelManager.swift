@@ -883,8 +883,8 @@ final class ModelManager: ObservableObject {
     /// `download`'s catch would never run before the process exits, and a
     /// partial folder can pass the on-disk payload check next launch.
     @discardableResult
-    func abandonInFlightDownloads() -> [AbandonedDownload] {
-        let abandoned = downloadTasks.map { AbandonedDownload(model: $0.key, task: $0.value) }
+    func abandonInFlightDownloads() -> Bool {
+        let hadDownloads = !downloadTasks.isEmpty
         for (model, task) in downloadTasks {
             task.cancel()
             downloadTickets.revoke(for: model)
@@ -893,25 +893,7 @@ final class ModelManager: ObservableObject {
             downloadProgress[model] = nil
         }
         downloadTasks.removeAll()
-        return abandoned
-    }
-
-    struct AbandonedDownload {
-        let model: LocalModel
-        let task: Task<Void, Never>
-    }
-
-    /// Restarts downloads dropped by `abandonInFlightDownloads` once their
-    /// cancelled tasks have actually finished, so a new snapshot never writes
-    /// the same folder as the old one. Partials are cleared again first.
-    func resumeAbandonedDownloads(_ abandoned: [AbandonedDownload]) {
-        Task { @MainActor in
-            for item in abandoned { await item.task.value }
-            for item in abandoned {
-                Self.cleanupPartialDownload(for: item.model)
-                self.download(item.model)
-            }
-        }
+        return hadDownloads
     }
 
     nonisolated static func downloadFailureState(cancelled: Bool, message: String) -> ModelDownloadState {

@@ -828,9 +828,9 @@ enum AppRelauncher {
     /// Runs before the new copy launches, so it never scans a half-written
     /// model folder. `AppDelegate` sets it to abandon in-flight downloads.
     @MainActor static var prepareForRelaunch: (() -> Void)?
-    /// Runs when the new copy failed to open, so the current process can
-    /// restart whatever `prepareForRelaunch` dropped.
-    @MainActor static var relaunchFailed: (() -> Void)?
+    /// True when `prepareForRelaunch` cancelled a model download. If the new
+    /// copy then fails to open, the person is told to restart it.
+    @MainActor static var droppedDownloads = false
 
     @MainActor
     static func relaunch(resumingOnboardingAt step: OnboardingStep? = nil) {
@@ -847,10 +847,14 @@ enum AppRelauncher {
                     return
                 }
                 OnboardingStore.clearResumeStep()
-                relaunchFailed?()
                 let alert = NSAlert()
                 alert.messageText = "Murmur couldn't restart itself"
-                alert.informativeText = "Quit Murmur and open it again. (\(error.localizedDescription))"
+                var detail = "Quit Murmur and open it again. (\(error.localizedDescription))"
+                if droppedDownloads {
+                    detail += " The model download was stopped; start it again from onboarding or Settings."
+                    droppedDownloads = false
+                }
+                alert.informativeText = detail
                 alert.runModal()
             }
         }
