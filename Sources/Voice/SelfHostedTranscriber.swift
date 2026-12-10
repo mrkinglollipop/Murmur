@@ -74,13 +74,29 @@ final class SelfHostedTranscriptionService {
             if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
             throw SelfHostedError(message: "can't reach the server Mac. Check it's on, awake and sharing", unreachable: true)
         }
-        let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
-        guard let sealed, (200..<600).contains(status),
-              (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream"
-        else { return (status, data) }
+        let http = resp as? HTTPURLResponse
+        let status = http?.statusCode ?? -1
+        let body = try Self.answerBody(status: status, contentType: http?.value(forHTTPHeaderField: "Content-Type"),
+                                       data: data, key: sealed?.key, path: fullPath, time: time)
+        return (status, body)
+    }
+
+    /// The usable body of a server answer. Paired with a Murmur app, every
+    /// success must be sealed: a plain-text 200 could come from anyone on the
+    /// network, and its "text" would be typed into the focused app. Plain
+    /// errors (401 not paired, 413, a timeout) are accepted, but only their
+    /// status is ever used.
+    static func answerBody(status: Int, contentType: String?, data: Data, key: SymmetricKey?,
+                           path: String, time: String) throws -> Data {
+        guard let key else { return data }
+        guard contentType == "application/octet-stream" else {
+            if (200..<300).contains(status) {
+                throw SelfHostedError(message: "the server's answer wasn't encrypted, so Murmur ignored it. Pair again", status: 401)
+            }
+            return data
+        }
         do {
-            return (status, try MacShareCrypto.open(data, key: sealed.key,
-                                                    aad: MacShareCrypto.responseAAD(path: fullPath, time: time)))
+            return try MacShareCrypto.open(data, key: key, aad: MacShareCrypto.responseAAD(path: path, time: time))
         } catch {
             throw SelfHostedError(message: "the server's answer didn't decrypt. Pair again", status: 401)
         }

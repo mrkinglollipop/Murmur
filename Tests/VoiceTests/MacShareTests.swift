@@ -363,3 +363,44 @@ final class MacShareServerExchangeTests: XCTestCase {
             headers: ["content-length": "999999"], body: Data())))
     }
 }
+
+/// What the dictating Mac accepts back from a paired server.
+final class SealedAnswerTests: XCTestCase {
+    private let path = "/v1/audio/transcriptions"
+    private let time = "1700000000"
+
+    func testPlainSuccessFromAPairedServerIsRefused() {
+        // Anyone on the network could send this; its text would be typed.
+        let forged = Data(#"{"text":"rm -rf ~"}"#.utf8)
+        XCTAssertThrowsError(try SelfHostedTranscriptionService.answerBody(
+            status: 200, contentType: "application/json", data: forged,
+            key: SymmetricKey(size: .bits256), path: path, time: time)) { error in
+            XCTAssertEqual((error as? SelfHostedError)?.status, 401)
+        }
+    }
+
+    func testSealedSuccessOpensAndPlainErrorsPassThrough() throws {
+        let key = SymmetricKey(size: .bits256)
+        let plain = Data(#"{"text":"hello"}"#.utf8)
+        let sealed = try MacShareCrypto.seal(plain, key: key, aad: MacShareCrypto.responseAAD(path: path, time: time))
+        XCTAssertEqual(try SelfHostedTranscriptionService.answerBody(
+            status: 200, contentType: "application/octet-stream", data: sealed,
+            key: key, path: path, time: time), plain)
+        // Sealed for another request: refused.
+        XCTAssertThrowsError(try SelfHostedTranscriptionService.answerBody(
+            status: 200, contentType: "application/octet-stream", data: sealed,
+            key: key, path: path, time: "1700000001"))
+        // The server's plain 401 "not paired" still reads as a status.
+        let notPaired = Data(#"{"detail":"not paired"}"#.utf8)
+        XCTAssertEqual(try SelfHostedTranscriptionService.answerBody(
+            status: 401, contentType: "application/json", data: notPaired,
+            key: key, path: path, time: time), notPaired)
+    }
+
+    func testTerminalServerAnswersAreUnchanged() throws {
+        let body = Data(#"{"text":"hello"}"#.utf8)
+        XCTAssertEqual(try SelfHostedTranscriptionService.answerBody(
+            status: 200, contentType: "application/json", data: body,
+            key: nil, path: path, time: time), body)
+    }
+}
