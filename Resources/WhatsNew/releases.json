@@ -1,5 +1,17 @@
 [
   {
+    "version": "0.1.59",
+    "build": "60",
+    "title": "What's New in 0.1.59",
+    "items": [
+      "Cohere Transcribe 2 is the new on-device model: more accurate dictation that stays on your Mac. It loads only while you dictate, so it doesn't hold memory the rest of the time.",
+      "Share this Mac: let one Mac do the transcribing for your other Macs. Turn it on in Settings → My Mac Server, then pick that Mac on your other Mac and type the 6-digit code. No Terminal, and everything sent between them is encrypted.",
+      "Check connection walks through each step and offers a fix when something's wrong. If the server Mac can't be reached, dictation uses this Mac instead.",
+      "Simpler first-time setup that picks your engine first and downloads in the background.",
+      "Many reliability fixes for the microphone, the fn and Right Option keys, snippets, spoken punctuation, history and updates."
+    ]
+  },
+  {
     "version": "0.1.58",
     "build": "59",
     "title": "What's New in 0.1.58",
