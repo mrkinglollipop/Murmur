@@ -10,7 +10,7 @@ import SystemConfiguration
 /// Speaks the same HTTP API as `server/murmur_server.py`, so the client side
 /// (`SelfHostedTranscriptionService`) is unchanged, plus `POST /v1/pair`.
 /// Every endpoint that touches audio needs a per-Mac key obtained by pairing
-/// with a 6-digit code; only SHA-256 hashes of those keys are kept (Keychain).
+/// with a 6-digit code; the keys are kept only in the Keychain.
 /// The model is loaded per request by `CohereWorker` and freed after its idle
 /// grace, exactly like local dictation: nothing stays warm.
 @MainActor
