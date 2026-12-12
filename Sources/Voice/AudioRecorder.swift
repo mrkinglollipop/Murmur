@@ -166,6 +166,7 @@ final class AudioRecorder {
     ) {
         self.init(streamingCoordinator: streamingCoordinator, hud: hud, observeInputDevices: false)
         self.micCaptureTestHooks = micCaptureTestHooks
+        self.secureInputProbe = { false }
     }
 
     func beginMicCaptureForTesting() {
@@ -1519,6 +1520,10 @@ final class AudioRecorder {
     /// failed start). Tracked apart from the timer so test hooks can drive it.
     private var secureInputGuardArmed = false
 
+    /// Live Secure Input read for the capture guard. Tests replace it so they
+    /// never depend on the test Mac's own Secure Input state.
+    var secureInputProbe: () -> Bool = { IsSecureEventInputEnabled() }
+
     /// Held-caret generation from `onRecordingWillStart` for this start attempt.
     /// Promoted to `activeHeldCaretToken` when capture actually starts; cleared
     /// (token-matched) on start failure / skip before promote.
@@ -2856,7 +2861,8 @@ final class AudioRecorder {
         guard micCaptureTestHooks == nil else { return }
         #endif
         let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            self?.pollSecureInput(secureInput: IsSecureEventInputEnabled())
+            guard let self else { return }
+            self.pollSecureInput(secureInput: self.secureInputProbe())
         }
         RunLoop.main.add(timer, forMode: .common)
         secureInputPollTimer = timer
@@ -3134,6 +3140,13 @@ final class AudioRecorder {
     }
 
     private func finishStop(sessionHold: SessionHold, holdDuration: TimeInterval?) {
+        // Last check before capture ends: the poll runs every 0.25 s, and a
+        // re-press flushes the grace straight into here, so Secure Input that
+        // came on since the last poll must still abort the take.
+        if secureInputGuardArmed, secureInputProbe() {
+            abortForSecureInput()
+            return
+        }
         // Capture ends in this synchronous main-thread pass (stream teardown
         // below, or the file path's teardown), so no poll can fire between
         // ending the guard and stopping the tap.

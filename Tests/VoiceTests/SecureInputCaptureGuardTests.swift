@@ -75,6 +75,7 @@ final class SecureInputCaptureGuardTests: XCTestCase {
         })
         let coordinator = StreamingCoordinator(xaiSession: session)
         let recorder = recorder(coordinator)
+        recorder.secureInputProbe = { false }
         var failures: [DictationFailure] = []
         recorder.asrSelector.onFailure = { failures.append($0) }
         var logged = 0
@@ -124,7 +125,7 @@ final class SecureInputCaptureGuardTests: XCTestCase {
     @MainActor
     func testGuardEndsWhenFinishStopEndsCapture() async throws {
         let recorder = recorder(StreamingCoordinator())
-        recorder.asrSelector.cloudModel = nil
+        recorder.secureInputProbe = { false }
         let token = recorder.asrSelector.pipeline.test_holdSnapshot(.unknown)
         recorder.test_prepareHold(token: token, active: true)
         recorder.test_armSecureInputGuard()
@@ -138,6 +139,35 @@ final class SecureInputCaptureGuardTests: XCTestCase {
         recorder.test_pollSecureInput(true)
         await drainMainQueue()
         XCTAssertFalse(failures.contains(.secureInputBlocked))
+    }
+
+    /// BugBot on PR 142: the poll runs every 0.25 s, and a re-press flushes
+    /// the grace straight into `finishStop`. Secure Input that came on since
+    /// the last poll must still abort the take at capture end.
+    @MainActor
+    func testSecureInputAtCaptureEndAbortsTakeOnFlush() async throws {
+        let recorder = recorder(StreamingCoordinator())
+        var secure = false
+        recorder.secureInputProbe = { secure }
+        var failures: [DictationFailure] = []
+        recorder.asrSelector.onFailure = { failures.append($0) }
+        var logged = 0
+        recorder.asrSelector.pipeline.onTranscriptionLogged = { _, _, _, _, _, _ in logged += 1 }
+        let token = recorder.asrSelector.pipeline.test_holdSnapshot(.unknown)
+        recorder.test_prepareHold(token: token, active: true)
+        recorder.test_armSecureInputGuard()
+        recorder.test_bufferAudio(try speechBuffer())
+        recorder.stopRecording()
+        await drainMainQueue()
+        XCTAssertTrue(recorder.test_stopGracePending)
+
+        secure = true
+        recorder.test_flushStopGrace()
+        XCTAssertFalse(recorder.test_secureInputGuardArmed)
+        XCTAssertEqual(recorder.test_bufferCount, 0, "Grace audio must not be retained")
+        await drainMainQueue()
+        XCTAssertEqual(failures, [.secureInputBlocked])
+        XCTAssertEqual(logged, 0)
     }
 
     // MARK: - Pipeline: one persistence decision
