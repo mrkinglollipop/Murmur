@@ -361,8 +361,17 @@ struct SettingsView: View {
                             .font(Theme.body(12))
                             .foregroundColor(Theme.textPrimary)
 
-                        if settingsStore.cleanupEnabled {
+                        // Voice edits and transforms use this backend even
+                        // with Cleanup off, so its destination always shows
+                        // (audit M5).
+                        Group {
                             Divider().overlay(Theme.hairline)
+
+                            if !settingsStore.cleanupEnabled {
+                                Text("Voice edits and transforms")
+                                    .font(Theme.body(11, weight: .semibold))
+                                    .foregroundColor(Theme.textSecondary)
+                            }
 
                             Picker("Backend", selection: $settingsStore.cleanupBackend) {
                                 ForEach(CleanupBackend.allCases) { backend in
@@ -371,6 +380,17 @@ struct SettingsView: View {
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
+
+                            HStack(alignment: .top, spacing: 6) {
+                                Circle()
+                                    .fill(settingsStore.cleanupBackend == .onDevice ? Theme.successGreen : Theme.amberBorder)
+                                    .frame(width: 7, height: 7)
+                                    .padding(.top, 4)
+                                Text(settingsStore.cleanupBackend.destinationLine)
+                                    .font(Theme.body(11))
+                                    .foregroundColor(Theme.textPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
 
                             if settingsStore.cleanupBackend == .onDevice && !settingsStore.onDeviceCleanupAvailable {
                                 Label(

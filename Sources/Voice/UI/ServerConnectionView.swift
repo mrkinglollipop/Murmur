@@ -60,6 +60,11 @@ private struct UseAnotherMacView: View {
     @State private var fallback = SelfHostedConnection.fallbackEnabled(VoiceDefaults.shared)
     @State private var address = VoiceDefaults.shared.string(forKey: SelfHostedConnection.addressKey) ?? ""
     @State private var token = (try? KeychainStore().readKey(for: SelfHostedConnection.tokenAccount)) ?? ""
+    /// Advanced fields edit these drafts. Only Save and test copies them
+    /// into `address`/`token`, so flipping a switch (which saves) can't send
+    /// the token and audio to a half-typed address (audit M2).
+    @State private var draftAddress = VoiceDefaults.shared.string(forKey: SelfHostedConnection.addressKey) ?? ""
+    @State private var draftToken = (try? KeychainStore().readKey(for: SelfHostedConnection.tokenAccount)) ?? ""
     /// Paired with a Murmur app (kept apart from the token, see `SelfHostedConnection`).
     @State private var paired = SelfHostedConnection.isPaired(VoiceDefaults.shared)
     /// A Keychain write or delete that didn't happen.
@@ -70,6 +75,10 @@ private struct UseAnotherMacView: View {
     @State private var code = ""
     @State private var pairError: String?
     @State private var isPairing = false
+    /// The pairing in flight. Cancel, leaving, or starting another drops
+    /// it, and a reply that arrives after that changes nothing (audit M3).
+    @State private var pairAttempts = PairingAttempts()
+    @State private var pairTask: Task<Void, Never>?
     @State private var manualEntry = ""
     @State private var showManual = false
     @State private var choosingNew = false
@@ -98,9 +107,11 @@ private struct UseAnotherMacView: View {
             advanced
         }
         .onAppear { browser.start() }
-        .onDisappear { browser.stop(); diagnosis?.cancel() }
+        .onDisappear { browser.stop(); diagnosis?.cancel(); cancelPairing() }
         .onReceive(NotificationCenter.default.publisher(for: .murmurServerAddressFollowed)) { _ in
+            let wasDirty = draftDirty
             address = VoiceDefaults.shared.string(forKey: SelfHostedConnection.addressKey) ?? address
+            if !wasDirty { draftAddress = address }
             serverName = VoiceDefaults.shared.string(forKey: MacShare.pairedServerNameKey)
             settingsStore.applySelfHostedSettings()
         }
@@ -304,7 +315,7 @@ private struct UseAnotherMacView: View {
                     .onSubmit { pair(target) }
                 Button(isPairing ? "Pairing…" : "Pair") { pair(target) }
                     .disabled(PairingWindow.normalize(code).count != 6 || isPairing)
-                Button("Cancel") { self.target = nil; code = ""; pairError = nil }
+                Button("Cancel") { cancelPairing() }
                     .buttonStyle(.link)
             }
             if let pairError {
@@ -314,18 +325,36 @@ private struct UseAnotherMacView: View {
         }
     }
 
+    /// Stops waiting for a pairing reply; a late reply is ignored.
+    private func cancelPairing() {
+        pairAttempts.cancel()
+        pairTask?.cancel()
+        pairTask = nil
+        isPairing = false
+        target = nil
+        code = ""
+        pairError = nil
+    }
+
     private func pair(_ target: Target) {
         guard let url = SelfHostedConfig.parse(address: target.address, token: "")?.baseURL else { return }
+        let attempt = pairAttempts.begin()
+        pairTask?.cancel()
         isPairing = true
         pairError = nil
-        Task { @MainActor in
-            defer { isPairing = false }
+        let code = self.code
+        pairTask = Task { @MainActor in
+            defer { if pairAttempts.isCurrent(attempt) { isPairing = false; pairTask = nil } }
             do {
                 let result = try await MacServerPairing.pair(baseURL: url, code: code)
+                // Cancelled, superseded or left while waiting: save nothing.
+                guard pairAttempts.isCurrent(attempt), !Task.isCancelled else { return }
                 // Throws (and saves nothing) if the key didn't reach the Keychain.
                 try MacServerPairing.save(result, address: url.absoluteString)
                 address = url.absoluteString
                 token = result.token
+                draftAddress = address
+                draftToken = token
                 paired = true
                 saveError = nil
                 serverName = result.name
@@ -338,6 +367,7 @@ private struct UseAnotherMacView: View {
                 persist()
                 runDiagnosis()
             } catch {
+                guard pairAttempts.isCurrent(attempt) else { return }
                 pairError = error.localizedDescription
             }
         }
@@ -347,6 +377,8 @@ private struct UseAnotherMacView: View {
         MacServerPairing.forget()
         address = ""
         token = ""
+        draftAddress = ""
+        draftToken = ""
         paired = false
         saveError = nil
         serverName = nil
@@ -360,12 +392,24 @@ private struct UseAnotherMacView: View {
     private var advanced: some View {
         DisclosureGroup(isExpanded: $showAdvanced) {
             VStack(alignment: .leading, spacing: 8) {
-                TextField("Address, e.g. mac-mini.local:8790", text: $address)
+                TextField("Address, e.g. mac-mini.local:8790", text: $draftAddress)
                     .textFieldStyle(.roundedBorder)
-                SecureField("Token from ~/.murmur-server/token", text: $token)
+                    .overlay(dirtyOutline(draftAddress != address))
+                SecureField("Token from ~/.murmur-server/token", text: $draftToken)
                     .textFieldStyle(.roundedBorder)
+                    .overlay(dirtyOutline(draftToken != token))
                 HStack {
+                    if draftDirty {
+                        Text("Unsaved changes").font(Theme.body(11)).foregroundColor(Theme.amberText)
+                    }
+                    Spacer()
+                    if draftDirty {
+                        Button("Discard") { draftAddress = address; draftToken = token }
+                            .buttonStyle(.link)
+                    }
                     Button("Save and test") {
+                        address = draftAddress
+                        token = draftToken
                         // A typed token belongs to no paired server.
                         VoiceDefaults.shared.removeObject(forKey: MacShare.pairedServerIDKey)
                         VoiceDefaults.shared.removeObject(forKey: MacShare.pairedServerNameKey)
@@ -377,7 +421,7 @@ private struct UseAnotherMacView: View {
                         persist()
                         runDiagnosis()
                     }
-                    .disabled(config == nil)
+                    .disabled(draftConfig == nil)
                 }
                 Text("For the Terminal server (server/install.sh) on a Mac without Murmur. It isn't encrypted: use its Tailscale address, or https. Macs running Murmur should use Share this Mac instead.")
                     .font(Theme.body(10)).foregroundColor(Theme.textSecondary)
@@ -391,6 +435,15 @@ private struct UseAnotherMacView: View {
         } label: {
             Text("Advanced: address and token").font(Theme.body(11)).foregroundColor(Theme.textSecondary)
         }
+    }
+
+    private var draftDirty: Bool { draftAddress != address || draftToken != token }
+    private var draftConfig: SelfHostedConfig? { SelfHostedConfig.parse(address: draftAddress, token: draftToken) }
+
+    private func dirtyOutline(_ dirty: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 5)
+            .stroke(dirty ? Theme.amberBorder : Color.clear, lineWidth: 1)
+            .allowsHitTesting(false)
     }
 
     private func persist() {
@@ -564,4 +617,20 @@ enum ServerCardCopy {
     static func cloudNote(name: String) -> String {
         "Cloud is on, so \(name) isn't used. Switch the engine to Local to dictate with it."
     }
+}
+
+/// Which pairing request is still wanted. A reply for any other attempt,
+/// or after `cancel()`, is dropped.
+struct PairingAttempts {
+    private(set) var current: UUID?
+
+    mutating func begin() -> UUID {
+        let id = UUID()
+        current = id
+        return id
+    }
+
+    mutating func cancel() { current = nil }
+
+    func isCurrent(_ id: UUID) -> Bool { current == id }
 }

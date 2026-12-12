@@ -22,6 +22,24 @@ enum CleanupBackend: String, CaseIterable, Identifiable, Codable {
         case .xaiGrok:  return "xAI (Grok)"
         }
     }
+
+    /// The provider selected text goes to, or nil when it stays on this Mac.
+    var cloudDestinationName: String? {
+        switch self {
+        case .onDevice: return nil
+        case .cloud:    return "OpenAI"
+        case .xaiGrok:  return "xAI"
+        }
+    }
+
+    /// Settings line under the backend picker, shown whether or not Cleanup
+    /// is on, because voice edits and transforms use this backend either way.
+    var destinationLine: String {
+        guard let name = cloudDestinationName else {
+            return "Selected text stays on this Mac (Apple Intelligence)."
+        }
+        return "Selected text is sent to \(name). If \(name) can't run it, nothing is sent anywhere else."
+    }
 }
 
 // MARK: - Cleanup Service Protocol

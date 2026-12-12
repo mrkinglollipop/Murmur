@@ -90,8 +90,8 @@ enum TransformRunner {
     /// Runs `prompt` as the instruction over `text` and returns the rewritten
     /// result.
     ///
-    /// On-device selection never sends text to a cloud backend. Explicit cloud
-    /// selections may fall back to another configured cloud backend.
+    /// On-device selection never sends text to a cloud backend. A cloud
+    /// selection falls back only to on-device, never to another provider.
     static func run(prompt: String, over text: String, credentials: TransformCredentials) async throws -> String {
         guard !text.isEmpty else { return text }
 
@@ -137,11 +137,13 @@ enum TransformRunner {
         throw TransformRunnerError.noBackendAvailable
     }
 
-    /// On-device stays local; cloud selections retain their configured fallbacks.
-    /// Pure so the ordering is testable without a model or a key.
+    /// On-device stays local. A cloud selection may fall back to this Mac,
+    /// never to another cloud provider: a key saved for one feature must not
+    /// make it a destination for selected text (audit M5). Pure so the
+    /// ordering is testable without a model or a key.
     static func orderedBackends(preferring preferred: CleanupBackend) -> [CleanupBackend] {
         guard preferred != .onDevice else { return [.onDevice] }
-        return [preferred] + CleanupBackend.allCases.filter { $0 != preferred }
+        return [preferred, .onDevice]
     }
 
     /// Cloud path — the OpenAI-compatible chat-completions shape shared by both
