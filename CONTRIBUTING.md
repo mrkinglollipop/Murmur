@@ -39,9 +39,11 @@ clone or any `project.yml` change.
 The default suite skips model- and provider-backed integration checks. To run
 local ASR, create `/tmp/.murmur-run-local-asr`, run only
 `VoiceTests/LocalASRIntegrationTests`, then remove the sentinel. To replay the
-live tail checks, write an absolute synthetic-audio fixture path into
-`/tmp/.murmur-run-tail-replay`, run only `VoiceTests/LiveTailReplayTests`, then
-remove that sentinel. The replay reads only copied credentials in the isolated
+live tail checks (they upload audio to cloud providers), run only
+`VoiceTests/LiveTailReplayTests` with
+`MURMUR_LIVE_REPLAY_AUDIO=<absolute synthetic-audio path>` and
+`MURMUR_LIVE_REPLAY_CONSENT=upload-audio-to-cloud-providers` in the
+environment. A `/tmp` sentinel is not honored. The replay reads only copied credentials in the isolated
 `.TESTS` Keychain service without printing them; it never records a microphone
 or changes keys.
 

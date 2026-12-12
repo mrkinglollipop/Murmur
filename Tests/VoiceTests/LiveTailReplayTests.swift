@@ -3,19 +3,27 @@ import Security
 import XCTest
 @testable import Voice
 
-/// Opt-in service check. Write the path to a synthetic recording ending in
-/// "absolute joke" to `/tmp/.murmur-run-tail-replay`. Never records the
+/// Opt-in service check that uploads audio to third-party services and reads
+/// real API keys. It runs only when the environment explicitly asks for it:
+///
+///     MURMUR_LIVE_REPLAY_AUDIO=/path/to/synthetic-recording-ending-in-absolute-joke.wav
+///     MURMUR_LIVE_REPLAY_CONSENT=upload-audio-to-cloud-providers
+///
+/// (set them in the scheme or on the xcodebuild command line). A world-writable
+/// sentinel file under /tmp is deliberately not honored: any local process could
+/// plant it and steer arbitrary audio to external services. Never records the
 /// microphone or changes keys.
 final class LiveTailReplayTests: XCTestCase {
-    private static let sentinelPath = "/tmp/.murmur-run-tail-replay"
+    private static let consentValue = "upload-audio-to-cloud-providers"
 
     private func fixture() throws -> URL {
-        guard FileManager.default.fileExists(atPath: Self.sentinelPath) else {
-            throw XCTSkip("Live replay is opt-in; create \(Self.sentinelPath) containing the fixture path.")
+        let env = ProcessInfo.processInfo.environment
+        guard env["MURMUR_LIVE_REPLAY_CONSENT"] == Self.consentValue else {
+            throw XCTSkip("Live replay uploads audio to cloud providers; set MURMUR_LIVE_REPLAY_CONSENT=\(Self.consentValue) and MURMUR_LIVE_REPLAY_AUDIO to opt in.")
         }
-        let path = try String(contentsOfFile: Self.sentinelPath, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !path.isEmpty else { throw XCTSkip("\(Self.sentinelPath) is empty.") }
+        guard let path = env["MURMUR_LIVE_REPLAY_AUDIO"], !path.isEmpty else {
+            throw XCTSkip("MURMUR_LIVE_REPLAY_AUDIO is not set.")
+        }
         let url = URL(fileURLWithPath: path)
         let file = try AVAudioFile(forReading: url)
         XCTAssertGreaterThan(file.length, 0, "The replay fixture must contain audio.")

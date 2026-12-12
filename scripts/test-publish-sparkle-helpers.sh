@@ -815,6 +815,7 @@ case "${0##*/}" in
     case "${out##*/}" in
       appcast.prev.xml) event fetch; cp "$ORDER_ROOT/prior.xml" "$out" ;;
       verify-download-*) event download; printf DMG > "$out" ;;
+      appcast.preupload.xml) event recheck; cp "$ORDER_ROOT/prior.xml" "$out" ;;
       appcast.live.xml) event live; cp "$ORDER_ROOT/live.xml" "$out" ;;
       *) exit 97 ;;
     esac
@@ -892,7 +893,7 @@ expected = ['status', 'sha', 'icon']
 if scenario == 'public':
     expected += ['team', 'fetch', 'xcodegen', 'make', 'mount', 'stapler', 'codesign',
                  'sign', 'verify-local', 'upload-dmg', 'download', 'verify-download',
-                 'backup', 'upload-appcast', 'upload-stable', 'live']
+                 'recheck', 'backup', 'upload-appcast', 'upload-stable', 'live']
 elif scenario == 'local':
     expected += ['make']
 elif scenario == 'team-failure':

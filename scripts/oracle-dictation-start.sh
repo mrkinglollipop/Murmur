@@ -29,7 +29,10 @@ cd "$ROOT"
 
 if [[ "${1:-}" == "--selftest" ]]; then
   command -v python3 >/dev/null
-  [[ -x /usr/bin/log ]]
+  # /usr/bin/log exists only on macOS; the offline classifier runs anywhere.
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    [[ -x /usr/bin/log ]]
+  fi
   echo "ORACLE OK — dictation-start selftest (live log/IPS check not run)"
   exit 0
 fi
@@ -48,12 +51,24 @@ classify_audio_log() {
   python3 -c '
 import datetime
 import json
+import re
 import sys
+
+def parse_ts(value):
+    # Xcode python3 is 3.9: fromisoformat() rejects "-0400", "Z" and
+    # non-3/6-digit fractions, all of which `log --style json` emits. Normalize.
+    value = value.strip()
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    value = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", value)
+    value = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), value, count=1)
+    return datetime.datetime.fromisoformat(value)
+
 pid, launch, image = sys.argv[1:]
 if not pid.isdecimal() or int(pid) <= 0 or not launch:
     sys.exit(2)
 try:
-    launched_at = datetime.datetime.fromisoformat(launch)
+    launched_at = parse_ts(launch)
     if launched_at.tzinfo is None:
         raise ValueError("launch time requires a timezone")
     events = json.load(sys.stdin)
@@ -79,7 +94,7 @@ for event in events:
             or event.get("category") != "audio"):
         continue
     try:
-        timestamp = datetime.datetime.fromisoformat(event["timestamp"])
+        timestamp = parse_ts(event["timestamp"])
         if timestamp.tzinfo is None or timestamp < launched_at:
             continue
     except (KeyError, ValueError, TypeError):

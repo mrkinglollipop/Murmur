@@ -12,7 +12,8 @@
 #
 # Optional:
 #   NOTARY_PROFILE=AC_PASSWORD (default; same as make-dmg.sh)
-#   SPARKLE_BIN=/path/to/Sparkle/bin  (else search DerivedData SourcePackages)
+#   SPARKLE_BIN=/path/to/Sparkle/bin  (else this checkout's build/DerivedData/SourcePackages only)
+#   SPARKLE_SIGN_UPDATE_SHA256=<sha256 of sign_update>  (refuse any other binary)
 #   UPDATES_REPO=mrkinglollipop/Murmur-updates
 #   SKIP_VERSION_BUMP=1  (use versions already in project.yml)
 #
@@ -72,24 +73,33 @@ SPARKLE_PRIVATE_KEY="${SPARKLE_PRIVATE_KEY:-}"
 }
 
 resolve_sparkle_bin() {
+  local dir=""
   if [[ -n "${SPARKLE_BIN:-}" && -x "${SPARKLE_BIN}/sign_update" ]]; then
-    echo "$SPARKLE_BIN"
-    return 0
+    dir="$SPARKLE_BIN"
+  else
+    # Only this checkout's own resolved package. Never scan the shared Xcode
+    # DerivedData: it can hold another project's sign_update, which would be
+    # handed the EdDSA private key. Elsewhere, set SPARKLE_BIN explicitly.
+    local found
+    found="$(find "$DERIVED/SourcePackages" \
+      -path '*/Sparkle/bin/sign_update' -type f 2>/dev/null | head -1 || true)"
+    if [[ -n "$found" ]]; then
+      dir="$(dirname "$found")"
+    fi
   fi
-  local search_paths=("$DERIVED/SourcePackages")
-  # Optional machine-local Xcode DerivedData (no hardcoded username path).
-  if [[ -d "${HOME}/Library/Developer/Xcode/DerivedData" ]]; then
-    search_paths+=("${HOME}/Library/Developer/Xcode/DerivedData")
+  if [[ -z "$dir" ]]; then
+    echo "error: Sparkle CLI not found under $DERIVED/SourcePackages. Set SPARKLE_BIN to …/Sparkle/bin (sign_update + generate_keys)." >&2
+    exit 1
   fi
-  local found
-  found="$(find "${search_paths[@]}" \
-    -path '*/Sparkle/bin/sign_update' -type f 2>/dev/null | head -1 || true)"
-  if [[ -n "$found" ]]; then
-    dirname "$found"
-    return 0
+  # Optional pin: SPARKLE_SIGN_UPDATE_SHA256 = shasum -a 256 of sign_update.
+  local actual
+  actual="$(shasum -a 256 "$dir/sign_update" | awk '{print $1}')"
+  echo "  sign_update sha256: $actual" >&2
+  if [[ -n "${SPARKLE_SIGN_UPDATE_SHA256:-}" && "$actual" != "$SPARKLE_SIGN_UPDATE_SHA256" ]]; then
+    echo "error: sign_update sha256 $actual != pinned SPARKLE_SIGN_UPDATE_SHA256. Refusing to give it the signing key." >&2
+    exit 1
   fi
-  echo "error: Sparkle CLI not found. Set SPARKLE_BIN to …/Sparkle/bin (sign_update + generate_keys)." >&2
-  exit 1
+  echo "$dir"
 }
 
 # --- helpers ---
@@ -863,6 +873,25 @@ if [[ "$HAS_PRIOR" == "1" && -s "$PREV_APPCAST" ]]; then
   APPCAST_BACKUP="$ROOT/build/appcast.backup.$(date -u +%Y%m%dT%H%M%SZ).xml"
   cp "$PREV_APPCAST" "$APPCAST_BACKUP"
   echo "==> Prior appcast backed up: $APPCAST_BACKUP"
+fi
+
+# Guard against a stale snapshot: if another publish landed since we fetched
+# the prior feed, our staged appcast lacks that release and --clobber would
+# erase it. Re-fetch now and require the same newest item as the snapshot.
+if [[ "$HAS_PRIOR" == "1" && -s "$PREV_APPCAST" ]]; then
+  PREUPLOAD_APPCAST="$ROOT/build/appcast.preupload.xml"
+  rm -f "$PREUPLOAD_APPCAST"
+  if ! curl_fresh "live feed (pre-upload)" "$FEED_URL" "$PREUPLOAD_APPCAST"; then
+    echo "error: cannot re-read the live feed before replacing it; appcast NOT updated." >&2
+    exit 1
+  fi
+  SNAP_FP="$(appcast_newest_fingerprint "$PREV_APPCAST")"
+  NOW_FP="$(appcast_newest_fingerprint "$PREUPLOAD_APPCAST")"
+  if [[ -z "$SNAP_FP" || "$SNAP_FP" != "$NOW_FP" ]]; then
+    echo "error: live feed changed since this publish started (snapshot [${SNAP_FP:-unreadable}], now [${NOW_FP:-unreadable}]); appcast NOT updated. Re-run the publish." >&2
+    exit 1
+  fi
+  rm -f "$PREUPLOAD_APPCAST"
 fi
 
 # Re-upload a backup as appcast.xml (the asset name comes from the file name).
