@@ -159,6 +159,7 @@ enum MiniHTTP {
         case 413: reason = "Payload Too Large"
         case 500: reason = "Internal Server Error"
         case 415: reason = "Unsupported Media Type"
+        case 426: reason = "Upgrade Required"
         case 429: reason = "Too Many Requests"
         case 503: reason = "Service Unavailable"
         default: reason = "Error"
@@ -208,12 +209,18 @@ enum MiniHTTP {
 // MARK: - Pairing
 
 /// The 6-digit code window the server opens with "Pair a new Mac".
+///
+/// The code never crosses the network (pairing v2 binds it into the key with
+/// SPAKE2), so the server can't see a wrong code, only an attempt that
+/// didn't finish. Every attempt counts, and each window allows
+/// `MacShare.maxPairingFailures` of them: a Mac pretending to be the other
+/// one gets that many guesses at a 6-digit code, not more.
 struct PairingWindow: Equatable {
-    enum Outcome: Equatable { case paired, wrongCode(remaining: Int), closed }
+    enum Attempt: Equatable { case allowed(remaining: Int), closed }
 
     let code: String
     let expiresAt: Date
-    private(set) var failures = 0
+    private(set) var attempts = 0
     private(set) var isOpen = true
 
     init(code: String = PairingWindow.randomCode(), now: Date = Date()) {
@@ -231,19 +238,18 @@ struct PairingWindow: Equatable {
 
     func isActive(now: Date = Date()) -> Bool { isOpen && now < expiresAt }
 
-    /// Each window pairs one Mac; it closes on success or after too many wrong codes.
-    mutating func attempt(_ entered: String, now: Date = Date()) -> Outcome {
-        guard isActive(now: now) else { return .closed }
-        let given = Data(Self.normalize(entered).utf8)
-        let expected = Data(code.utf8)
-        if given.count == expected.count, constantTimeEqual(given, expected) {
+    /// Uses up one attempt. `remaining` is how many are left after this one.
+    mutating func startAttempt(now: Date = Date()) -> Attempt {
+        guard isActive(now: now), attempts < MacShare.maxPairingFailures else {
             isOpen = false
-            return .paired
+            return .closed
         }
-        failures += 1
-        if failures >= MacShare.maxPairingFailures { isOpen = false; return .closed }
-        return .wrongCode(remaining: MacShare.maxPairingFailures - failures)
+        attempts += 1
+        return .allowed(remaining: MacShare.maxPairingFailures - attempts)
     }
+
+    /// Each window pairs one Mac.
+    mutating func close() { isOpen = false }
 }
 
 func constantTimeEqual(_ a: Data, _ b: Data) -> Bool {
@@ -315,10 +321,9 @@ enum PairedDeviceList {
 /// Everything after pairing is encrypted, so nothing useful crosses the
 /// network in the clear, even on shared Wi-Fi.
 ///
-/// Pairing: an X25519 key agreement (fresh keys each time) plus the 6-digit
-/// code. The agreed secret goes through HKDF to an AES-256 key unique to that
-/// Mac and server. A passive listener learns nothing usable; the code limits
-/// who can pair at all.
+/// Pairing (v2, `MacSharePAKE.swift`): SPAKE2 with the 6-digit code, then
+/// key confirmation over the whole exchange, gives an AES-256 key unique to
+/// that Mac and server. The code itself never crosses the network.
 /// Requests: the body is sealed with AES-GCM; the method, path, time and
 /// device id are authenticated as associated data, and the server refuses
 /// times more than 5 minutes off. Responses are sealed the same way.
@@ -327,22 +332,6 @@ enum MacShareCrypto {
     static let headerTime = "x-murmur-time"
     static let maxClockSkew: TimeInterval = 300
     static let tokenPrefix = "mm1:"
-
-    static func deriveKey(privateKey: Curve25519.KeyAgreement.PrivateKey, peerPublicKey: Data,
-                          serverID: String, deviceID: String) throws -> SymmetricKey {
-        let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublicKey)
-        let secret = try privateKey.sharedSecretFromKeyAgreement(with: peer)
-        return secret.hkdfDerivedSymmetricKey(
-            using: SHA256.self,
-            salt: Data("murmur-pair-v1".utf8),
-            sharedInfo: Data("\(serverID)|\(deviceID)".utf8),
-            outputByteCount: 32)
-    }
-
-    /// Lets the client check it derived the same key as the server.
-    static func confirmation(_ key: SymmetricKey) -> String {
-        Data(HMAC<SHA256>.authenticationCode(for: Data("murmur-pair-confirm".utf8), using: key)).base64EncodedString()
-    }
 
     static let headerNonce = "x-murmur-nonce"
     static let headerAuth = "x-murmur-auth"
@@ -444,15 +433,21 @@ struct DiscoveredServer: Equatable, Identifiable {
     var host: String
     var port: Int
     var model: String
+    /// Pairing protocol the server speaks (TXT "v"); 1 before v2 existed.
+    var pairingVersion: Int = 1
 
     var address: String { "http://\(host):\(port)" }
+
+    /// True when this Murmur can pair with it.
+    var canPair: Bool { pairingVersion >= PairingV2.version }
 
     /// TXT keys: id, name, host, port, model, v.
     static func from(txt: [String: String], serviceName: String) -> DiscoveredServer? {
         guard let id = txt["id"], !id.isEmpty, let host = txt["host"], !host.isEmpty,
               let portText = txt["port"], let port = Int(portText), (1...65535).contains(port) else { return nil }
         let name = (txt["name"]?.isEmpty == false ? txt["name"]! : serviceName)
-        return DiscoveredServer(id: id, name: name, host: host, port: port, model: txt["model"] ?? "")
+        return DiscoveredServer(id: id, name: name, host: host, port: port, model: txt["model"] ?? "",
+                                pairingVersion: Int(txt["v"] ?? "") ?? 1)
     }
 }
 

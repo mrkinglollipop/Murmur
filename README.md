@@ -136,8 +136,11 @@ Keys are stored in the macOS login Keychain. They can migrate with the login-key
 Run the large Cohere model on an always-on Mac (a Mac mini, say) and dictate
 with it from your other Macs. On the server Mac: Settings → My Mac Server →
 **Share this Mac**. On the Mac you dictate on: **Use another Mac**, pick it
-from the list (Bonjour) and type the 6-digit code it shows. Pairing agrees a
-per-Mac key (X25519 + HKDF) kept in the Keychain, and every request and answer
+from the list (Bonjour) and type the 6-digit code it shows. The code never
+crosses the network: pairing runs SPAKE2 with it (BoringSSL, as in `adb pair`)
+plus key confirmation, so a Mac pretending to be the server gets one guess per
+try, at most five tries per code. That agrees a per-Mac key kept in the
+Keychain, and every request and answer
 is encrypted with it (AES-GCM); nothing to copy. **Check connection** tests
 each step and offers a fix; the card's "How it works and FAQ" covers Tailscale
 and troubleshooting. If the server can't be reached, this Mac transcribes
@@ -200,4 +203,4 @@ Questions and ideas: GitHub Issues. Security reports: **Security → Report a vu
 
 ## Acknowledgements
 
-Bundled components include WhisperKit, Sparkle, FluidAudio, and the EB Garamond / Figtree fonts. License texts ship in the app and under [`Resources/Licenses/`](Resources/Licenses/).
+Bundled components include WhisperKit, Sparkle, FluidAudio, Swift Crypto (BoringSSL), and the EB Garamond / Figtree fonts. License texts ship in the app and under [`Resources/Licenses/`](Resources/Licenses/).

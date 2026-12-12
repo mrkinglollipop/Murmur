@@ -235,7 +235,8 @@ private struct UseAnotherMacView: View {
                     Image(systemName: "desktopcomputer").foregroundColor(Theme.primary)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(server.name).font(Theme.body(12)).foregroundColor(Theme.textPrimary)
-                        Text(server.model.isEmpty ? "No model downloaded yet" : server.model)
+                        Text(!server.canPair ? "Update Murmur on this Mac to pair with it"
+                             : server.model.isEmpty ? "No model downloaded yet" : server.model)
                             .font(Theme.body(10)).foregroundColor(Theme.textSecondary)
                     }
                     Spacer()

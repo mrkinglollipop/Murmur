@@ -32,6 +32,13 @@ enum Acknowledgements {
             licenseResourceName: "FluidAudio-LICENSE"
         ),
         Acknowledgement(
+            id: "swift-crypto",
+            name: "Swift Crypto (BoringSSL)",
+            licenseType: "Apache 2.0",
+            url: URL(string: "https://github.com/apple/swift-crypto")!,
+            licenseResourceName: "SwiftCrypto-LICENSE"
+        ),
+        Acknowledgement(
             id: "eb-garamond",
             name: "EB Garamond",
             licenseType: "OFL",

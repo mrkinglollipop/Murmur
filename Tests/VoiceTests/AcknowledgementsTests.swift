@@ -4,12 +4,13 @@ import XCTest
 final class AcknowledgementsTests: XCTestCase {
 
     func testAllAcknowledgementsPresent() {
-        XCTAssertEqual(Acknowledgements.all.count, 5)
+        XCTAssertEqual(Acknowledgements.all.count, 6)
 
         let names = Set(Acknowledgements.all.map(\.name))
         XCTAssertTrue(names.contains("WhisperKit"))
         XCTAssertTrue(names.contains("Sparkle"))
         XCTAssertTrue(names.contains("FluidAudio"))
+        XCTAssertTrue(names.contains("Swift Crypto (BoringSSL)"))
         XCTAssertTrue(names.contains("EB Garamond"))
         XCTAssertTrue(names.contains("Figtree"))
     }
