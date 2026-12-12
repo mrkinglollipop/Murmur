@@ -548,8 +548,10 @@ final class DictionaryStore: ObservableObject {
         }
     }
 
-    /// Approves one correction. A pending entry becomes a normal entry; a
-    /// pending heard-form on an approved entry moves into `variants`.
+    /// Approves one correction. Approving one suggestion on a pending entry
+    /// activates only that variant and keeps any other unapproved heard-forms
+    /// in `pendingVariants`; on an already-approved entry it moves just that
+    /// pending heard-form into `variants`.
     @discardableResult
     private func applyApprove(_ correction: LearnedCorrection) -> Bool {
         guard let entry = entries.first(where: { $0.id == correction.entryID })
@@ -557,11 +559,13 @@ final class DictionaryStore: ObservableObject {
         else { return false }
         var approved = entry
         if entry.isAutoLearned {
-            guard entry.unapprovedVariants.contains(where: {
+            var remaining = entry.unapprovedVariants
+            guard let index = remaining.firstIndex(where: {
                 $0.caseInsensitiveCompare(correction.variant) == .orderedSame
             }) else { return false }
-            approved.variants = DictionaryEntry.union(entry.variants, entry.pendingVariants)
-            approved.pendingVariants = []
+            let variant = remaining.remove(at: index)
+            approved.variants = [variant]
+            approved.pendingVariants = remaining
             approved.isAutoLearned = false
         } else {
             guard let index = entry.pendingVariants.firstIndex(where: {
@@ -755,6 +759,15 @@ final class DictionaryStore: ObservableObject {
 
     // MARK: - Correction (literal, whole-word, MVP — no LLM layer)
 
+    private struct LiteralMatch {
+        let range: Range<String.Index>
+        let utf16Location: Int
+        let utf16Length: Int
+        let ruleOrder: Int
+        let entryID: UUID
+        let term: String
+    }
+
     /// Applies case-insensitive, whole-word replacement of each entry's
     /// variants with its canonical term. Increments `fixCount` per
     /// replacement actually performed and persists. Safe to call from any
@@ -766,43 +779,90 @@ final class DictionaryStore: ObservableObject {
         let active = activeEntries
         guard !active.isEmpty else { return (text, []) }
 
-        var result = text
         var fixCounts: [UUID: Int] = [:]
         var records: [CorrectionRecord] = []
+
+        // Collect all literal matches against the original text so one
+        // replacement's output is never re-scanned and rewritten by another.
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        var candidates: [LiteralMatch] = []
+        var ruleOrder = 0
 
         // `variants` only: pending heard-forms and pending entries are inert.
         for entry in active {
             for variant in entry.variants {
+                defer { ruleOrder += 1 }
                 guard !variant.isEmpty else { continue }
                 guard !PhoneticMatcher.isProtectedEnglishPhrase(variant) else { continue }
                 guard !isBlocklisted(heard: variant, replaced: entry.term) else { continue }
                 guard let regex = variantRegexCache[variant] else { continue }
-                let nsRange = NSRange(result.startIndex..<result.endIndex, in: result)
-                let matches = regex.matches(in: result, options: [], range: nsRange)
-                guard !matches.isEmpty else { continue }
-                let realHeard = matches.compactMap { match -> String? in
-                    guard let range = Range(match.range, in: result) else { return nil }
-                    let heard = String(result[range])
-                    guard CorrectionExtractor.normalizingTypography(heard) != CorrectionExtractor.normalizingTypography(entry.term) else {
-                        return nil
-                    }
-                    return heard
-                }
-                result = regex.stringByReplacingMatches(
-                    in: result,
-                    options: [],
-                    range: nsRange,
-                    withTemplate: NSRegularExpression.escapedTemplate(for: entry.term)
-                )
-                guard !realHeard.isEmpty else { continue }
-                fixCounts[entry.id, default: 0] += realHeard.count
-                for heard in realHeard {
-                    records.append(CorrectionRecord(heard: heard, replaced: entry.term, source: .dictionary))
+                let matches = regex.matches(in: text, options: [], range: nsRange)
+                for match in matches {
+                    guard let range = Range(match.range, in: text) else { continue }
+                    candidates.append(
+                        LiteralMatch(
+                            range: range,
+                            utf16Location: match.range.location,
+                            utf16Length: match.range.length,
+                            ruleOrder: ruleOrder,
+                            entryID: entry.id,
+                            term: entry.term
+                        )
+                    )
                 }
             }
         }
 
-        result = applyPhoneticPass(to: result, fixCounts: &fixCounts, records: &records)
+        var result: String
+        var substitutedRanges: [NSRange] = []
+
+        if candidates.isEmpty {
+            result = text
+        } else {
+            candidates.sort { lhs, rhs in
+                if lhs.utf16Location != rhs.utf16Location {
+                    return lhs.utf16Location < rhs.utf16Location
+                }
+                if lhs.utf16Length != rhs.utf16Length {
+                    return lhs.utf16Length > rhs.utf16Length
+                }
+                return lhs.ruleOrder < rhs.ruleOrder
+            }
+
+            result = ""
+            var lastIndex = text.startIndex
+            var utf16Offset = 0
+
+            for candidate in candidates {
+                guard candidate.range.lowerBound >= lastIndex else { continue }
+                let unchanged = text[lastIndex..<candidate.range.lowerBound]
+                result += unchanged
+                utf16Offset += unchanged.utf16.count
+
+                let heard = String(text[candidate.range])
+                result += candidate.term
+                let termUTF16Length = candidate.term.utf16.count
+                if termUTF16Length > 0 {
+                    substitutedRanges.append(NSRange(location: utf16Offset, length: termUTF16Length))
+                }
+                utf16Offset += termUTF16Length
+                lastIndex = candidate.range.upperBound
+
+                if CorrectionExtractor.normalizingTypography(heard) != CorrectionExtractor.normalizingTypography(candidate.term) {
+                    fixCounts[candidate.entryID, default: 0] += 1
+                    records.append(CorrectionRecord(heard: heard, replaced: candidate.term, source: .dictionary))
+                }
+            }
+
+            result += text[lastIndex...]
+        }
+
+        result = applyPhoneticPass(
+            to: result,
+            excluding: substitutedRanges,
+            fixCounts: &fixCounts,
+            records: &records
+        )
 
         guard !fixCounts.isEmpty else { return (result, records) }
 
@@ -821,6 +881,7 @@ final class DictionaryStore: ObservableObject {
 
     private func applyPhoneticPass(
         to text: String,
+        excluding excludedRanges: [NSRange] = [],
         fixCounts: inout [UUID: Int],
         records: inout [CorrectionRecord]
     ) -> String {
@@ -838,7 +899,12 @@ final class DictionaryStore: ObservableObject {
             output += text[lastIndex..<matchRange.lowerBound]
             let token = String(text[matchRange])
 
-            if let replacement = phoneticReplacement(for: token) {
+            let overlapsExcluded = excludedRanges.contains { excluded in
+                excluded.location < match.range.location + match.range.length
+                    && match.range.location < excluded.location + excluded.length
+            }
+
+            if !overlapsExcluded, let replacement = phoneticReplacement(for: token) {
                 output += replacement.term
                 fixCounts[replacement.entryID, default: 0] += 1
                 records.append(
@@ -867,6 +933,7 @@ final class DictionaryStore: ObservableObject {
 
     private func phoneticReplacement(for token: String) -> PhoneticReplacement? {
         guard !token.isEmpty else { return nil }
+        guard !token.contains(where: \.isNumber) else { return nil }
         guard !PhoneticMatcher.isProtectedHeardToken(token, lexicon: lexicon) else { return nil }
 
         if activeEntries.contains(where: { $0.term.caseInsensitiveCompare(token) == .orderedSame }) {

@@ -459,7 +459,11 @@ final class ClipboardStore: ObservableObject {
         activationLock.lock()
         activationGeneration += 1
         activationLock.unlock()
-        isActivating = false
+        if isActivating {
+            isActivating = false
+            isActivated = false
+            crypto = nil
+        }
     }
 
     /// Resolves the blob key, checks it against what is already stored, and
@@ -476,6 +480,7 @@ final class ClipboardStore: ObservableObject {
     func activate() {
         guard (!isActivated || isKeyUnavailable), !isActivating else { return }
         loadIfNeeded()
+        isActivated = false
         isActivating = true
         let generation = currentActivationGeneration()
         let probeOrder = entries.sorted { $0.byteCount < $1.byteCount }.map(\.id)
@@ -541,7 +546,7 @@ final class ClipboardStore: ObservableObject {
                     return entry
                 }
                 if needsMigration {
-                    self.save()
+                    self.save(duringActivation: true)
                 } else if self.loadedMetadata {
                     do { try self.removeVerifiedMigrationBackup(using: resolved) }
                     catch { self.storageFailure(error) }
@@ -551,7 +556,7 @@ final class ClipboardStore: ObservableObject {
                     self.isActivated = true
                     return
                 }
-                self.reconcileBlobsWithMetadata {
+                self.reconcileBlobsWithMetadata(generation: generation) {
                     // Turned off (and maybe back on) while reconciling: a newer
                     // activation owns the flags and entries now.
                     guard self.currentActivationGeneration() == generation else { return }
@@ -801,7 +806,7 @@ final class ClipboardStore: ObservableObject {
         isMetadataCorrupt = true
     }
 
-    private func save() {
+    private func save(duringActivation: Bool = false) {
         if pendingMetadataClear && entries.isEmpty {
             do {
                 try fileOperations.write(Data("[]".utf8), metadataURL)
@@ -813,8 +818,9 @@ final class ClipboardStore: ObservableObject {
             }
             return
         }
-        guard !isMetadataCorrupt, !isLockedOut,
-              !(isStorageUnavailable && !loadedMetadata), let crypto else { return }
+        guard !isMetadataCorrupt, !isLockedOut, loadedMetadata,
+              (isActivated && !isActivating) || duringActivation,
+              let crypto else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         do {
@@ -856,6 +862,7 @@ final class ClipboardStore: ObservableObject {
     /// Completed blob writes are committed synchronously before the save, so
     /// a quit cannot turn a just-written capture into an orphan.
     func flush() {
+        if isActivating { cancelActivation() }
         blobQueue.sync {}
         commitCompletedInsertions()
         saveWorkItem?.cancel()
@@ -891,14 +898,15 @@ final class ClipboardStore: ObservableObject {
     /// a quit or crash in between leaves an orphan. Nothing else ever collects
     /// those, and because the retention budget only counts bytes it knows
     /// about, they would accumulate invisibly and forever.
-    private func reconcileBlobsWithMetadata(completion: @escaping () -> Void) {
+    private func reconcileBlobsWithMetadata(generation: Int, completion: @escaping () -> Void) {
         guard !isMetadataCorrupt, !isStorageUnavailable, !isKeyUnavailable, !isLockedOut else {
             completion()
             return
         }
         let known = Set(entries.map(\.id.uuidString))
+        let hadLoadedMetadata = loadedMetadata
         blobQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.currentActivationGeneration() == generation else { return }
             do {
                 // Both enumerations must succeed before deleting anything.
                 let files = try self.fileOperations.contents(self.blobsDirectory).filter {
@@ -912,23 +920,29 @@ final class ClipboardStore: ObservableObject {
                 // unknown history, not proven orphans. Pause capture rather
                 // than write fresh metadata that would make a later launch
                 // sweep the preserved files.
-                guard self.loadedMetadata || (files.isEmpty && !hasCorruptSibling) else {
+                guard hadLoadedMetadata || (files.isEmpty && !hasCorruptSibling) else {
                     DispatchQueue.main.async {
+                        guard self.currentActivationGeneration() == generation else { return }
                         if !self.loadedMetadata { self.isMetadataCorrupt = true }
                         completion()
                     }
                     return
                 }
                 guard !hasCorruptSibling else {
-                    DispatchQueue.main.async { completion() }
+                    DispatchQueue.main.async {
+                        guard self.currentActivationGeneration() == generation else { return }
+                        completion()
+                    }
                     return
                 }
                 let present = Set(files.map(\.lastPathComponent)).intersection(known)
                 for url in files + thumbs where !known.contains(url.lastPathComponent) {
+                    guard self.currentActivationGeneration() == generation else { return }
                     try self.fileOperations.remove(url)
                 }
                 let missing = known.subtracting(present)
                 DispatchQueue.main.async {
+                    guard self.currentActivationGeneration() == generation else { return }
                     self.loadedMetadata = true
                     if !missing.isEmpty {
                         self.entries.removeAll { missing.contains($0.id.uuidString) }
@@ -938,6 +952,7 @@ final class ClipboardStore: ObservableObject {
                 }
             } catch {
                 DispatchQueue.main.async {
+                    guard self.currentActivationGeneration() == generation else { return }
                     self.storageFailure(error)
                     completion()
                 }
@@ -1069,21 +1084,47 @@ final class ClipboardStore: ObservableObject {
         blobQueue.async(execute: work)
     }
 
-    /// Drops the oldest entries until both the byte budget and the count cap
-    /// are satisfied, deleting their blobs.
-    private func pruneToBudget() {
-        guard !isMetadataCorrupt, !isStorageUnavailable, !isLockedOut, !isKeyUnavailable else { return }
+    /// Partitions entries (newest-first) into kept and dropped sets under the
+    /// entry-count cap and byte budget using overflow-safe arithmetic.
+    /// Negative `byteCount` values are clamped to 0; a single corrupt entry
+    /// exceeding `maxBytes` is dropped without poisoning the running total for
+    /// valid older entries.
+    static func partitionForBudget(
+        _ entries: [ClipboardEntry],
+        maxEntries: Int,
+        maxBytes: Int
+    ) -> (keep: [ClipboardEntry], drop: [ClipboardEntry]) {
+        let entryCap = max(0, maxEntries)
+        let byteBudget = max(0, maxBytes)
         var running = 0
+        var budgetExceeded = false
         var keep: [ClipboardEntry] = []
         var drop: [ClipboardEntry] = []
         for entry in entries {
-            running += entry.byteCount
-            if keep.count < maxEntries && running <= maxBytes {
+            let bytes = max(0, entry.byteCount)
+            if bytes > byteBudget {
+                drop.append(entry)
+                continue
+            }
+            let (sum, overflow) = running.addingReportingOverflow(bytes)
+            running = overflow ? Int.max : sum
+            if overflow || running > byteBudget {
+                budgetExceeded = true
+            }
+            if !budgetExceeded && keep.count < entryCap {
                 keep.append(entry)
             } else {
                 drop.append(entry)
             }
         }
+        return (keep, drop)
+    }
+
+    /// Drops the oldest entries until both the byte budget and the count cap
+    /// are satisfied, deleting their blobs.
+    private func pruneToBudget() {
+        guard !isMetadataCorrupt, !isStorageUnavailable, !isLockedOut, !isKeyUnavailable else { return }
+        let (keep, drop) = Self.partitionForBudget(entries, maxEntries: maxEntries, maxBytes: maxBytes)
         guard !drop.isEmpty else { return }
         guard deleteBlobs(for: drop.map(\.id)) else { return }
         entries = keep
