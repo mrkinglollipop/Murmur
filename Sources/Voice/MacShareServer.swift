@@ -37,6 +37,12 @@ final class MacShareServer: ObservableObject {
     @Published private(set) var recent: [RecentRequest] = []
     /// Shown under the status when the last pairing attempt was refused.
     @Published private(set) var pairingNote: String?
+    /// Shown under the paired Macs when a change didn't reach the Keychain.
+    @Published private(set) var devicesNote: String?
+    /// False when the paired-Mac list couldn't be read. Then this Mac
+    /// neither serves nor writes the list: a later save would erase every
+    /// pairing that is really still stored.
+    private(set) var devicesLoaded = false
 
     private let defaults: UserDefaults
     private let keychain: KeychainStore
@@ -50,7 +56,31 @@ final class MacShareServer: ObservableObject {
     init(defaults: UserDefaults = VoiceDefaults.shared, keychain: KeychainStore = KeychainStore()) {
         self.defaults = defaults
         self.keychain = keychain
-        devices = PairedDeviceList.decode(keychain.key(for: MacShare.devicesAccount))
+        loadDevices()
+    }
+
+    static let devicesUnreadableMessage =
+        "Murmur can't read its list of paired Macs from your Keychain, so sharing is paused. Press Restart sharing. If it keeps happening, restart this Mac."
+
+    /// Reads the paired-Mac list. "Not there yet" is an empty list; a
+    /// Keychain error or a damaged list is not.
+    @discardableResult
+    private func loadDevices() -> Bool {
+        do {
+            let stored = try keychain.readKey(for: MacShare.devicesAccount)
+            guard let list = PairedDeviceList.decodeStrict(stored) else {
+                logger.error("Paired-Mac list is damaged; not serving")
+                devicesLoaded = false
+                return false
+            }
+            devices = list
+            devicesLoaded = true
+            return true
+        } catch {
+            logger.error("Paired-Mac list unreadable: \(String(describing: error), privacy: .public)")
+            devicesLoaded = false
+            return false
+        }
     }
 
     var isEnabled: Bool { defaults.bool(forKey: MacShare.enabledKey) }
@@ -79,7 +109,7 @@ final class MacShareServer: ObservableObject {
         if on {
             restartAttempts = 0
             start()
-            if devices.isEmpty { openPairing() }
+            if devicesLoaded, devices.isEmpty { openPairing() }
         } else {
             stop()
         }
@@ -98,6 +128,10 @@ final class MacShareServer: ObservableObject {
 
     private func start() {
         guard listener == nil else { return }
+        guard devicesLoaded || loadDevices() else {
+            status = .failed(Self.devicesUnreadableMessage)
+            return
+        }
         status = .starting
         let port = UInt16(defaults.integer(forKey: "voice.settings.sharePort"))
         startListener(port: port == 0 ? MacShare.preferredPort : port)
@@ -244,6 +278,10 @@ final class MacShareServer: ObservableObject {
     // MARK: Pairing and devices
 
     func openPairing() {
+        guard devicesLoaded || loadDevices() else {
+            pairingNote = Self.devicesUnreadableMessage
+            return
+        }
         pairing = PairingWindow()
         pairingNote = nil
         pairingExpiryTask?.cancel()
@@ -260,12 +298,28 @@ final class MacShareServer: ObservableObject {
     }
 
     func remove(_ device: PairedDevice) {
+        let before = devices
         devices.removeAll { $0.id == device.id }
-        saveDevices()
+        if saveDevices() {
+            devicesNote = nil
+        } else {
+            // Showing it as removed would be a lie: it would be back, with
+            // access, after a restart.
+            devices = before
+            devicesNote = "Couldn't remove \(device.name): your Keychain didn't save the change. Try again, or restart this Mac."
+        }
     }
 
-    private func saveDevices() {
-        keychain.setKey(PairedDeviceList.encode(devices), for: MacShare.devicesAccount)
+    /// Writes the list. False (and nothing written) when the list was never
+    /// read or the Keychain refused the write.
+    @discardableResult
+    private func saveDevices() -> Bool {
+        guard devicesLoaded else { return false }
+        guard keychain.setKey(PairedDeviceList.encode(devices), for: MacShare.devicesAccount) else {
+            logger.error("Saving the paired-Mac list failed")
+            return false
+        }
+        return true
     }
 
     private func touch(_ device: PairedDevice) {
@@ -299,6 +353,7 @@ final class MacShareServer: ObservableObject {
             return length > MacShare.maxUnauthenticatedBody
                 ? MiniHTTP.response(status: 413, json: ["detail": "too large"]) : nil
         }
+        guard devicesLoaded else { return MiniHTTP.response(status: 500, json: ["detail": "paired Macs unavailable"]) }
         // The device id is public; the HMAC tag proves the sender holds that
         // Mac's key, and each nonce is accepted once, so a captured header
         // can't be replayed to make this Mac read a large body.
@@ -330,6 +385,8 @@ final class MacShareServer: ObservableObject {
             return MiniHTTP.response(status: 200, json: ["ok": true])
         case ("POST", "/v1/pair"):
             return pair(request)
+        case ("POST", let path) where MacShare.protectedPaths.contains(path) && !devicesLoaded:
+            return MiniHTTP.response(status: 500, json: ["detail": "paired Macs unavailable"])
         case ("POST", let path) where MacShare.protectedPaths.contains(path):
             let time = request.headers[MacShareCrypto.headerTime] ?? ""
             guard let device = PairedDeviceList.find(request.headers[MacShareCrypto.headerDevice], in: devices),
@@ -399,10 +456,18 @@ final class MacShareServer: ObservableObject {
             }
             let name = String((body.device ?? "Mac").prefix(60))
             // Pairing the same Mac again replaces (and revokes) its old key.
+            let before = devices
             devices = PairedDeviceList.replacing(PairedDevice(
                 id: deviceID, name: name, key: key.withUnsafeBytes { Data($0) }.base64EncodedString(),
                 pairedAt: Date(), lastSeen: Date()), in: devices)
-            saveDevices()
+            guard saveDevices() else {
+                // The other Mac must not think it's paired with a key this
+                // Mac will forget on restart.
+                devices = before
+                closePairing()
+                pairingNote = "Couldn't save the pairing in your Keychain. Press Pair a new Mac to try again."
+                return MiniHTTP.response(status: 500, json: ["detail": "couldn't save the pairing"])
+            }
             closePairing()
             pairingNote = "\(name) is paired."
             note(name, "paired")

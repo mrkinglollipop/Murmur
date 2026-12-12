@@ -184,6 +184,8 @@ final class SettingsStore: ObservableObject {
     let defaults: UserDefaults
     private let profileDirectory: URL?
     private let readAPIKey: (String) -> String?
+    /// Like `readAPIKey`, but a Keychain failure throws instead of reading as "no key".
+    private let readSecret: (String) throws -> String?
     @Published private(set) var apiKeyPresence: [String: Bool] = [:]
 
     @Published var activationKeyOption: ActivationKeyOption {
@@ -677,6 +679,11 @@ final class SettingsStore: ObservableObject {
         self.profileDirectory = profileDirectory
         let apiKeyReader = apiKeyLookup ?? { keychain.key(for: $0) }
         self.readAPIKey = apiKeyReader
+        if let apiKeyLookup {
+            self.readSecret = { apiKeyLookup($0) }
+        } else {
+            self.readSecret = { try keychain.readKey(for: $0) }
+        }
 
         if let raw = defaults.string(forKey: Keys.activationKey),
            let option = ActivationKeyOption(rawValue: raw) {
@@ -1010,9 +1017,18 @@ final class SettingsStore: ObservableObject {
     /// Re-reads the saved Murmur server connection (address, token, on/off) and
     /// pushes it onto the selector. Call after onboarding or Settings change it.
     func applySelfHostedSettings() {
-        asrEngineSelector?.selfHostedConfig = SelfHostedConnection.current(
-            defaults: defaults, readToken: readAPIKey)
+        asrEngineSelector?.selfHostedConfig = currentSelfHostedConfig()
+        // Captures no main-actor state: makeEngine may run off the main thread.
+        asrEngineSelector?.reloadSelfHostedConfig = { [defaults, readSecret] in
+            SelfHostedConnection.current(defaults: defaults, readToken: readSecret)
+        }
         asrEngineSelector?.selfHostedFallbackToLocal = SelfHostedConnection.fallbackEnabled(defaults)
+    }
+
+    /// Reads the pairing key with the throwing reader, so an unreadable key
+    /// is told apart from "no key" (see `SelfHostedConnection.current`).
+    private func currentSelfHostedConfig() -> SelfHostedConfig? {
+        SelfHostedConnection.current(defaults: defaults, readToken: readSecret)
     }
 
     private func applyLocalModel() {

@@ -35,6 +35,8 @@ struct ServerGuideView: View {
               answer: "On the server Mac, press Remove next to it under Paired Macs. On the other Mac, Unpair forgets the server."),
         Entry(id: 8, question: "It stopped working.",
               answer: "On the Mac you dictate on, press Check connection. It tests each step and offers the fix for the one that failed: Pair again, Find it again, or Local Network settings. On the server Mac, Restart sharing fixes most other problems."),
+        Entry(id: 10, question: "It says Re-pair needed.",
+              answer: "This Mac couldn't read its pairing key from the Keychain, so it stopped sending audio to the server Mac rather than send it unprotected. Dictation uses this Mac meanwhile if that's turned on. On the server Mac press Pair a new Mac, then press Pair again here and enter the code."),
         Entry(id: 9, question: "I set up the Terminal server before.",
               answer: "It still works under Advanced: address and token, but it isn't encrypted, so use it only over Tailscale. Sharing from the Murmur app encrypts everything, updates itself and needs no token."),
     ]

@@ -54,7 +54,11 @@ private struct UseAnotherMacView: View {
     @State private var enabled = VoiceDefaults.shared.bool(forKey: SelfHostedConnection.useKey)
     @State private var fallback = SelfHostedConnection.fallbackEnabled(VoiceDefaults.shared)
     @State private var address = VoiceDefaults.shared.string(forKey: SelfHostedConnection.addressKey) ?? ""
-    @State private var token = KeychainStore().key(for: SelfHostedConnection.tokenAccount) ?? ""
+    @State private var token = (try? KeychainStore().readKey(for: SelfHostedConnection.tokenAccount)) ?? ""
+    /// Paired with a Murmur app (kept apart from the token, see `SelfHostedConnection`).
+    @State private var paired = SelfHostedConnection.isPaired(VoiceDefaults.shared)
+    /// A Keychain write or delete that didn't happen.
+    @State private var saveError: String?
     @State private var serverName = VoiceDefaults.shared.string(forKey: MacShare.pairedServerNameKey)
 
     @State private var target: Target?
@@ -71,8 +75,10 @@ private struct UseAnotherMacView: View {
     @State private var showAdvanced = false
     @State private var advancedTest: String?
 
-    private var config: SelfHostedConfig? { SelfHostedConfig.parse(address: address, token: token) }
-    private var isSetUp: Bool { config != nil && !token.isEmpty && !choosingNew }
+    private var config: SelfHostedConfig? { SelfHostedConfig.parse(address: address, token: token, pairedWithApp: paired) }
+    /// Paired but the key is unreadable still counts as set up: the card then
+    /// says "Re-pair needed" instead of quietly showing the server list.
+    private var isSetUp: Bool { config != nil && (!token.isEmpty || paired) && !choosingNew }
     private var displayName: String { serverName ?? config?.baseURL.host ?? "your server Mac" }
 
     var body: some View {
@@ -107,6 +113,17 @@ private struct UseAnotherMacView: View {
                     .font(Theme.body(12.5, weight: .semibold))
                     .foregroundColor(Theme.textPrimary)
             }
+            if config?.needsRepair == true {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Re-pair needed").font(Theme.body(11.5, weight: .semibold)).foregroundColor(Theme.textPrimary)
+                    Text("This Mac can't read its pairing key for \(displayName), so it isn't sending any audio there. Press Pair a new Mac on \(displayName), then Pair again here.")
+                        .font(Theme.body(10.5)).foregroundColor(Theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    fixButton(.pairAgain)
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).fill(Theme.amberBg))
+            }
             Toggle("Use it for dictation", isOn: $enabled)
                 .toggleStyle(.switch).font(Theme.body(12)).foregroundColor(Theme.textPrimary)
             Toggle("If it can't be reached, use this Mac", isOn: $fallback)
@@ -120,6 +137,10 @@ private struct UseAnotherMacView: View {
                     .buttonStyle(.link)
             }
             .font(Theme.body(11.5))
+            if let saveError {
+                Text(saveError).font(Theme.body(10.5)).foregroundColor(Theme.errorText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if !steps.isEmpty { diagnosisList }
         }
     }
@@ -279,9 +300,12 @@ private struct UseAnotherMacView: View {
             defer { isPairing = false }
             do {
                 let result = try await MacServerPairing.pair(baseURL: url, code: code)
-                MacServerPairing.save(result, address: url.absoluteString)
+                // Throws (and saves nothing) if the key didn't reach the Keychain.
+                try MacServerPairing.save(result, address: url.absoluteString)
                 address = url.absoluteString
                 token = result.token
+                paired = true
+                saveError = nil
                 serverName = result.name
                 enabled = true
                 choosingNew = false
@@ -299,6 +323,8 @@ private struct UseAnotherMacView: View {
         MacServerPairing.forget()
         address = ""
         token = ""
+        paired = false
+        saveError = nil
         serverName = nil
         enabled = false
         diagnosis?.cancel(); steps = []
@@ -319,6 +345,8 @@ private struct UseAnotherMacView: View {
                         // A typed token belongs to no paired server.
                         VoiceDefaults.shared.removeObject(forKey: MacShare.pairedServerIDKey)
                         VoiceDefaults.shared.removeObject(forKey: MacShare.pairedServerNameKey)
+                        VoiceDefaults.shared.removeObject(forKey: SelfHostedConnection.pairedKey)
+                        paired = false
                         serverName = nil
                         choosingNew = false
                         enabled = config != nil
@@ -330,6 +358,10 @@ private struct UseAnotherMacView: View {
                 Text("For the Terminal server (server/install.sh) on a Mac without Murmur. It isn't encrypted: use its Tailscale address, or https. Macs running Murmur should use Share this Mac instead.")
                     .font(Theme.body(10)).foregroundColor(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let saveError {
+                    Text(saveError).font(Theme.body(10.5)).foregroundColor(Theme.errorText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(.top, 6)
         } label: {
@@ -342,11 +374,20 @@ private struct UseAnotherMacView: View {
         if let config { defaults.set(config.baseURL.absoluteString, forKey: SelfHostedConnection.addressKey) }
         defaults.set(enabled && config != nil, forKey: SelfHostedConnection.useKey)
         defaults.set(fallback, forKey: SelfHostedConnection.fallbackKey)
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        let keychain = KeychainStore()
-        if trimmed != (keychain.key(for: SelfHostedConnection.tokenAccount) ?? "") {
-            if trimmed.isEmpty { keychain.deleteKey(for: SelfHostedConnection.tokenAccount) }
-            else { keychain.setKey(trimmed, for: SelfHostedConnection.tokenAccount) }
+        // A pairing key is written only by MacServerPairing.save and removed
+        // only by Unpair. Toggles never touch it: the token field may be empty
+        // just because the key couldn't be read when this view opened.
+        if !paired {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            let keychain = KeychainStore()
+            // nil: the Keychain couldn't be read. Then only a typed token is written.
+            let stored: String? = try? keychain.readKey(for: SelfHostedConnection.tokenAccount) ?? ""
+            if !(stored == nil && trimmed.isEmpty), trimmed != stored {
+                let ok = trimmed.isEmpty
+                    ? keychain.deleteKey(for: SelfHostedConnection.tokenAccount)
+                    : keychain.setKey(trimmed, for: SelfHostedConnection.tokenAccount)
+                saveError = ok ? nil : "Murmur couldn't update the token in your Keychain. Try again, or restart this Mac if it keeps happening."
+            }
         }
         settingsStore.applySelfHostedSettings()
         NotificationCenter.default.post(name: .murmurServerSettingsChanged, object: nil)
@@ -462,6 +503,10 @@ private struct ShareThisMacView: View {
                     }
                     Button("Remove") { server.remove(device) }.buttonStyle(.link).font(Theme.body(10.5))
                 }
+            }
+            if let note = server.devicesNote {
+                Text(note).font(Theme.body(10.5)).foregroundColor(Theme.errorText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

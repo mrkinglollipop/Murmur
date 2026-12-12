@@ -283,6 +283,16 @@ enum PairedDeviceList {
         return (try? decoder.decode([PairedDevice].self, from: data)) ?? []
     }
 
+    /// Nil for a damaged list, so it isn't mistaken for "no Macs paired"
+    /// and overwritten. A missing list (nil input) is empty.
+    static func decodeStrict(_ json: String?) -> [PairedDevice]? {
+        guard let json else { return [] }
+        guard let data = json.data(using: .utf8) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode([PairedDevice].self, from: data)
+    }
+
     static func encode(_ devices: [PairedDevice]) -> String {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -467,6 +477,14 @@ struct ServerProblem: Equatable {
             title: "This Mac's pairing was removed on \(name).",
             detail: "Someone pressed Remove there, or its sharing was reset. Pair again with the code shown on it.",
             fixes: [.pairAgain])
+    }
+
+    /// Paired, but this Mac can't read the key that encrypts its dictation.
+    static func repairNeeded(_ name: String) -> ServerProblem {
+        ServerProblem(
+            title: "Re-pair needed: this Mac can't read its pairing key for \(name).",
+            detail: "Murmur keeps that key in your Keychain and won't send audio without it. On \(name), press Pair a new Mac, then press Pair again here and enter the code. Until then, dictation uses this Mac if that's turned on.",
+            fixes: [.pairAgain, .useThisMac])
     }
 
     static func modelMissing(_ name: String) -> ServerProblem {

@@ -58,6 +58,12 @@ final class ASREngineSelector {
     /// When true, a failed server request is retried on the local model.
     var selfHostedFallbackToLocal = true
 
+    /// Re-reads the saved server connection. Used when the pushed config
+    /// can't encrypt (paired, key unreadable at the last read): a Keychain
+    /// hiccup at launch shouldn't need a Settings visit to clear. Wired by
+    /// `SettingsStore`.
+    var reloadSelfHostedConfig: (() -> SelfHostedConfig?)?
+
     /// Resolves the stored API key for a given cloud provider. Wired by
     /// `SettingsStore` to `KeychainStore.key(for:)`. If this returns nil or
     /// empty for the selected provider, `transcribeAndLog` falls back to the
@@ -311,7 +317,8 @@ final class ASREngineSelector {
     /// Refreshes WhisperKit language on cache hit so a Settings language
     /// change applies without rebuilding the CoreML engine.
     func makeEngine() -> any ASREngine {
-        if let config = selfHostedConfig {
+        if var config = selfHostedConfig {
+            if config.needsRepair, let fresh = reloadSelfHostedConfig?() { config = fresh }
             return SelfHostedEngine(
                 config: config,
                 language: selectedLanguage,
