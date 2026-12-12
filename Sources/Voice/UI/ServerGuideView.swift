@@ -28,7 +28,7 @@ struct ServerGuideView: View {
         Entry(id: 4, question: "Can I use it away from home?",
               answer: "Yes, with Tailscale on both Macs. Press \u{201C}Not listed?\u{201D}, type the server's Tailscale name or 100.x address, then the code."),
         Entry(id: 5, question: "Why a code?",
-              answer: "So only your Macs can use it. The code works once, for 10 minutes, and closes after 5 wrong tries. Pairing gives each Mac its own encryption key, kept in the Keychain; you never see or copy it."),
+              answer: "So only your Macs can use it. The code works once, for 10 minutes, and closes after 5 tries. It never travels over the network, so another device on your Wi-Fi can\u{2019}t learn it, even by pretending to be your server Mac. Pairing gives each Mac its own encryption key, kept in the Keychain; you never see or copy it."),
         Entry(id: 6, question: "Is my audio private?",
               answer: "Audio goes only from your paired Macs to your server Mac, encrypted with a key unique to each Mac, so others on the same Wi-Fi can't read it. It isn't kept after transcribing, and the server Mac sends nothing to the internet."),
         Entry(id: 7, question: "How do I remove a Mac?",
@@ -37,6 +37,8 @@ struct ServerGuideView: View {
               answer: "On the Mac you dictate on, press Check connection. It tests each step and offers the fix for the one that failed: Pair again, Find it again, or Local Network settings. On the server Mac, Restart sharing fixes most other problems."),
         Entry(id: 10, question: "It says Re-pair needed.",
               answer: "This Mac couldn't read its pairing key from the Keychain, so it stopped sending audio to the server Mac rather than send it unprotected. Dictation uses this Mac meanwhile if that's turned on. On the server Mac press Pair a new Mac, then press Pair again here and enter the code."),
+        Entry(id: 11, question: "Pairing says to update Murmur.",
+              answer: "Both Macs need an up-to-date Murmur to pair; older versions sent the code in a way that could be intercepted. On the Mac it names, choose Check for Updates in its Murmur menu-bar menu, then pair again. Macs that were already paired keep working."),
         Entry(id: 9, question: "I set up the Terminal server before.",
               answer: "It still works under Advanced: address and token, but it isn't encrypted, so use it only over Tailscale. Sharing from the Murmur app encrypts everything, updates itself and needs no token."),
     ]

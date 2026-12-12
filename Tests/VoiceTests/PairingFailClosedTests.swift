@@ -253,13 +253,6 @@ final class MacShareServerKeychainTests: XCTestCase {
         return Int(head.split(separator: " ")[1])!
     }
 
-    private func pairRequest(code: String, deviceID: String = UUID().uuidString) -> MiniHTTPRequest {
-        let body = try! JSONSerialization.data(withJSONObject: [
-            "code": code, "device": "Test Mac", "device_id": deviceID,
-            "public_key": Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.base64EncodedString()])
-        return MiniHTTPRequest(method: "POST", path: "/v1/pair", headers: [:], body: body)
-    }
-
     private func storedDevice(_ id: String = UUID().uuidString) -> PairedDevice {
         PairedDevice(id: id, name: "Laptop", key: Data(repeating: 7, count: 32).base64EncodedString(),
                      pairedAt: Date(), lastSeen: nil)
@@ -281,8 +274,8 @@ final class MacShareServerKeychainTests: XCTestCase {
         server.openPairing()
         XCTAssertNil(server.pairing, "no pairing may overwrite a list it couldn't read")
         XCTAssertEqual(server.pairingNote, MacShareServer.devicesUnreadableMessage)
-        let pairReply = await server.respond(to: pairRequest(code: "123456"))
-        XCTAssertEqual(split(pairReply), 410)
+        let pairReply = await PairingHarness.pair(server, code: "123456")
+        XCTAssertEqual(pairReply.startStatus, 410)
 
         let check = MiniHTTPRequest(method: "POST", path: "/v1/check",
                                     headers: [MacShareCrypto.headerDevice: UUID().uuidString], body: Data())
@@ -338,8 +331,9 @@ final class MacShareServerKeychainTests: XCTestCase {
         let code = try XCTUnwrap(server.pairing?.code)
 
         fake.writeStatus = errSecInteractionNotAllowed
-        let reply = await server.respond(to: pairRequest(code: code))
-        XCTAssertEqual(split(reply), 500, "the other Mac must not think it is paired")
+        let reply = await PairingHarness.pair(server, code: code)
+        XCTAssertEqual(reply.finishStatus, 500, "the other Mac must not think it is paired")
+        XCTAssertNil(reply.result)
         XCTAssertEqual(server.devices.map(\.id), [existing.id])
         XCTAssertNil(server.pairing)
     }

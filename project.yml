@@ -20,6 +20,13 @@ packages:
     url: https://github.com/FluidInference/FluidAudio
     # Apache-2.0 — 0.15.6 needs Float16; Apple Silicon only (see ARCHS / EXCLUDED_ARCHS).
     exactVersion: "0.15.6"
+  SwiftCrypto:
+    url: https://github.com/apple/swift-crypto
+    # Apache-2.0 — only for BoringSSL's SPAKE2 (pairing v2, MacSharePAKE.swift),
+    # reached through its CCryptoBoringSSL module. That module isn't a public
+    # product, so keep this pin exact; SPAKE2ExchangeTests fail loudly if a
+    # bump changes it.
+    exactVersion: "5.2.0"
 
 configs:
   Debug: debug
@@ -124,6 +131,8 @@ targets:
         product: Sparkle
       - package: FluidAudio
         product: FluidAudio
+      - package: SwiftCrypto
+        product: CryptoExtras
     settings:
       base:
         # productName above only renames the product reference / TEST_HOST;

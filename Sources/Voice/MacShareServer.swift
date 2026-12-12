@@ -8,7 +8,8 @@ import SystemConfiguration
 /// "Share this Mac": serves this Mac's Cohere model to the user's other Macs.
 ///
 /// Speaks the same HTTP API as `server/murmur_server.py`, so the client side
-/// (`SelfHostedTranscriptionService`) is unchanged, plus `POST /v1/pair`.
+/// (`SelfHostedTranscriptionService`) is unchanged, plus pairing
+/// (`POST /v2/pair/start` and `/v2/pair/finish`, see `MacSharePAKE.swift`).
 /// Every endpoint that touches audio needs a per-Mac key obtained by pairing
 /// with a 6-digit code; the keys are kept only in the Keychain.
 /// The model is loaded per request by `CohereWorker` and freed after its idle
@@ -51,6 +52,16 @@ final class MacShareServer: ObservableObject {
     private var sleepAssertion: IOPMAssertionID = 0
     private var restartAttempts = 0
     private var pairingExpiryTask: Task<Void, Never>?
+    /// A pairing that passed SPAKE2 on this side and waits for the other
+    /// Mac to prove it derived the same key. Nothing is stored before that.
+    private struct PendingPairing {
+        var deviceID: String
+        var name: String
+        var clientConfirm: String
+        var pairingKey: SymmetricKey
+        var remaining: Int
+    }
+    private var pendingPairing: PendingPairing?
     private var lastSeenSaveTask: Task<Void, Never>?
 
     init(defaults: UserDefaults = VoiceDefaults.shared, keychain: KeychainStore = KeychainStore()) {
@@ -238,7 +249,7 @@ final class MacShareServer: ObservableObject {
 
     private func txtRecord(port: UInt16) -> NWTXTRecord {
         var txt = NWTXTRecord()
-        txt["v"] = "1"
+        txt["v"] = String(PairingV2.version)
         txt["id"] = MacShare.serverID(defaults)
         txt["name"] = displayName
         // Clients use host+port from here; Bonjour hostnames survive DHCP changes.
@@ -283,18 +294,21 @@ final class MacShareServer: ObservableObject {
             return
         }
         pairing = PairingWindow()
+        pendingPairing = nil
         pairingNote = nil
         pairingExpiryTask?.cancel()
         pairingExpiryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(MacShare.pairingWindowSeconds * 1_000_000_000))
             guard !Task.isCancelled else { return }
             self?.pairing = nil
+            self?.pendingPairing = nil
         }
     }
 
     func closePairing() {
         pairingExpiryTask?.cancel()
         pairing = nil
+        pendingPairing = nil
     }
 
     func remove(_ device: PairedDevice) {
@@ -348,7 +362,7 @@ final class MacShareServer: ObservableObject {
     /// Called once headers are in: refuse unknown Macs before reading any audio.
     func preflight(_ head: MiniHTTPRequest) -> Data? {
         guard MacShare.protectedPaths.contains(head.path) else {
-            // Unauthenticated endpoints (/health, /v1/pair) take tiny bodies only.
+            // Unauthenticated endpoints (/health, pairing) take tiny bodies only.
             let length = Int(head.headers["content-length"] ?? "0") ?? 0
             return length > MacShare.maxUnauthenticatedBody
                 ? MiniHTTP.response(status: 413, json: ["detail": "too large"]) : nil
@@ -383,8 +397,12 @@ final class MacShareServer: ObservableObject {
         switch (request.method, request.path) {
         case ("GET", "/health"):
             return MiniHTTP.response(status: 200, json: ["ok": true])
-        case ("POST", "/v1/pair"):
-            return pair(request)
+        case ("POST", PairingV2.startPath):
+            return startPairing(request)
+        case ("POST", PairingV2.finishPath):
+            return finishPairing(request)
+        case ("POST", PairingV2.legacyPath):
+            return refuseLegacyPairing()
         case ("POST", let path) where MacShare.protectedPaths.contains(path) && !devicesLoaded:
             return MiniHTTP.response(status: 500, json: ["detail": "paired Macs unavailable"])
         case ("POST", let path) where MacShare.protectedPaths.contains(path):
@@ -423,66 +441,120 @@ final class MacShareServer: ObservableObject {
         return MiniHTTP.rawResponse(status: status, contentType: "application/octet-stream", body: sealed)
     }
 
-    private func pair(_ request: MiniHTTPRequest) -> Data {
+    // MARK: Pairing v2
+
+    /// Step 1: the other Mac's SPAKE2 message in, ours and our key
+    /// confirmation out. Uses up one attempt, whether or not it finishes:
+    /// an impostor that stops here has still had its one guess.
+    private func startPairing(_ request: MiniHTTPRequest) -> Data {
         struct Body: Decodable {
-            var code: String
+            var version: Int
             var device: String?
             var deviceID: String
-            var publicKey: String
+            var message: String
             enum CodingKeys: String, CodingKey {
-                case code, device
+                case version, device, message
                 case deviceID = "device_id"
-                case publicKey = "public_key"
             }
         }
         guard let body = try? JSONDecoder().decode(Body.self, from: request.body),
               let deviceID = PairedDevice.validID(body.deviceID),
-              let clientPublic = Data(base64Encoded: body.publicKey) else {
+              let clientMessage = Data(base64Encoded: body.message) else {
             return MiniHTTP.response(status: 400, json: ["detail": "bad request"])
         }
-        guard var window = pairing else {
+        guard body.version == PairingV2.version else {
+            return MiniHTTP.response(status: 426, json: ["detail": "pairing version", "version": PairingV2.version])
+        }
+        guard devicesLoaded, var window = pairing else {
             return MiniHTTP.response(status: 410, json: ["detail": "pairing is closed"])
         }
-        let outcome = window.attempt(body.code)
-        pairing = window.isOpen ? window : nil
-        switch outcome {
-        case .paired:
-            let serverID = MacShare.serverID(defaults)
-            let ours = Curve25519.KeyAgreement.PrivateKey()
-            guard let key = try? MacShareCrypto.deriveKey(
-                privateKey: ours, peerPublicKey: clientPublic, serverID: serverID, deviceID: deviceID) else {
-                closePairing()
-                return MiniHTTP.response(status: 400, json: ["detail": "bad public key"])
-            }
-            let name = String((body.device ?? "Mac").prefix(60))
-            // Pairing the same Mac again replaces (and revokes) its old key.
-            let before = devices
-            devices = PairedDeviceList.replacing(PairedDevice(
-                id: deviceID, name: name, key: key.withUnsafeBytes { Data($0) }.base64EncodedString(),
-                pairedAt: Date(), lastSeen: Date()), in: devices)
-            guard saveDevices() else {
-                // The other Mac must not think it's paired with a key this
-                // Mac will forget on restart.
-                devices = before
-                closePairing()
-                pairingNote = "Couldn't save the pairing in your Keychain. Press Pair a new Mac to try again."
-                return MiniHTTP.response(status: 500, json: ["detail": "couldn't save the pairing"])
-            }
+        let attempt = window.startAttempt()
+        pairing = window
+        guard case .allowed(let remaining) = attempt else {
             closePairing()
-            pairingNote = "\(name) is paired."
-            note(name, "paired")
-            return MiniHTTP.response(status: 200, json: [
-                "server_id": serverID, "name": displayName,
-                "public_key": ours.publicKey.rawRepresentation.base64EncodedString(),
-                "confirm": MacShareCrypto.confirmation(key),
-            ])
-        case .wrongCode(let remaining):
-            return MiniHTTP.response(status: 403, json: ["detail": "wrong code", "remaining": remaining])
-        case .closed:
-            closePairing()
-            pairingNote = "Pairing closed after too many wrong codes. Press Pair a new Mac to get a new code."
+            pairingNote = "Pairing closed after too many tries. Press Pair a new Mac to get a new code."
             return MiniHTTP.response(status: 410, json: ["detail": "pairing is closed"])
         }
+        let serverID = MacShare.serverID(defaults)
+        let name = PairingV2.deviceName(body.device)
+        let ours: SPAKE2Exchange
+        let secret: SymmetricKey
+        do {
+            ours = try SPAKE2Exchange(role: .server, code: window.code)
+            secret = try ours.finish(peerMessage: clientMessage)
+        } catch {
+            pendingPairing = nil
+            return MiniHTTP.response(status: 400, json: ["detail": "bad pairing message", "remaining": remaining])
+        }
+        let transcript = PairingV2.Transcript(deviceID: deviceID, deviceName: name, serverID: serverID,
+                                              serverName: displayName, clientMessage: clientMessage,
+                                              serverMessage: ours.message)
+        let keys = PairingV2.Keys(secret: secret, transcript: transcript)
+        // A newer attempt replaces an unfinished one.
+        pendingPairing = PendingPairing(deviceID: deviceID, name: name, clientConfirm: keys.clientConfirm,
+                                        pairingKey: keys.pairingKey, remaining: remaining)
+        return MiniHTTP.response(status: 200, json: [
+            "version": PairingV2.version, "server_id": serverID, "name": displayName,
+            "message": ours.message.base64EncodedString(), "confirm": keys.serverConfirm,
+            "remaining": remaining,
+        ])
+    }
+
+    /// Step 2: the other Mac proves it has the same key. Only now is it
+    /// paired. A wrong proof means a wrong code (or an impostor).
+    private func finishPairing(_ request: MiniHTTPRequest) -> Data {
+        struct Body: Decodable {
+            var deviceID: String
+            var confirm: String
+            enum CodingKeys: String, CodingKey {
+                case confirm
+                case deviceID = "device_id"
+            }
+        }
+        guard let body = try? JSONDecoder().decode(Body.self, from: request.body),
+              let deviceID = PairedDevice.validID(body.deviceID) else {
+            return MiniHTTP.response(status: 400, json: ["detail": "bad request"])
+        }
+        guard devicesLoaded, let window = pairing, window.isActive(),
+              let pending = pendingPairing, pending.deviceID == deviceID else {
+            return MiniHTTP.response(status: 410, json: ["detail": "pairing is closed"])
+        }
+        pendingPairing = nil
+        guard PairingV2.matches(body.confirm, pending.clientConfirm) else {
+            if pending.remaining == 0 {
+                closePairing()
+                pairingNote = "Pairing closed after too many tries. Press Pair a new Mac to get a new code."
+                return MiniHTTP.response(status: 410, json: ["detail": "pairing is closed"])
+            }
+            return MiniHTTP.response(status: 403, json: ["detail": "wrong code", "remaining": pending.remaining])
+        }
+        // Pairing the same Mac again replaces (and revokes) its old key.
+        let before = devices
+        devices = PairedDeviceList.replacing(PairedDevice(
+            id: deviceID, name: pending.name,
+            key: pending.pairingKey.withUnsafeBytes { Data($0) }.base64EncodedString(),
+            pairedAt: Date(), lastSeen: Date()), in: devices)
+        guard saveDevices() else {
+            // The other Mac must not think it's paired with a key this
+            // Mac will forget on restart.
+            devices = before
+            closePairing()
+            pairingNote = "Couldn't save the pairing in your Keychain. Press Pair a new Mac to try again."
+            return MiniHTTP.response(status: 500, json: ["detail": "couldn't save the pairing"])
+        }
+        closePairing()
+        pairingNote = "\(pending.name) is paired."
+        note(pending.name, "paired")
+        return MiniHTTP.response(status: 200, json: ["ok": true, "version": PairingV2.version])
+    }
+
+    /// A Mac with an older Murmur would send the code in the clear. Refuse,
+    /// without looking at it, and say what fixes it.
+    private func refuseLegacyPairing() -> Data {
+        if pairing != nil {
+            pairingNote = "A Mac with an older Murmur tried to pair. Update Murmur on that Mac (Check for Updates in its Murmur menu-bar menu), then enter the code again."
+        }
+        return MiniHTTP.response(status: 426, json: ["detail": "update Murmur on this Mac to pair"])
     }
 
     private func transcribe(body: Data, contentType: String, device: PairedDevice) async -> (Int, [String: Any]) {

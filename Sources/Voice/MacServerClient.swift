@@ -101,16 +101,18 @@ enum MacServerPairing {
         var errorDescription: String? { message }
     }
 
-    /// The server's answer to a correct code.
+    /// The server's half of pairing v2: its SPAKE2 message and its proof
+    /// that it derived the key.
     struct Answer: Decodable {
+        var version: Int
         var serverID: String
         var name: String
-        var publicKey: String
+        var message: String
         var confirm: String
+        var remaining: Int?
         enum CodingKeys: String, CodingKey {
-            case name, confirm
+            case version, name, message, confirm, remaining
             case serverID = "server_id"
-            case publicKey = "public_key"
         }
     }
 
@@ -118,43 +120,76 @@ enum MacServerPairing {
         Host.current().localizedName ?? "Mac"
     }
 
+    static let notSecure = Failure(message:
+        "Pairing didn't complete securely. Press Pair a new Mac on the server and try again.")
+    static let olderServer = Failure(message:
+        "That Mac runs an older Murmur that can't pair securely. On it, choose Check for Updates in its Murmur menu-bar menu, then try again. (If it's the Terminal server, use Advanced: address and token.)")
+
+    /// Pairs with a v2 server. The code never leaves this Mac: it goes into
+    /// SPAKE2, and each side proves it got the same key before either keeps it.
     static func pair(baseURL: URL, code: String, session: URLSession = HTTPClient.session) async throws -> PairingResult {
         let deviceID = MacShare.deviceID(VoiceDefaults.shared)
-        let ours = Curve25519.KeyAgreement.PrivateKey()
-        var req = URLRequest(url: baseURL.appendingPathComponent("v1/pair"))
+        let deviceName = PairingV2.deviceName(deviceName())
+        let ours: SPAKE2Exchange
+        do { ours = try SPAKE2Exchange(role: .client, code: code) } catch { throw notSecure }
+
+        let (startStatus, startData) = try await post(baseURL, PairingV2.startPath, [
+            "version": PairingV2.version, "device": deviceName, "device_id": deviceID,
+            "message": ours.message.base64EncodedString(),
+        ], session: session)
+        let answer = try interpret(status: startStatus, data: startData)
+        let finished = try confirm(answer, exchange: ours, deviceID: deviceID, deviceName: deviceName)
+
+        let (finishStatus, finishData) = try await post(baseURL, PairingV2.finishPath, [
+            "device_id": deviceID, "confirm": finished.clientConfirm,
+        ], session: session)
+        try interpretFinish(status: finishStatus, data: finishData)
+        return finished.result
+    }
+
+    private static func post(_ baseURL: URL, _ path: String, _ json: [String: Any],
+                             session: URLSession) async throws -> (Int, Data) {
+        var req = URLRequest(url: baseURL.appendingPathComponent(String(path.dropFirst())))
         req.httpMethod = "POST"
         req.timeoutInterval = 10
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "code": PairingWindow.normalize(code), "device": deviceName(), "device_id": deviceID,
-            "public_key": ours.publicKey.rawRepresentation.base64EncodedString(),
-        ])
-        let data: Data
-        let response: URLResponse
+        req.httpBody = try JSONSerialization.data(withJSONObject: json)
         do {
-            (data, response) = try await session.data(for: req)
+            let (data, response) = try await session.data(for: req)
+            return ((response as? HTTPURLResponse)?.statusCode ?? -1, data)
         } catch {
             throw Failure(message: "Can't reach that Mac. Check it's on, awake and has Share this Mac turned on.")
         }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-        let answer = try interpret(status: status, data: data)
-        return try complete(answer, privateKey: ours, deviceID: deviceID)
     }
 
-    /// Derives the shared key and checks the server derived the same one.
-    static func complete(_ answer: Answer, privateKey: Curve25519.KeyAgreement.PrivateKey,
-                         deviceID: String) throws -> PairingResult {
-        guard let serverPublic = Data(base64Encoded: answer.publicKey),
-              let key = try? MacShareCrypto.deriveKey(privateKey: privateKey, peerPublicKey: serverPublic,
-                                                      serverID: answer.serverID, deviceID: deviceID),
-              constantTimeEqual(Data(MacShareCrypto.confirmation(key).utf8), Data(answer.confirm.utf8))
-        else {
-            throw Failure(message: "Pairing didn't complete securely. Press Pair a new Mac on the server and try again.")
+    /// Finishes SPAKE2 and checks the server's proof. A proof that doesn't
+    /// match means the code was wrong, or something other than that Mac
+    /// answered: either way nothing is kept and nothing more is sent.
+    static func confirm(_ answer: Answer, exchange: SPAKE2Exchange, deviceID: String,
+                        deviceName: String) throws -> (result: PairingResult, clientConfirm: String) {
+        guard answer.version == PairingV2.version else { throw olderServer }
+        guard let serverMessage = Data(base64Encoded: answer.message),
+              let secret = try? exchange.finish(peerMessage: serverMessage) else { throw notSecure }
+        let transcript = PairingV2.Transcript(deviceID: deviceID, deviceName: deviceName, serverID: answer.serverID,
+                                              serverName: answer.name, clientMessage: exchange.message,
+                                              serverMessage: serverMessage)
+        let keys = PairingV2.Keys(secret: secret, transcript: transcript)
+        guard PairingV2.matches(answer.confirm, keys.serverConfirm) else {
+            throw wrongCode(remaining: answer.remaining)
         }
-        return PairingResult(token: MacShareCrypto.token(deviceID: deviceID, key: key),
-                             serverID: answer.serverID, name: answer.name)
+        return (PairingResult(token: MacShareCrypto.token(deviceID: deviceID, key: keys.pairingKey),
+                              serverID: answer.serverID, name: answer.name), keys.clientConfirm)
     }
 
+    static func wrongCode(remaining: Int?) -> Failure {
+        if remaining == 0 {
+            return Failure(message: "That code isn't right, and that was the last try. On the other Mac, press Pair a new Mac to get a new code.")
+        }
+        let tries = remaining.map { " \($0) \($0 == 1 ? "try" : "tries") left." } ?? ""
+        return Failure(message: "That code isn't right.\(tries)")
+    }
+
+    /// The answer to step 1.
     static func interpret(status: Int, data: Data) throws -> Answer {
         switch status {
         case 200:
@@ -162,18 +197,35 @@ enum MacServerPairing {
                 throw Failure(message: "That Mac answered in a way Murmur didn't expect. Update Murmur on both Macs.")
             }
             return answer
+        default:
+            throw failure(status: status, data: data)
+        }
+    }
+
+    /// The answer to step 2.
+    static func interpretFinish(status: Int, data: Data) throws {
+        guard status != 200 else { return }
+        // The server's proof already checked out, so a refusal here means
+        // the exchange was tampered with, not a wrong code.
+        if status == 403 { throw notSecure }
+        throw failure(status: status, data: data)
+    }
+
+    private static func failure(status: Int, data: Data) -> Failure {
+        switch status {
         case 403:
             let remaining = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["remaining"] as? Int
-            let tries = remaining.map { " \($0) \($0 == 1 ? "try" : "tries") left." } ?? ""
-            throw Failure(message: "That code isn't right.\(tries)")
+            return wrongCode(remaining: remaining)
         case 410:
-            throw Failure(message: "Pairing isn't open on that Mac. On it, press Pair a new Mac to get a fresh code.")
-        case 404, 405, 422:
-            throw Failure(message: "That server doesn't support pairing codes (it may be the Terminal server). Use Advanced: address and token.")
+            return Failure(message: "Pairing isn't open on that Mac. On it, press Pair a new Mac to get a fresh code.")
+        case 404, 405, 422, 426:
+            return olderServer
+        case 400:
+            return notSecure
         case 500:
-            throw Failure(message: "That Mac couldn't save the pairing. On it, press Pair a new Mac (or Restart sharing) and try again.")
+            return Failure(message: "That Mac couldn't save the pairing. On it, press Pair a new Mac (or Restart sharing) and try again.")
         default:
-            throw Failure(message: "Pairing failed (HTTP \(status)).")
+            return Failure(message: "Pairing failed (HTTP \(status)).")
         }
     }
 
