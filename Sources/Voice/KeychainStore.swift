@@ -190,9 +190,15 @@ final class KeychainStore {
         return true
     }
 
-    /// Deletes the stored key for `account`, if any. No-op if absent.
-    func deleteKey(for account: String) {
+    /// Deletes the stored key for `account`, if any. Absent counts as deleted.
+    @discardableResult
+    func deleteKey(for account: String) -> Bool {
         let query = Self.baseQuery(service: service, account: account)
-        _ = operations.delete(query)
+        let status = operations.delete(query)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            vlog("Keychain delete failed for account \(account): OSStatus \(status)")
+            return false
+        }
+        return true
     }
 }

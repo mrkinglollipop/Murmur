@@ -221,7 +221,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                     guard let self else { return }
                     let started = note.userInfo?[Notification.fellBackRequestStartedKey] as? TimeInterval
                     self.activationController?.audioRecorder.hud.noteServerFellBack(requestStarted: started)
-                    self.serverFallbackMenuTitle = Self.serverFallbackMenuLine
+                    let needsRepair = note.userInfo?[Notification.fellBackNeedsRepairKey] as? Bool == true
+                    self.serverFallbackMenuTitle = needsRepair ? Self.serverRepairMenuLine : Self.serverFallbackMenuLine
                     self.rebuildStatusMenu()
                     self.lookForMovedServer()
                 }
@@ -658,6 +659,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     }
 
     nonisolated static let serverFallbackMenuLine = "Mac server unreachable · using this Mac"
+    nonisolated static let serverRepairMenuLine = "Mac server needs re-pairing · using this Mac"
 
     /// "Downloading Whisper large-v3-turbo · 42%" while any local model is
     /// downloading, else nil. Whole percents, so the menu rebuilds at most

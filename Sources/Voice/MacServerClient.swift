@@ -170,28 +170,42 @@ enum MacServerPairing {
             throw Failure(message: "Pairing isn't open on that Mac. On it, press Pair a new Mac to get a fresh code.")
         case 404, 405, 422:
             throw Failure(message: "That server doesn't support pairing codes (it may be the Terminal server). Use Advanced: address and token.")
+        case 500:
+            throw Failure(message: "That Mac couldn't save the pairing. On it, press Pair a new Mac (or Restart sharing) and try again.")
         default:
             throw Failure(message: "Pairing failed (HTTP \(status)).")
         }
     }
 
-    /// Saves a successful pairing so dictation uses that server.
+    static let keychainSaveFailed = Failure(message:
+        "Murmur couldn't save the pairing key in your Keychain, so it didn't switch to that Mac. Press Pair a new Mac on it and try again. If it keeps happening, restart this Mac.")
+
+    /// Saves a successful pairing so dictation uses that server. Throws, and
+    /// changes nothing else, unless the key is in the Keychain and reads back.
     static func save(_ result: PairingResult, address: String, defaults: UserDefaults = VoiceDefaults.shared,
-                     keychain: KeychainStore = KeychainStore()) {
-        keychain.setKey(result.token, for: SelfHostedConnection.tokenAccount)
+                     keychain: KeychainStore = KeychainStore()) throws {
+        guard keychain.setKey(result.token, for: SelfHostedConnection.tokenAccount),
+              (try? keychain.readKey(for: SelfHostedConnection.tokenAccount)) == result.token else {
+            throw keychainSaveFailed
+        }
         defaults.set(address, forKey: SelfHostedConnection.addressKey)
         defaults.set(result.serverID, forKey: MacShare.pairedServerIDKey)
         defaults.set(result.name, forKey: MacShare.pairedServerNameKey)
+        defaults.set(true, forKey: SelfHostedConnection.pairedKey)
         defaults.set(true, forKey: SelfHostedConnection.useKey)
     }
 
-    /// Forgets the server on this Mac (it stays shared for others).
+    /// Forgets the server on this Mac (it stays shared for others). Server
+    /// mode turns off first, so a key that fails to delete is never used.
     static func forget(defaults: UserDefaults = VoiceDefaults.shared, keychain: KeychainStore = KeychainStore()) {
-        keychain.deleteKey(for: SelfHostedConnection.tokenAccount)
-        for key in [SelfHostedConnection.addressKey, MacShare.pairedServerIDKey, MacShare.pairedServerNameKey] {
+        defaults.set(false, forKey: SelfHostedConnection.useKey)
+        if !keychain.deleteKey(for: SelfHostedConnection.tokenAccount) {
+            vlog("self-hosted: pairing key delete failed; server mode is off")
+        }
+        for key in [SelfHostedConnection.addressKey, MacShare.pairedServerIDKey, MacShare.pairedServerNameKey,
+                    SelfHostedConnection.pairedKey] {
             defaults.removeObject(forKey: key)
         }
-        defaults.set(false, forKey: SelfHostedConnection.useKey)
     }
 }
 
@@ -207,6 +221,7 @@ struct DiagnosisStep: Identifiable, Equatable {
 enum ServerDiagnosis {
     static let titles = [
         "Server address saved",
+        "Pairing key on this Mac",
         "Server answers",
         "This Mac is paired",
         "Model ready on the server",
@@ -253,47 +268,55 @@ enum ServerDiagnosis {
         }
         set(0, .passed(config.baseURL.host ?? ""))
 
-        // 1. Reachable
-        set(1, .running)
+        // 1. Re-pair needed: paired, but the key that encrypts everything
+        // can't be read. Nothing is sent until this Mac pairs again.
+        if config.needsRepair {
+            set(1, .failed(.repairNeeded(serverName))); return
+        }
+        set(1, .passed(config.pairedWithApp ? "saved" : (config.token.isEmpty ? "not used" : "token saved")))
+
+        // 2. Reachable
+        set(2, .running)
         var health = URLRequest(url: config.baseURL.appendingPathComponent("health"))
         health.timeoutInterval = 6
         let started = Date()
         do {
             let (_, resp) = try await session.data(for: health)
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
-                set(1, .failed(.failed(serverName, status: (resp as? HTTPURLResponse)?.statusCode ?? -1))); return
+                set(2, .failed(.failed(serverName, status: (resp as? HTTPURLResponse)?.statusCode ?? -1))); return
             }
-            set(1, .passed("\(Int(Date().timeIntervalSince(started) * 1000)) ms"))
+            set(2, .passed("\(Int(Date().timeIntervalSince(started) * 1000)) ms"))
         } catch {
             if Task.isCancelled { return }
-            set(1, .failed(.unreachable(serverName))); return
+            set(2, .failed(.unreachable(serverName))); return
         }
 
-        // 2. Paired (and 3. model)
+        // 3. Paired (and 4. model)
         if Task.isCancelled { return }
-        set(2, .running)
+        set(3, .running)
         var modelReady = true
         do {
             let info = try await SelfHostedTranscriptionService(config: config, session: session).check()
             modelReady = info["model_ready"] as? Bool ?? true  // the Terminal server always has its model
-            set(2, .passed(""))
+            set(3, .passed(""))
         } catch let error as SelfHostedError {
-            if error.unreachable { set(2, .failed(.unreachable(serverName))) }
-            else if error.status == 401 { set(2, .failed(.notPaired(serverName))) }
-            else { set(2, .failed(.failed(serverName, status: error.status ?? -1))) }
+            if error.needsRepair { set(3, .failed(.repairNeeded(serverName))) }
+            else if error.unreachable { set(3, .failed(.unreachable(serverName))) }
+            else if error.status == 401 { set(3, .failed(.notPaired(serverName))) }
+            else { set(3, .failed(.failed(serverName, status: error.status ?? -1))) }
             return
         } catch {
-            set(2, .failed(.unreachable(serverName))); return
+            set(3, .failed(.unreachable(serverName))); return
         }
 
         if Task.isCancelled { return }
-        set(3, .running)
-        guard modelReady else { set(3, .failed(.modelMissing(serverName))); return }
-        set(3, .passed(""))
-
-        // 4. End to end with half a second of silence.
-        if Task.isCancelled { return }
         set(4, .running)
+        guard modelReady else { set(4, .failed(.modelMissing(serverName))); return }
+        set(4, .passed(""))
+
+        // 5. End to end with half a second of silence.
+        if Task.isCancelled { return }
+        set(5, .running)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("murmur-check-\(UUID().uuidString).wav")
         defer { try? FileManager.default.removeItem(at: file) }
         do {
@@ -301,13 +324,13 @@ enum ServerDiagnosis {
             let t0 = Date()
             _ = try await SelfHostedTranscriptionService(config: config, session: session)
                 .transcribe(audioURL: file, language: "en")
-            set(4, .passed(String(format: "%.1f s", Date().timeIntervalSince(t0))))
+            set(5, .passed(String(format: "%.1f s", Date().timeIntervalSince(t0))))
         } catch let error as SelfHostedError {
-            set(4, .failed(ServerProblem(title: "\(serverName) couldn't transcribe the test.",
+            set(5, .failed(ServerProblem(title: "\(serverName) couldn't transcribe the test.",
                                          detail: sentence(error.message),
                                          fixes: [.useThisMac])))
         } catch {
-            set(4, .failed(.unreachable(serverName)))
+            set(5, .failed(.unreachable(serverName)))
         }
     }
 }

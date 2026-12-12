@@ -241,13 +241,14 @@ final class MacServerPairingTests: XCTestCase {
         }
     }
 
-    func testSaveAndForget() {
+    func testSaveAndForget() throws {
         let d = UserDefaults(suiteName: "MacServerPairingTests.\(UUID().uuidString)")!
         let k = KeychainStore(service: "com.matt.voice-dictation.tests.\(UUID().uuidString)")
-        MacServerPairing.save(PairingResult(token: "tok", serverID: "sid", name: "Mini"), address: "http://m.local:8790",
-                              defaults: d, keychain: k)
+        let tok = MacShareCrypto.token(deviceID: UUID().uuidString, key: SymmetricKey(size: .bits256))
+        try MacServerPairing.save(PairingResult(token: tok, serverID: "sid", name: "Mini"), address: "http://m.local:8790",
+                                  defaults: d, keychain: k)
         let c = SelfHostedConnection.current(defaults: d, readToken: { k.key(for: $0) })
-        XCTAssertEqual(c?.token, "tok")
+        XCTAssertEqual(c?.token, tok)
         XCTAssertEqual(d.string(forKey: MacShare.pairedServerIDKey), "sid")
         MacServerPairing.forget(defaults: d, keychain: k)
         XCTAssertNil(SelfHostedConnection.current(defaults: d, readToken: { k.key(for: $0) }))

@@ -9,9 +9,17 @@ import Foundation
 struct SelfHostedConfig: Equatable {
     var baseURL: URL
     var token: String
+    /// Paired with a Murmur app ("Share this Mac"). Stored apart from the
+    /// token: if the pairing key is missing or unreadable, requests must fail
+    /// closed instead of going out as a plain, unauthenticated Terminal-server
+    /// request.
+    var pairedWithApp = false
+
+    /// Paired, but the key that encrypts every request isn't usable.
+    var needsRepair: Bool { pairedWithApp && MacShareCrypto.parseToken(token) == nil }
 
     /// Accepts "mini.local:8790", "http://host:8790/" and similar; defaults to http.
-    static func parse(address: String, token: String) -> SelfHostedConfig? {
+    static func parse(address: String, token: String, pairedWithApp: Bool = false) -> SelfHostedConfig? {
         var s = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
         if !s.contains("://") { s = "http://" + s }
@@ -19,7 +27,11 @@ struct SelfHostedConfig: Equatable {
         guard let url = URL(string: s), let host = url.host, !host.isEmpty,
               url.user == nil, url.password == nil,   // never keep credentials in the stored address
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
-        return SelfHostedConfig(baseURL: url, token: token.trimmingCharacters(in: .whitespacesAndNewlines))
+        let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A pairing token is only ever written by pairing; treat it as paired
+        // even if the separate flag was lost.
+        let paired = pairedWithApp || MacShareCrypto.parseToken(token) != nil
+        return SelfHostedConfig(baseURL: url, token: token, pairedWithApp: paired)
     }
 }
 
@@ -28,7 +40,15 @@ struct SelfHostedError: LocalizedError {
     /// HTTP status when the server answered; nil when it couldn't be reached.
     var status: Int? = nil
     var unreachable = false
+    /// Paired, but this Mac can't read its pairing key: nothing was sent.
+    var needsRepair = false
     var errorDescription: String? { "Murmur server: \(message)" }
+}
+
+extension SelfHostedError {
+    static let repairNeeded = SelfHostedError(
+        message: "this Mac can't read its pairing key, so nothing was sent. Open Settings → My Mac Server and press Pair again",
+        status: 401, needsRepair: true)
 }
 
 final class SelfHostedTranscriptionService {
@@ -51,6 +71,9 @@ final class SelfHostedTranscriptionService {
         req.timeoutInterval = timeout
         let fullPath = "/" + path
         var time = ""
+        // Fail closed: a paired connection never falls through to the plain
+        // branch below, whatever happened to the key.
+        if config.pairedWithApp && sealed == nil { throw SelfHostedError.repairNeeded }
         if let sealed {
             req.httpMethod = "POST"
             let signed = try MacShareCrypto.sealedRequest(method: "POST", path: fullPath, deviceID: sealed.deviceID,
@@ -177,7 +200,8 @@ final class SelfHostedEngine: ASREngine {
             // Carries when this request began so the HUD can tell which take it belongs to.
             NotificationCenter.default.post(
                 name: .murmurServerFellBack, object: nil,
-                userInfo: [Notification.fellBackRequestStartedKey: requestStarted])
+                userInfo: [Notification.fellBackRequestStartedKey: requestStarted,
+                           Notification.fellBackNeedsRepairKey: (error as? SelfHostedError)?.needsRepair == true])
             do {
                 let local = fallback()
                 let text = try await local.transcribe(audioURL: audioURL)
@@ -195,6 +219,8 @@ final class SelfHostedEngine: ASREngine {
 extension Notification {
     /// `systemUptime` at which the failed server request began.
     static let fellBackRequestStartedKey = "requestStarted"
+    /// True when nothing was sent because this Mac must pair again.
+    static let fellBackNeedsRepairKey = "needsRepair"
 }
 
 extension Notification.Name {
@@ -216,10 +242,31 @@ enum SelfHostedConnection {
     static let useKey = "voice.settings.useSelfHostedServer"
     static let addressKey = "voice.settings.selfHostedAddress"
     static let tokenAccount = "selfHostedServer"
+    /// Set when a pairing with a Murmur app is saved; cleared by Unpair and by
+    /// saving an Advanced address + token.
+    static let pairedKey = "voice.settings.selfHostedPaired"
 
-    static func current(defaults: UserDefaults, readToken: (String) -> String?) -> SelfHostedConfig? {
+    /// Paired with a Murmur app. Builds from before the flag existed only
+    /// recorded the paired server's id, which means the same thing.
+    static func isPaired(_ defaults: UserDefaults) -> Bool {
+        defaults.bool(forKey: pairedKey) || defaults.string(forKey: MacShare.pairedServerIDKey) != nil
+    }
+
+    /// The saved connection, or nil when server mode is off. When paired and
+    /// the key can't be read, the config comes back with `needsRepair` set so
+    /// dictation refuses to send (and falls back locally if allowed) and
+    /// Check connection shows "Re-pair needed".
+    static func current(defaults: UserDefaults, readToken: (String) throws -> String?) -> SelfHostedConfig? {
         guard defaults.bool(forKey: useKey),
               let address = defaults.string(forKey: addressKey) else { return nil }
-        return SelfHostedConfig.parse(address: address, token: readToken(tokenAccount) ?? "")
+        let paired = isPaired(defaults)
+        var token: String
+        do { token = try readToken(tokenAccount) ?? "" } catch {
+            vlog("self-hosted: pairing key unreadable (\(error))")
+            token = ""
+        }
+        // Paired: only a well-formed pairing token is ever used.
+        if paired, MacShareCrypto.parseToken(token.trimmingCharacters(in: .whitespacesAndNewlines)) == nil { token = "" }
+        return SelfHostedConfig.parse(address: address, token: token, pairedWithApp: paired)
     }
 }
