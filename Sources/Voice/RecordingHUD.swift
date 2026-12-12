@@ -17,7 +17,7 @@ import SwiftUI
 ///   .clipboardFlash — brief clipboard icon when text landed on clipboard
 ///   .microphoneNoAudio — nonblocking in-hold hint; recording continues
 ///   provider notice — overlay (not a state): amber two-line "ElevenLabs:
-///                 payment needed / Using on-device" over listening and
+///                 payment needed / Using this Mac for now" over listening and
 ///                 processing while a cloud provider is refusing (plan 034)
 ///   .error      — red-tinted pill with a short failure message; auto-hides
 ///                 after 3s (see `showError(_:)`)

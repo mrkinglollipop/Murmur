@@ -32,7 +32,9 @@ struct ServerConnectionView: View {
             if mode == .share && showsSharing {
                 ShareThisMacView(settingsStore: settingsStore)
             } else {
-                UseAnotherMacView(settingsStore: settingsStore, onEnabledChange: onEnabledChange)
+                // Settings only: onboarding applies one engine itself.
+                UseAnotherMacView(settingsStore: settingsStore, dimsUnderCloud: showsSharing,
+                                  onEnabledChange: onEnabledChange)
             }
             Button("How it works and FAQ") { showGuide = true }
                 .buttonStyle(.link)
@@ -46,6 +48,9 @@ struct ServerConnectionView: View {
 
 private struct UseAnotherMacView: View {
     @ObservedObject var settingsStore: SettingsStore
+    /// Dim the card and say so while the Cloud engine is on (option B):
+    /// Cloud wins (`EngineRouteStore`), so the server isn't used.
+    var dimsUnderCloud = false
     var onEnabledChange: ((Bool) -> Void)?
 
     private struct Target: Equatable { var name: String; var address: String }
@@ -105,13 +110,33 @@ private struct UseAnotherMacView: View {
 
     // Connected
 
+    /// Cloud is the engine, so this server isn't used whatever its switch says.
+    private var underCloud: Bool { dimsUnderCloud && settingsStore.useCloudEngine }
+
     private var connectedCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Circle().fill(enabled ? Theme.successGreen : Theme.textSecondary).frame(width: 7, height: 7)
-                Text(enabled ? "Dictating with \(displayName)" : "\(displayName) is paired but turned off")
-                    .font(Theme.body(12.5, weight: .semibold))
-                    .foregroundColor(Theme.textPrimary)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Circle().fill(enabled && !underCloud ? Theme.successGreen : Theme.textSecondary).frame(width: 7, height: 7)
+                    Text(ServerCardCopy.headline(name: displayName, enabled: enabled, underCloud: underCloud))
+                        .font(Theme.body(12.5, weight: .semibold))
+                        .foregroundColor(Theme.textPrimary)
+                }
+                Toggle("Use it for dictation", isOn: $enabled)
+                    .toggleStyle(.switch).font(Theme.body(12)).foregroundColor(Theme.textPrimary)
+                Toggle("If it can't be reached, use this Mac", isOn: $fallback)
+                    .toggleStyle(.switch).font(Theme.body(12)).foregroundColor(Theme.textPrimary)
+            }
+            .disabled(underCloud)
+            .opacity(underCloud ? 0.55 : 1)
+            if underCloud {
+                Text(ServerCardCopy.cloudNote(name: displayName))
+                    .font(Theme.body(10.5)).foregroundColor(Theme.amberText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).fill(Theme.amberBg))
+                    .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).stroke(Theme.amberBorder, lineWidth: 0.5))
             }
             if config?.needsRepair == true {
                 VStack(alignment: .leading, spacing: 4) {
@@ -124,10 +149,6 @@ private struct UseAnotherMacView: View {
                 .padding(8)
                 .background(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).fill(Theme.amberBg))
             }
-            Toggle("Use it for dictation", isOn: $enabled)
-                .toggleStyle(.switch).font(Theme.body(12)).foregroundColor(Theme.textPrimary)
-            Toggle("If it can't be reached, use this Mac", isOn: $fallback)
-                .toggleStyle(.switch).font(Theme.body(12)).foregroundColor(Theme.textPrimary)
             HStack(spacing: 10) {
                 Button("Check connection") { runDiagnosis() }
                     .disabled(steps.contains { $0.state == .running })
@@ -309,6 +330,8 @@ private struct UseAnotherMacView: View {
                 saveError = nil
                 serverName = result.name
                 enabled = true
+                // Pairing switched the engine to Local (MacServerPairing.save).
+                if settingsStore.useCloudEngine { settingsStore.useCloudEngine = false }
                 choosingNew = false
                 self.target = nil
                 code = ""
@@ -528,5 +551,17 @@ private struct ShareThisMacView: View {
 
     static func spaced(_ code: String) -> String {
         code.count == 6 ? "\(code.prefix(3)) \(code.suffix(3))" : code
+    }
+}
+
+/// Server card wording (option B), pure so it is testable.
+enum ServerCardCopy {
+    static func headline(name: String, enabled: Bool, underCloud: Bool) -> String {
+        guard enabled else { return "\(name) is paired but turned off" }
+        return underCloud ? "\(name) is paired" : "Dictating with \(name)"
+    }
+
+    static func cloudNote(name: String) -> String {
+        "Cloud is on, so \(name) isn't used. Switch the engine to Local to dictate with it."
     }
 }

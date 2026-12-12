@@ -255,7 +255,10 @@ enum MacServerPairing {
         defaults.set(result.serverID, forKey: MacShare.pairedServerIDKey)
         defaults.set(result.name, forKey: MacShare.pairedServerNameKey)
         defaults.set(true, forKey: SelfHostedConnection.pairedKey)
+        // Pairing is choosing that Mac: turn the server on and the engine
+        // to Local, or Cloud would keep outranking it.
         defaults.set(true, forKey: SelfHostedConnection.useKey)
+        defaults.set(false, forKey: EngineRouteStore.legacyCloudKey)
     }
 
     /// Forgets the server on this Mac (it stays shared for others). Server

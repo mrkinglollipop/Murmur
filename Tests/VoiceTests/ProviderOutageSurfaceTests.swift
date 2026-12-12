@@ -29,15 +29,15 @@ final class ProviderOutageSurfaceTests: XCTestCase {
         hud.setProviderNotice(notice())
         hud.show()
         view.layoutSubtreeIfNeeded()
-        XCTAssertEqual(label.stringValue, "ElevenLabs: payment needed\nUsing on-device · may be slower")
+        XCTAssertEqual(label.stringValue, "ElevenLabs: payment needed\nUsing this Mac for now · may be slower")
         XCTAssertFalse(label.isHidden)
         XCTAssertEqual(hud.currentState, .listening, "Notice is an overlay, never a blocking state")
-        XCTAssertEqual(label.accessibilityLabel(), "ElevenLabs: payment needed. Using on-device · may be slower")
+        XCTAssertEqual(label.accessibilityLabel(), "ElevenLabs: payment needed. Using this Mac for now · may be slower")
 
         hud.setProcessing()
         view.layoutSubtreeIfNeeded()
         XCTAssertTrue(hud.isProcessing, "Processing semantics are unchanged")
-        XCTAssertEqual(label.stringValue, "ElevenLabs: payment needed\nUsing on-device · may be slower")
+        XCTAssertEqual(label.stringValue, "ElevenLabs: payment needed\nUsing this Mac for now · may be slower")
     }
 
     func testHUDNoticeClearsBackToNormalLabels() throws {
@@ -48,7 +48,7 @@ final class ProviderOutageSurfaceTests: XCTestCase {
 
         hud.show()
         hud.setProviderNotice(notice(.auth))
-        XCTAssertEqual(label.stringValue, "ElevenLabs: key rejected\nUsing on-device · may be slower")
+        XCTAssertEqual(label.stringValue, "ElevenLabs: key rejected\nUsing this Mac for now · may be slower")
         hud.setProviderNotice(nil)
         XCTAssertTrue(label.isHidden)
         XCTAssertEqual(label.stringValue, "")
@@ -56,7 +56,7 @@ final class ProviderOutageSurfaceTests: XCTestCase {
         hud.setProcessing()
         XCTAssertEqual(label.stringValue, "Transcribing…")
         hud.setProviderNotice(notice(.rateLimited, provider: .xai))
-        XCTAssertEqual(label.stringValue, "xAI: rate limited\nUsing on-device · may be slower")
+        XCTAssertEqual(label.stringValue, "xAI: rate limited\nUsing this Mac for now · may be slower")
         hud.setProviderNotice(nil)
         XCTAssertEqual(label.stringValue, "Transcribing…")
     }

@@ -229,6 +229,18 @@ final class PairedConnectionFailClosedTests: XCTestCase {
         XCTAssertNil(SelfHostedConnection.current(defaults: d, readToken: { try fake.store.readKey(for: $0) }))
     }
 
+    /// Audit batch 2 (H3): pairing while Cloud was on used to leave Cloud
+    /// outranking the new server. Pairing now switches the engine to Local.
+    func testPairingUnderCloudRoutesToTheServer() throws {
+        let d = suite()
+        d.set(true, forKey: EngineRouteStore.legacyCloudKey)
+        let fake = FakeKeychain()
+        let result = PairingResult(token: pairingToken, serverID: "sid", name: "Mini")
+        try MacServerPairing.save(result, address: "http://m.local:8790", defaults: d, keychain: fake.store)
+        XCTAssertEqual(EngineRouteStore.route(d), .myMac)
+        XCTAssertNotNil(SelfHostedConnection.current(defaults: d, readToken: { try fake.store.readKey(for: $0) }))
+    }
+
     func testDeleteKeyReportsFailure() {
         let fake = FakeKeychain()
         XCTAssertTrue(fake.store.deleteKey(for: "absent"))
