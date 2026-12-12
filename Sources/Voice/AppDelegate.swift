@@ -52,6 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     /// Set when a dictation fell back from the Mac server to this Mac;
     /// cleared when the server answers again.
     private var serverFallbackMenuTitle: String?
+    /// "Engine: My Mac server (Mac mini)": where the next dictation goes.
+    private var engineMenuTitle: String?
+    private var engineRouteObserver: NSObjectProtocol?
     /// "Sharing this Mac · 1 paired" and, while pairing is open, the code.
     private var shareMenuTitles: [String] = []
     private var shareMenuCancellable: AnyCancellable?
@@ -624,7 +627,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             outage: outageNotice,
             downloadTitle: modelDownloadMenuTitle,
             serverFallbackTitle: serverFallbackMenuTitle,
-            shareTitles: shareMenuTitles
+            shareTitles: shareMenuTitles,
+            engineTitle: engineMenuTitle
         )
     }
 
@@ -686,7 +690,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         outage: ProviderNotice? = nil,
         downloadTitle: String? = nil,
         serverFallbackTitle: String? = nil,
-        shareTitles: [String] = []
+        shareTitles: [String] = [],
+        engineTitle: String? = nil
     ) -> NSMenu {
         let menu = NSMenu()
         if let outage, let title = outage.menuTitle {
@@ -699,6 +704,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             menu.addItem(.separator())
         }
         menu.addItem(withTitle: versionTitle, action: nil, keyEquivalent: "").isEnabled = false
+        if let engineTitle {
+            menu.addItem(withTitle: engineTitle, action: nil, keyEquivalent: "").isEnabled = false
+        }
         if let downloadTitle {
             menu.addItem(withTitle: downloadTitle, action: nil, keyEquivalent: "").isEnabled = false
         }
@@ -788,8 +796,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         }
         settingsStore.onCloudSettingsApplied = { [weak self] in
             self?.refreshProviderNotice()
+            self?.refreshEngineMenuLine()
+        }
+        engineRouteObserver = NotificationCenter.default.addObserver(
+            forName: .murmurEngineRouteChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshEngineMenuLine() }
         }
         refreshProviderNotice()
+        refreshEngineMenuLine()
+    }
+
+    /// Re-reads where the next dictation goes for the menu-bar line.
+    func refreshEngineMenuLine() {
+        let title = settingsStore.engineRouteStatus().menuLine
+        guard title != engineMenuTitle else { return }
+        engineMenuTitle = title
+        rebuildStatusMenu()
     }
 
     /// Re-derives the HUD notice, menu item and badge from the selected

@@ -1234,7 +1234,7 @@ struct SettingsView: View {
         )
     }
 
-    /// Amber "Rejected 8:43 PM: payment needed. Dictation is using on-device."
+    /// Amber "Rejected 8:43 PM: payment needed. Dictation is using this Mac."
     /// line with Check now and Open billing (plan 034). Replaces "Key saved"
     /// until a request succeeds.
     @ViewBuilder
@@ -1243,7 +1243,7 @@ struct SettingsView: View {
             Text(notice.settingsLine())
                 .font(Theme.body(10))
                 .foregroundColor(Theme.amberText)
-                .accessibilityLabel("\(provider.displayName) rejected requests. \(notice.reason). Dictation is using on-device.")
+                .accessibilityLabel("\(provider.displayName) rejected requests. \(notice.reason). \(notice.settingsOutcome)")
             HStack(spacing: 10) {
                 Button(isCheckingProvider ? "Checking…" : "Check now") {
                     isCheckingProvider = true

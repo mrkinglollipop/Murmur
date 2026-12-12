@@ -224,7 +224,28 @@ final class SettingsStore: ObservableObject {
         didSet {
             defaults.set(useCloudEngine, forKey: Keys.useCloudEngine)
             applyCloudSettings()
+            // The server is used only while the engine is Local
+            // (`EngineRouteStore`), so its config follows this switch.
+            applySelfHostedSettings()
         }
+    }
+
+    /// Where the next dictation goes. Derived from the Local/Cloud switch
+    /// and the server card's switch in one place (`EngineRouteStore`).
+    var engineRoute: EngineRoute { EngineRouteStore.route(defaults) }
+
+    /// What the menu bar (and Diagnose) say about `engineRoute`.
+    func engineRouteStatus() -> EngineRouteStatus {
+        let saved = SelfHostedConnection.saved(defaults: defaults, readToken: readSecret)
+        let name = saved.map { defaults.string(forKey: MacShare.pairedServerNameKey) ?? $0.baseURL.host ?? "your server Mac" }
+        return EngineRouteStatus.make(.init(
+            route: engineRoute,
+            localModelName: selectedLocalModel.displayName,
+            serverName: name,
+            serverNeedsRepair: saved?.needsRepair == true,
+            serverFallbackToLocal: SelfHostedConnection.fallbackEnabled(defaults),
+            cloudProviderName: selectedCloudModel.provider.shortName,
+            cloudKeyPresent: hasAPIKey(for: selectedCloudModel.provider)))
     }
 
     /// Master on/off for the AI cleanup pass (grammar/punctuation/filler-word
@@ -1023,6 +1044,7 @@ final class SettingsStore: ObservableObject {
             SelfHostedConnection.current(defaults: defaults, readToken: readSecret)
         }
         asrEngineSelector?.selfHostedFallbackToLocal = SelfHostedConnection.fallbackEnabled(defaults)
+        NotificationCenter.default.post(name: .murmurEngineRouteChanged, object: nil)
     }
 
     /// Reads the pairing key with the throwing reader, so an unreadable key
@@ -1193,22 +1215,24 @@ final class SettingsStore: ObservableObject {
         guard keychain.setKey(value, for: provider.keychainAccount) else { return false }
         // A fresh key earns a fresh try: forget any refusal recorded for the old one.
         providerHealth.keySaved(for: provider)
+        // Refresh presence first: applyCloudSettings rebuilds the menu's engine
+        // line, which reads this cache.
+        refreshKeyPresence()
         applyCloudSettings()
         if provider == .xai {
             applyCleanupSettings()
         }
-        refreshKeyPresence()
         return true
     }
 
     /// Removes the stored API key for `provider`.
     func removeAPIKey(for provider: CloudProvider) {
         keychain.deleteKey(for: provider.keychainAccount)
+        refreshKeyPresence()
         applyCloudSettings()
         if provider == .xai {
             applyCleanupSettings()
         }
-        refreshKeyPresence()
     }
 
     // MARK: - Provider health (plan 034)

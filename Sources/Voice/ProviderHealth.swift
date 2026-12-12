@@ -65,6 +65,10 @@ struct ProviderNotice: Equatable {
     let provider: CloudProvider
     let kind: CloudFailureKind
     let lastRejection: Date
+    /// The next batch request still goes to this provider (a provisional
+    /// refusal, or the retry window has passed). The HUD must then say the
+    /// audio goes to the provider, not that it stays on this Mac.
+    var retrying = false
 
     var reason: String {
         switch kind {
@@ -77,8 +81,12 @@ struct ProviderNotice: Equatable {
 
     /// HUD first line, e.g. "ElevenLabs: payment needed".
     var title: String { "\(provider.shortName): \(reason)" }
-    /// HUD second line.
-    var subtitle: String { "Using on-device · may be slower" }
+    /// HUD second line. Under the Cloud engine the fallback is always this
+    /// Mac (`EngineRouteStore`: the server is used only on Local).
+    var subtitle: String {
+        retrying ? "Trying \(provider.shortName) again · audio goes to \(provider.shortName)"
+            : "Using this Mac for now · may be slower"
+    }
     var hudAccessibilityLabel: String { "\(title). \(subtitle)" }
 
     /// Menu-bar item text; `nil` for rate limiting (a 60 s pause, not an outage).
@@ -93,9 +101,14 @@ struct ProviderNotice: Equatable {
     /// Where the user goes to fix it.
     var remedyURL: URL { kind == .billing ? provider.billingURL : provider.signupURL }
 
-    /// Settings line, e.g. "Rejected 8:43 PM: payment needed. Dictation is using on-device."
+    /// Settings line, e.g. "Rejected 8:43 PM: payment needed. Dictation is using this Mac."
     func settingsLine(timeFormatter: (Date) -> String = ProviderNotice.shortTime) -> String {
-        "Rejected \(timeFormatter(lastRejection)): \(reason). Dictation is using on-device."
+        "Rejected \(timeFormatter(lastRejection)): \(reason). " + settingsOutcome
+    }
+
+    /// Where dictation goes meanwhile, for Settings copy and accessibility.
+    var settingsOutcome: String {
+        retrying ? "Murmur is trying \(provider.shortName) again." : "Dictation is using this Mac."
     }
 
     static func shortTime(_ date: Date) -> String {
@@ -167,6 +180,11 @@ final class ProviderHealthStore {
     private func allows(_ provider: CloudProvider, batch: Bool) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let record = records[provider] else { return true }
+        return allowsLocked(record, batch: batch)
+    }
+
+    /// Caller holds `lock`.
+    private func allowsLocked(_ record: Record, batch: Bool) -> Bool {
         let current = now()
         switch record.state {
         case .ok:
@@ -188,7 +206,8 @@ final class ProviderHealthStore {
         case .ok:
             return nil
         case .refusing(let kind, _, _):
-            return ProviderNotice(provider: provider, kind: kind, lastRejection: record.lastRejection ?? now())
+            return ProviderNotice(provider: provider, kind: kind, lastRejection: record.lastRejection ?? now(),
+                                  retrying: allowsLocked(record, batch: true))
         case .rateLimited(let until):
             guard now() < until else { return nil }
             return ProviderNotice(provider: provider, kind: .rateLimited, lastRejection: record.lastRejection ?? now())

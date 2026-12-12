@@ -263,7 +263,7 @@ struct OnboardingView: View {
     private func cardSubtitle(_ kind: OnboardingEngineKind) -> String {
         switch kind {
         case .local:  return "Private and offline. The model downloads once and runs on this Mac."
-        case .server: return "Use a Mac you set up with Murmur Server. Paste the address and token it printed."
+        case .server: return "Use another Mac that shares Murmur. Pick it and type the 6-digit code it shows."
         case .cloud:  return "Bring your own API key. Audio is sent to the provider you pick."
         }
     }
@@ -663,14 +663,19 @@ struct OnboardingView: View {
         HStack(spacing: 10) {
             if step == .engine {
                 Button("Skip") {
-                    // Skip keeps the engine the card selected, not whatever
-                    // the server toggle was last left on.
-                    if engineKind != .server { turnOffServer() }
+                    applySkipChoice()
                     completeOnboarding()
                 }
                     .buttonStyle(.plain)
                     .font(Theme.body(11))
                     .foregroundColor(Theme.textSecondary)
+                    .accessibilityLabel("Skip, \(OnboardingEngineValidation.skipCaption(skipKind))")
+                Text(OnboardingEngineValidation.skipCaption(skipKind))
+                    .font(Theme.body(10.5))
+                    .foregroundColor(Theme.textSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .accessibilityHidden(true)
             } else {
                 Button("Back") {
                     if let previous = step.previous { step = previous }
@@ -775,6 +780,33 @@ struct OnboardingView: View {
             if SelfHostedConnection.fallbackEnabled(VoiceDefaults.shared) {
                 settingsStore.selectedLocalModel = localModel
             }
+            settingsStore.applySelfHostedSettings()
+        }
+    }
+
+    /// The engine Skip saves (see `OnboardingEngineValidation.skipKind`).
+    private var skipKind: OnboardingEngineKind {
+        OnboardingEngineValidation.skipKind(
+            selected: engineKind,
+            cloudKeyPresent: settingsStore.hasAPIKey(for: cloudProvider),
+            serverEnabled: serverEnabled)
+    }
+
+    /// Skip saves the highlighted card when it works as is, else On this
+    /// Mac, so an older Cloud choice can't survive "On this Mac" being
+    /// highlighted. Unlike Continue it never picks a model, so nothing
+    /// starts downloading.
+    private func applySkipChoice() {
+        switch skipKind {
+        case .local:
+            turnOffServer()
+            settingsStore.useCloudEngine = false
+        case .cloud:
+            turnOffServer()
+            settingsStore.selectedCloudModel = cloudModel
+            settingsStore.useCloudEngine = true
+        case .server:
+            settingsStore.useCloudEngine = false
             settingsStore.applySelfHostedSettings()
         }
     }

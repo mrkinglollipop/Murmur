@@ -165,7 +165,7 @@ final class SelfHostedTranscriptionService {
 // MARK: - Engine
 
 /// ASR engine backed by the user's Murmur server. Used instead of the local
-/// engine while server mode is on (cloud mode, when selected, still wins).
+/// engine while the engine route is My Mac server.
 final class SelfHostedEngine: ASREngine {
     /// Becomes the local engine's id if a dictation fell back, so history is accurate.
     private(set) var id = "server:cohere"
@@ -231,6 +231,9 @@ extension Notification.Name {
     static let murmurServerAnswered = Notification.Name("MurmurServerAnswered")
     /// Posted when the user edits the server settings (clears the menu line).
     static let murmurServerSettingsChanged = Notification.Name("MurmurServerSettingsChanged")
+    /// Posted when the Local/Cloud switch or the server switch changes where
+    /// dictation goes (refreshes the menu-bar engine line).
+    static let murmurEngineRouteChanged = Notification.Name("MurmurEngineRouteChanged")
 }
 
 enum SelfHostedConnection {
@@ -252,13 +255,20 @@ enum SelfHostedConnection {
         defaults.bool(forKey: pairedKey) || defaults.string(forKey: MacShare.pairedServerIDKey) != nil
     }
 
-    /// The saved connection, or nil when server mode is off. When paired and
-    /// the key can't be read, the config comes back with `needsRepair` set so
-    /// dictation refuses to send (and falls back locally if allowed) and
-    /// Check connection shows "Re-pair needed".
+    /// The saved connection, or nil unless the engine route is My Mac server.
+    /// When paired and the key can't be read, the config comes back with
+    /// `needsRepair` set so dictation refuses to send (and falls back locally
+    /// if allowed) and Check connection shows "Re-pair needed".
     static func current(defaults: UserDefaults, readToken: (String) throws -> String?) -> SelfHostedConfig? {
-        guard defaults.bool(forKey: useKey),
-              let address = defaults.string(forKey: addressKey) else { return nil }
+        guard EngineRouteStore.route(defaults) == .myMac else { return nil }
+        return saved(defaults: defaults, readToken: readToken)
+    }
+
+    /// The saved server whatever the engine route, for status text ("Mac mini
+    /// is paired, not in use"). Never use this to send audio: `current` is the
+    /// route-checked read.
+    static func saved(defaults: UserDefaults, readToken: (String) throws -> String?) -> SelfHostedConfig? {
+        guard let address = defaults.string(forKey: addressKey) else { return nil }
         let paired = isPaired(defaults)
         var token: String
         do { token = try readToken(tokenAccount) ?? "" } catch {

@@ -186,6 +186,22 @@ enum OnboardingEngineValidation {
         }
     }
 
+    /// What Skip saves: the highlighted card when it works as is, else On
+    /// this Mac. Skip never starts a download, so local keeps whichever
+    /// model is already selected.
+    static func skipKind(selected: OnboardingEngineKind, cloudKeyPresent: Bool, serverEnabled: Bool) -> OnboardingEngineKind {
+        canContinue(kind: selected, cloudKeyPresent: cloudKeyPresent, serverEnabled: serverEnabled) ? selected : .local
+    }
+
+    /// Grey text beside Skip, naming the engine Skip will save.
+    static func skipCaption(_ kind: OnboardingEngineKind) -> String {
+        switch kind {
+        case .local:  return "uses On this Mac"
+        case .server: return "uses My Mac server"
+        case .cloud:  return "uses Cloud provider"
+        }
+    }
+
     static func primaryButtonTitle(kind: OnboardingEngineKind, status: OnboardingModelStatus) -> String {
         switch (kind, status) {
         case (.local, .notStarted), (.local, .failed):

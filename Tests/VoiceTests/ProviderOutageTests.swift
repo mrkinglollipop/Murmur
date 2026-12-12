@@ -204,10 +204,10 @@ final class ProviderOutageTests: XCTestCase {
         store.recordFailure(.elevenLabs, kind: .billing)
         let notice = store.notice(for: .elevenLabs)
         XCTAssertEqual(notice?.title, "ElevenLabs: payment needed")
-        XCTAssertEqual(notice?.subtitle, "Using on-device · may be slower")
+        XCTAssertEqual(notice?.subtitle, "Using this Mac for now · may be slower")
         XCTAssertEqual(notice?.menuTitle, "ElevenLabs: payment needed — Open billing…")
         XCTAssertEqual(notice?.settingsLine(timeFormatter: { _ in "8:43 PM" }),
-                       "Rejected 8:43 PM: payment needed. Dictation is using on-device.")
+                       "Rejected 8:43 PM: payment needed. Dictation is using this Mac.")
         store.recordFailure(.xai, kind: .rateLimited)
         XCTAssertEqual(store.notice(for: .xai)?.title, "xAI: rate limited")
         XCTAssertNil(store.notice(for: .xai)?.menuTitle)
