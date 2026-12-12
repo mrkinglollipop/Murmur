@@ -581,6 +581,32 @@ final class CohereEngineTests: XCTestCase {
         XCTAssertTrue(health.isVerified("/a"))
     }
 
+    func testRuntimesAreNotRetiredWhileAnInstallOrDownloadUsesOne() throws {
+        let health = CohereRuntime.RuntimeHealth()
+        var ran = false
+        health.beginUse()
+        XCTAssertNil(health.runIfQuiet { ran = true })
+        XCTAssertFalse(ran, "work must not run while something is using a runtime")
+        health.endUse()
+        XCTAssertNotNil(health.runIfQuiet { ran = true })
+        XCTAssertTrue(ran)
+        health.endUse()  // unbalanced end never goes negative
+        XCTAssertFalse(health.isBusy)
+    }
+
+    func testSweepMovesVictimsAsideAndKeepsTheActiveRuntime() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try makeRuntime(in: root, folder: "v1-aaaa", marker: "v1")
+        _ = try makeRuntime(in: root, folder: "v2-building", marker: nil)  // unfinished build of someone else
+        let keep = try makeRuntime(in: root, folder: "v2-cccc", marker: "v2")
+        CohereRuntime.sweepSuperseded(keeping: keep, in: root)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("runtime").path)
+        XCTAssertEqual(remaining, ["v2-cccc"])
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(".trash-") }
+        XCTAssertTrue(leftovers.isEmpty, "the trash folder is removed after the sweep")
+    }
+
     func testInstallModesSkipWorkOnlyWhenNothingNeedsDoing() {
         // In the test host nothing is installed, so every mode has work to do.
         XCTAssertTrue(CohereRuntime.needsInstall(.ifMissing))

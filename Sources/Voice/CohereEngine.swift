@@ -474,6 +474,10 @@ enum CohereRuntime {
     }
 
     fileprivate static func performInstall() async throws {
+        // While this runs, no sweep may retire a runtime (or this build).
+        health.beginUse()
+        var useEnded = false
+        defer { if !useEnded { health.endUse() } }
         let fm = FileManager.default
         try fm.createDirectory(
             at: runtimesDirectory,
@@ -572,8 +576,10 @@ enum CohereRuntime {
         // 5. The swap is done (the new runtime now sorts first). Retire the
         //    old ones, unless a dictation still has one open: the next launch
         //    sweeps them instead.
+        health.endUse()
+        useEnded = true
         if await CohereWorker.shared.shutdownIfIdle() {
-            sweepSuperseded(keeping: runtime)
+            sweepSupersededIfQuiet(keeping: runtime)
         }
     }
 
@@ -588,21 +594,46 @@ enum CohereRuntime {
     }
 
     /// Deletes every runtime except `keeping`: other `runtime/` builds and the
-    /// pre-`runtime/` layout. Never touches the model cache.
+    /// pre-`runtime/` layout. Never touches the model cache. The victims are
+    /// first renamed into a trash folder (instant), then deleted.
     static func sweepSuperseded(keeping: InstalledRuntime, in root: URL = rootDirectory) {
+        let trash = moveSupersededToTrash(keeping: keeping, in: root)
+        if let trash { try? FileManager.default.removeItem(at: trash) }
+    }
+
+    /// Same, but only while no install or download is using a runtime; the
+    /// check and the renames happen under one lock so nothing can start in
+    /// between. Skipped sweeps are retried at the next launch.
+    @discardableResult
+    static func sweepSupersededIfQuiet(keeping: InstalledRuntime, in root: URL = rootDirectory) -> Bool {
+        guard let outcome = health.runIfQuiet({ moveSupersededToTrash(keeping: keeping, in: root) }) else { return false }
+        if let trash = outcome { try? FileManager.default.removeItem(at: trash) }
+        return true
+    }
+
+    private static func moveSupersededToTrash(keeping: InstalledRuntime, in root: URL) -> URL? {
         let fm = FileManager.default
+        var victims: [URL] = []
         let runtimes = root.appendingPathComponent("runtime", isDirectory: true)
         for directory in (try? fm.contentsOfDirectory(at: runtimes, includingPropertiesForKeys: nil)) ?? []
         where directory.standardizedFileURL != keeping.directory.standardizedFileURL {
-            try? fm.removeItem(at: directory)
+            victims.append(directory)
         }
         if keeping.directory.standardizedFileURL != root.standardizedFileURL {
-            try? fm.removeItem(at: root.appendingPathComponent("python", isDirectory: true))
-            try? fm.removeItem(at: root.appendingPathComponent("venv", isDirectory: true))
+            victims.append(root.appendingPathComponent("python", isDirectory: true))
+            victims.append(root.appendingPathComponent("venv", isDirectory: true))
             for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] where name.hasPrefix(".installed-") {
-                try? fm.removeItem(at: root.appendingPathComponent(name))
+                victims.append(root.appendingPathComponent(name))
             }
         }
+        victims = victims.filter { fm.fileExists(atPath: $0.path) }
+        guard !victims.isEmpty else { return nil }
+        let trash = root.appendingPathComponent(".trash-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        guard (try? fm.createDirectory(at: trash, withIntermediateDirectories: true)) != nil else { return nil }
+        for (index, victim) in victims.enumerated() {
+            try? fm.moveItem(at: victim, to: trash.appendingPathComponent("\(index)-\(victim.lastPathComponent)"))
+        }
+        return trash
     }
 
     // MARK: Health
@@ -617,6 +648,20 @@ enum CohereRuntime {
         func isVerified(_ path: String) -> Bool { lock.lock(); defer { lock.unlock() }; return verified.contains(path) }
         var brokenPaths: Set<String> { lock.lock(); defer { lock.unlock() }; return broken }
         func reset() { lock.lock(); verified.removeAll(); broken.removeAll(); lock.unlock() }
+
+        // Work that runs a runtime's Python outside the worker (an install in
+        // progress, a model download). Runtimes are only retired while none runs.
+        private var users = 0
+        func beginUse() { lock.lock(); users += 1; lock.unlock() }
+        func endUse() { lock.lock(); users = max(0, users - 1); lock.unlock() }
+        var isBusy: Bool { lock.lock(); defer { lock.unlock() }; return users > 0 }
+        /// Runs `work` only if nothing is using a runtime, and holds off new
+        /// users while it does. `work` must be quick (renames, no deletion).
+        func runIfQuiet<T>(_ work: () -> T) -> T? {
+            lock.lock(); defer { lock.unlock() }
+            guard users == 0 else { return nil }
+            return work()
+        }
     }
     static let health = RuntimeHealth()
 
@@ -665,8 +710,10 @@ enum CohereRuntime {
         await verifyActiveRuntime()
         guard let active = activeRuntime else { return }
         if active.version == installMarkerVersion {
-            sweepSuperseded(keeping: active)
-            removeUnfinishedBuilds()
+            // Only while no install or download is running: an unfinished
+            // build directory may be one that is being written right now.
+            _ = health.runIfQuiet { removeUnfinishedBuilds() }
+            sweepSupersededIfQuiet(keeping: active)
         } else {
             do { try await upgradeIfStale() } catch {
                 CohereRuntimeLog.logger.error("Cohere runtime upgrade deferred: \(error.localizedDescription, privacy: .public)")
@@ -714,6 +761,9 @@ enum CohereRuntime {
     ) async throws {
         guard let repo = model.cohereRepoID else { return }
         guard let script = scriptURL() else { throw CohereError.scriptNotFound }
+        // The downloader runs the active runtime's Python: keep it in place.
+        health.beginUse()
+        defer { health.endUse() }
         try FileManager.default.createDirectory(
             at: hubDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
         )
