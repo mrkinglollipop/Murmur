@@ -585,12 +585,41 @@ enum CohereRuntime {
 
     /// Removes runtime directories that never got a marker.
     static func removeUnfinishedBuilds(in root: URL = rootDirectory) {
+        if let trash = moveUnfinishedBuildsToTrash(in: root) { try? FileManager.default.removeItem(at: trash) }
+    }
+
+    /// Quiet-only variant for launch upkeep (an unfinished directory may be a
+    /// build being written right now). Renames under the lock, deletes after.
+    static func removeUnfinishedBuildsIfQuiet(in root: URL = rootDirectory) {
+        guard let outcome = health.runIfQuiet({ moveUnfinishedBuildsToTrash(in: root) }) else { return }
+        if let trash = outcome { try? FileManager.default.removeItem(at: trash) }
+        // A trash folder left by a crash between rename and delete.
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [] where name.hasPrefix(".trash-") {
+            try? FileManager.default.removeItem(at: root.appendingPathComponent(name))
+        }
+    }
+
+    private static func moveUnfinishedBuildsToTrash(in root: URL) -> URL? {
         let fm = FileManager.default
         let runtimes = root.appendingPathComponent("runtime", isDirectory: true)
-        for directory in (try? fm.contentsOfDirectory(at: runtimes, includingPropertiesForKeys: nil)) ?? [] {
-            let marker = InstalledRuntime(directory: directory, version: "").markerFile
-            if !fm.fileExists(atPath: marker.path) { try? fm.removeItem(at: directory) }
+        let victims = ((try? fm.contentsOfDirectory(at: runtimes, includingPropertiesForKeys: nil)) ?? []).filter {
+            !fm.fileExists(atPath: InstalledRuntime(directory: $0, version: "").markerFile.path)
         }
+        return moveToTrash(victims, in: root)
+    }
+
+    /// Renames `victims` into a fresh `.trash-*` folder (instant); the caller
+    /// deletes it once any lock is released.
+    private static func moveToTrash(_ victims: [URL], in root: URL) -> URL? {
+        let fm = FileManager.default
+        let existing = victims.filter { fm.fileExists(atPath: $0.path) }
+        guard !existing.isEmpty else { return nil }
+        let trash = root.appendingPathComponent(".trash-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        guard (try? fm.createDirectory(at: trash, withIntermediateDirectories: true)) != nil else { return nil }
+        for (index, victim) in existing.enumerated() {
+            try? fm.moveItem(at: victim, to: trash.appendingPathComponent("\(index)-\(victim.lastPathComponent)"))
+        }
+        return trash
     }
 
     /// Deletes every runtime except `keeping`: other `runtime/` builds and the
@@ -626,14 +655,7 @@ enum CohereRuntime {
                 victims.append(root.appendingPathComponent(name))
             }
         }
-        victims = victims.filter { fm.fileExists(atPath: $0.path) }
-        guard !victims.isEmpty else { return nil }
-        let trash = root.appendingPathComponent(".trash-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        guard (try? fm.createDirectory(at: trash, withIntermediateDirectories: true)) != nil else { return nil }
-        for (index, victim) in victims.enumerated() {
-            try? fm.moveItem(at: victim, to: trash.appendingPathComponent("\(index)-\(victim.lastPathComponent)"))
-        }
-        return trash
+        return moveToTrash(victims, in: root)
     }
 
     // MARK: Health
@@ -712,7 +734,7 @@ enum CohereRuntime {
         if active.version == installMarkerVersion {
             // Only while no install or download is running: an unfinished
             // build directory may be one that is being written right now.
-            _ = health.runIfQuiet { removeUnfinishedBuilds() }
+            removeUnfinishedBuildsIfQuiet()
             sweepSupersededIfQuiet(keeping: active)
         } else {
             do { try await upgradeIfStale() } catch {
