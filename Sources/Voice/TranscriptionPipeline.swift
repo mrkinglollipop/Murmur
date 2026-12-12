@@ -26,6 +26,12 @@ final class TranscriptionPipeline {
 
     private let logger = Logger(subsystem: "com.matt.voice-dictation", category: "transcription-pipeline")
 
+    /// Takes this pipeline is still transcribing or delivering, counted from
+    /// entry to completion. Quit and Sparkle wait on it, so a take whose HUD
+    /// was hidden (a transform, a history retry, background recovery) still
+    /// counts as unfinished.
+    let takeActivity = TakeActivity()
+
     /// Resolves engines and cloud settings from the owning selector.
     weak var engineSelector: ASREngineSelector?
 
@@ -503,8 +509,13 @@ final class TranscriptionPipeline {
         sessionHeldSnapshot providedSnapshot: CaretContext.Snapshot? = nil,
         sessionHeldFrontmostPID providedPID: pid_t? = nil,
         onHoldAbandoned: (() -> Void)? = nil,
-        completion: ((InjectPipelineResult) -> Void)? = nil
+        completion originalCompletion: ((InjectPipelineResult) -> Void)? = nil
     ) {
+        let endTake = takeActivity.begin()
+        let completion: ((InjectPipelineResult) -> Void)? = { result in
+            endTake()
+            originalCompletion?(result)
+        }
         guard let selector = engineSelector else {
             completion?(.failed)
             return
@@ -652,8 +663,13 @@ final class TranscriptionPipeline {
         sessionHeldToken providedToken: UInt64? = nil,
         sessionHeldSnapshot providedSnapshot: CaretContext.Snapshot? = nil,
         sessionHeldFrontmostPID providedPID: pid_t? = nil,
-        completion: ((InjectPipelineResult) -> Void)? = nil
+        completion originalCompletion: ((InjectPipelineResult) -> Void)? = nil
     ) {
+        let endTake = takeActivity.begin()
+        let completion: ((InjectPipelineResult) -> Void)? = { result in
+            endTake()
+            originalCompletion?(result)
+        }
         let (sessionHeldToken, sessionHeldSnapshot, sessionHeldFrontmostPID) =
             sampleSessionHold(
                 providedToken: providedToken,
@@ -1635,5 +1651,48 @@ final class TranscriptionPipeline {
             // again before the pipeline's re-read; the take stays unsaved.
             return (false, .secureInputBlocked, .failed)
         }
+    }
+}
+
+/// Counts takes in progress with explicit start and finish, instead of
+/// inferring them from what the HUD shows. Thread-safe: completions arrive
+/// on any thread.
+final class TakeActivity: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var isBusy: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return count > 0
+    }
+
+    /// Marks a take as started. Call the returned closure when it finishes;
+    /// extra calls are ignored, so a doubled completion cannot undercount.
+    func begin() -> @Sendable () -> Void {
+        lock.lock()
+        count += 1
+        lock.unlock()
+        let ended = TakeActivityToken()
+        return { [weak self] in
+            guard ended.claim() else { return }
+            guard let self else { return }
+            self.lock.lock()
+            self.count = max(0, self.count - 1)
+            self.lock.unlock()
+        }
+    }
+}
+
+private final class TakeActivityToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !claimed else { return false }
+        claimed = true
+        return true
     }
 }

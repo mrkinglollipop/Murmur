@@ -522,6 +522,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // A busy or hung Cohere worker must not outlive the app.
+        CohereWorker.shared.terminateForAppExit()
         modelManager?.abandonInFlightDownloads()
         clipboardWatcher.stop()
         clipboardStore.flush()
@@ -980,9 +982,11 @@ enum QuitRequest {
     }
 }
 
-/// Quit and update wait for the current take, but never forever.
+/// Quit and update wait for the current take, but never forever. The cap is
+/// longer than the longest a Cohere decode may run, so a legitimate decode is
+/// never cut off; only a take that is truly stuck is abandoned.
 enum TakeQuitGate {
-    static let timeout: TimeInterval = 60
+    static let timeout: TimeInterval = CohereWorker.transcribeTimeoutSeconds + 30
     static let pollInterval: TimeInterval = 0.25
 
     static func shouldKeepWaiting(takeInFlight: Bool, elapsed: TimeInterval) -> Bool {

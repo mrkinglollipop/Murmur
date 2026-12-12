@@ -2010,9 +2010,11 @@ final class AudioRecorder {
 
     /// True while a hold is being captured or its transcript is still being
     /// produced and delivered. Quit and Sparkle relaunch wait on this so the
-    /// take reaches History instead of dying with the process.
+    /// take reaches History instead of dying with the process. The pipeline
+    /// counts its takes explicitly; the HUD covers the gap before hand-off.
     var hasTakeInFlight: Bool {
         wantsRecording || hud.isProcessing || pendingStopCount > 0
+            || asrSelector.pipeline.takeActivity.isBusy
     }
 
     /// Stops queued by `stopRecording()` whose `doStop` has not run yet. In

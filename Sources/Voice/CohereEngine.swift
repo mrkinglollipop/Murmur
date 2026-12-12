@@ -921,6 +921,16 @@ enum CohereProcessSignal {
         }
     }
 
+    /// SIGTERM, then SIGKILL if the process is still alive after `grace`,
+    /// waiting on the calling thread. For app quit, where an async follow-up
+    /// would never run.
+    static func terminateNow(_ process: Process, grace: TimeInterval = 0.3) {
+        send(SIGTERM, to: process)
+        let deadline = Date().addingTimeInterval(grace)
+        while process.isRunning, Date() < deadline { usleep(10_000) }
+        if process.isRunning { send(SIGKILL, to: process) }
+    }
+
     private static func send(_ signal: Int32, to process: Process) {
         let pid = process.processIdentifier
         guard pid > 0 else { return }
@@ -1093,9 +1103,22 @@ struct CohereWorkerReply: Decodable, Sendable, Equatable {
 // MARK: - Worker host
 
 /// One long-lived Python process holding the loaded model. Shared by every
-/// Cohere `LocalModel`: switching models reloads in place, so only one set of
-/// weights is ever resident. Shuts itself down after a quiet period to give
-/// the memory back; the next dictation relaunches and reloads it.
+/// Cohere `LocalModel` and by Share this Mac: switching models reloads in
+/// place, so only one set of weights is ever resident. Shuts itself down
+/// after a quiet period to give the memory back; the next dictation
+/// relaunches and reloads it.
+///
+/// The worker is single-threaded, so requests run one at a time from a queue
+/// kept here, never piled into its stdin. That is what keeps one bad request
+/// from hurting the others:
+/// - a request still waiting in the queue is cancelled by removing it;
+/// - only the request being decoded can restart the worker (it hung, ran past
+///   its caller's budget, or its caller gave up), and the queue then carries
+///   on with a fresh worker instead of failing;
+/// - each request loads its own model just before it decodes, so a model
+///   switch can never decode with the wrong weights;
+/// - a caller's decode budget starts when its decode starts, not while it
+///   waits behind someone else's.
 actor CohereWorker {
     static let shared = CohereWorker()
 
@@ -1107,65 +1130,149 @@ actor CohereWorker {
     static let keepLoadedDefaultsKey = "voice.settings.cohereKeepModelLoaded"
     static var keepsModelLoaded: Bool { VoiceDefaults.shared.bool(forKey: keepLoadedDefaultsKey) }
     static let loadTimeoutSeconds: TimeInterval = 180
+    /// Longest a decode with no caller budget (Share this Mac) may run before
+    /// the worker is treated as hung and restarted.
     static let transcribeTimeoutSeconds: TimeInterval = 180
 
+    /// How to start the worker process. Tests point it at a stub model.
+    struct Launch: Sendable {
+        var executable: URL
+        var arguments: [String]
+        var environment: [String: String]?
+    }
+    typealias Launcher = @Sendable () throws -> Launch
+
+    static let runtimeLauncher: Launcher = {
+        guard CohereRuntime.isInstalled else { throw CohereError.runtimeNotInstalled }
+        guard let script = CohereRuntime.scriptURL() else { throw CohereError.scriptNotFound }
+        return Launch(
+            executable: CohereRuntime.venvPython,
+            arguments: ["-I", script.path, "serve"],
+            environment: CohereRuntime.environment(offline: true)
+        )
+    }
+
     private let logger = Logger(subsystem: "com.matt.voice-dictation", category: "cohere")
+    private let launcher: Launcher
+    private let loadTimeout: TimeInterval
+    private let decodeTimeout: TimeInterval
+    private let idleOverride: TimeInterval?
+    /// The running process, readable without the actor so quit can stop it.
+    private let live = CohereLiveProcess()
 
     private var process: Process?
     private var stdinHandle: FileHandle?
     private var generation = 0
-    private var nextID = 1
+    private var nextJobID = 1
+    private var nextWireID = 1
     private var loadedRepo: String?
     /// Repo whose load request is in flight, so Delete can stop a half-loaded worker.
     private var loadingRepo: String?
-    private var pending: [Int: CheckedContinuation<CohereWorkerReply, Error>] = [:]
-    private var timeouts: [Int: Task<Void, Never>] = [:]
+    private var queue: [Job] = []
+    private var active: Job?
     private var idleTask: Task<Void, Never>?
     private var stderrTail = CohereTail()
     private var fatalMessage: String?
+
+    init(
+        launcher: @escaping Launcher = CohereWorker.runtimeLauncher,
+        loadTimeout: TimeInterval = CohereWorker.loadTimeoutSeconds,
+        decodeTimeout: TimeInterval = CohereWorker.transcribeTimeoutSeconds,
+        idleSeconds: TimeInterval? = nil
+    ) {
+        self.launcher = launcher
+        self.loadTimeout = loadTimeout
+        self.decodeTimeout = decodeTimeout
+        self.idleOverride = idleSeconds
+    }
+
+    // MARK: Jobs
+
+    private enum Stage { case queued, loading, decoding }
+
+    /// One request from one caller. Confined to the actor.
+    private final class Job {
+        let id: Int
+        let repo: String
+        /// nil: load the model only.
+        let audio: String?
+        let language: String
+        let mode: String
+        /// The caller's decode budget, counted from when its decode starts.
+        let budget: TimeInterval?
+        let budgetError: (@Sendable () -> Error)?
+        var continuation: CheckedContinuation<String, Error>?
+        var stage: Stage = .queued
+        var wireID = 0
+        var timer: Task<Void, Never>?
+
+        init(
+            id: Int, repo: String, audio: String?, language: String, mode: String,
+            budget: TimeInterval?, budgetError: (@Sendable () -> Error)?,
+            continuation: CheckedContinuation<String, Error>
+        ) {
+            self.id = id
+            self.repo = repo
+            self.audio = audio
+            self.language = language
+            self.mode = mode
+            self.budget = budget
+            self.budgetError = budgetError
+            self.continuation = continuation
+        }
+    }
 
     // MARK: Public API
 
     /// Loads `model` if it is not already resident. Used for prewarming.
     func load(_ model: LocalModel) async throws {
         guard let repo = model.cohereRepoID else { return }
-        // Schedule the idle shutdown even when the load throws, so a failed
-        // load cannot leave the worker process resident forever.
-        defer { scheduleIdleShutdown() }
-        try await ensureLoaded(repo: repo)
+        try await load(repo: repo)
     }
 
+    func load(repo: String) async throws {
+        _ = try await enqueue(repo: repo, audio: nil, language: "auto", mode: "clean", budget: nil, budgetError: nil)
+    }
+
+    /// Transcribes `audioURL` with `model`, loading it first if needed.
+    /// `decodeBudget` bounds the decode itself (not the wait in the queue or
+    /// the model load); when it runs out, the call throws `budgetError()`.
     func transcribe(
         model: LocalModel,
         audioURL: URL,
         language: String,
         mode: String,
-        timeout: TimeInterval = CohereWorker.transcribeTimeoutSeconds
+        decodeBudget: TimeInterval? = nil,
+        budgetError: (@Sendable () -> Error)? = nil
     ) async throws -> String {
         guard let repo = model.cohereRepoID else { return "" }
+        return try await transcribe(
+            repo: repo, audioURL: audioURL, language: language, mode: mode,
+            decodeBudget: decodeBudget, budgetError: budgetError
+        )
+    }
+
+    func transcribe(
+        repo: String,
+        audioURL: URL,
+        language: String,
+        mode: String,
+        decodeBudget: TimeInterval? = nil,
+        budgetError: (@Sendable () -> Error)? = nil
+    ) async throws -> String {
         var lastError: Error = CohereError.workerExited("")
         // One automatic retry if the worker dies mid-request (crash, OOM kill).
         for attempt in 0..<2 {
-            try Task.checkCancellation()
             do {
-                try await ensureLoaded(repo: repo)
-                let reply = try await send(
-                    CohereWorkerRequest(
-                        id: 0, op: "transcribe", audio: audioURL.path, language: language, mode: mode
-                    ),
-                    timeout: max(timeout, Self.transcribeTimeoutSeconds)
+                return try await enqueue(
+                    repo: repo, audio: audioURL.path, language: language, mode: mode,
+                    budget: decodeBudget, budgetError: budgetError
                 )
-                scheduleIdleShutdown()
-                guard reply.ok == true else {
-                    throw CohereError.workerError(reply.error ?? "unknown error")
-                }
-                return reply.text ?? ""
             } catch let error as CohereError {
                 if case .workerExited = error, attempt == 0 {
                     lastError = error
                     continue
                 }
-                scheduleIdleShutdown()
                 throw error
             }
         }
@@ -1174,56 +1281,248 @@ actor CohereWorker {
 
     /// Called when the "Keep model loaded" setting changes.
     func keepLoadedSettingChanged() {
-        if process?.isRunning == true { scheduleIdleShutdown() }
+        if process?.isRunning == true, isIdle { scheduleIdleShutdown() }
     }
 
     /// Stops the worker only if `model` is the one it holds, so deleting an
-    /// unused model never interrupts a dictation on the other one.
+    /// unused model never interrupts a dictation on the other one. Requests
+    /// still queued for `model` are cancelled; the rest carry on.
     func shutdownIfHolding(_ model: LocalModel) {
-        guard let repo = model.cohereRepoID, loadedRepo == repo || loadingRepo == repo else { return }
-        shutdown()
+        guard let repo = model.cohereRepoID else { return }
+        let dropped = queue.filter { $0.repo == repo }
+        queue.removeAll { $0.repo == repo }
+        for job in dropped { resume(job, with: .failure(CancellationError())) }
+        guard loadedRepo == repo || loadingRepo == repo || active?.repo == repo else {
+            if isIdle { scheduleIdleShutdown() }
+            return
+        }
+        stopProcess()
+        if let job = active {
+            finish(job, .failure(CancellationError()))
+        }
     }
 
-    /// Stops the worker only when no request is waiting on it. Returns whether
-    /// it is now stopped, so callers can delete files it had open.
+    /// Stops the worker only when no request is running or waiting. Returns
+    /// whether it is now stopped, so callers can delete files it had open.
     func shutdownIfIdle() -> Bool {
-        guard pending.isEmpty else { return false }
+        guard isIdle else { return false }
         shutdown()
         return true
     }
 
-    /// Stops the worker and frees the model. Safe to call at any time.
+    /// Stops the worker, frees the model and cancels every request. Safe to call at any time.
     func shutdown() {
         idleTask?.cancel()
         idleTask = nil
-        stopProcess(failPendingWith: CancellationError())
+        let jobs = (active.map { [$0] } ?? []) + queue
+        active?.timer?.cancel()
+        active = nil
+        queue.removeAll()
+        stopProcess()
+        for job in jobs { resume(job, with: .failure(CancellationError())) }
     }
 
-    // MARK: Loading
+    /// Stops the worker process at once, from any thread. For app quit, where
+    /// there is no time to hop onto the actor: a busy or hung worker must not
+    /// outlive Murmur.
+    nonisolated func terminateForAppExit() {
+        live.terminateNow()
+    }
 
-    private func ensureLoaded(repo: String) async throws {
-        try launchIfNeeded()
-        if loadedRepo == repo { return }
-        loadingRepo = repo
-        defer { loadingRepo = nil }
-        let reply = try await send(
-            CohereWorkerRequest(id: 0, op: "load", repo: repo),
-            timeout: Self.loadTimeoutSeconds
-        )
-        guard reply.ok == true else {
-            // The worker drops its model on a failed load; stay in sync.
-            loadedRepo = nil
-            throw CohereError.workerError(reply.error ?? "could not load \(repo)")
+    private var isIdle: Bool { active == nil && queue.isEmpty }
+
+    // MARK: Queue
+
+    private func enqueue(
+        repo: String, audio: String?, language: String, mode: String,
+        budget: TimeInterval?, budgetError: (@Sendable () -> Error)?
+    ) async throws -> String {
+        try Task.checkCancellation()
+        let id = nextJobID
+        nextJobID += 1
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                idleTask?.cancel()
+                idleTask = nil
+                queue.append(Job(
+                    id: id, repo: repo, audio: audio, language: language, mode: mode,
+                    budget: budget, budgetError: budgetError, continuation: continuation
+                ))
+                pump()
+            }
+        } onCancel: {
+            Task { await self.cancel(jobID: id) }
         }
-        loadedRepo = repo
+    }
+
+    /// Starts the next request when the worker is free.
+    private func pump() {
+        while active == nil, !queue.isEmpty {
+            let job = queue.removeFirst()
+            active = job
+            start(job)
+        }
+        if isIdle { scheduleIdleShutdown() }
+    }
+
+    private func start(_ job: Job) {
+        do {
+            try launchIfNeeded()
+        } catch {
+            finish(job, .failure(error))
+            return
+        }
+        if loadedRepo != job.repo {
+            loadedRepo = nil  // the worker drops its model when a load starts
+            loadingRepo = job.repo
+            send(job, stage: .loading, CohereWorkerRequest(id: 0, op: "load", repo: job.repo), limit: loadTimeout)
+        } else if job.audio == nil || job.continuation == nil {
+            finish(job, .success(""))
+        } else {
+            startDecode(job)
+        }
+    }
+
+    private func startDecode(_ job: Job) {
+        send(
+            job, stage: .decoding,
+            CohereWorkerRequest(id: 0, op: "transcribe", audio: job.audio, language: job.language, mode: job.mode),
+            limit: job.budget ?? decodeTimeout
+        )
+    }
+
+    private func send(_ job: Job, stage: Stage, _ template: CohereWorkerRequest, limit: TimeInterval) {
+        let wireID = nextWireID
+        nextWireID += 1
+        job.stage = stage
+        job.wireID = wireID
+        var request = template
+        request.id = wireID
+        do {
+            guard let stdinHandle else { throw CohereError.workerExited("") }
+            var line = try JSONEncoder().encode(request)
+            line.append(0x0A)
+            try stdinHandle.write(contentsOf: line)
+        } catch {
+            // The worker died under us; its exit callback would fail this job
+            // late, so retire it now and let the queue relaunch.
+            stopProcess()
+            finish(job, .failure(CohereError.workerExited(error.localizedDescription)))
+            return
+        }
+        let jobID = job.id
+        job.timer?.cancel()
+        job.timer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, limit) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.stageTimedOut(jobID: jobID, wireID: wireID)
+        }
+    }
+
+    private func handle(_ reply: CohereWorkerReply, generation replyGeneration: Int) {
+        guard replyGeneration == generation else { return }
+        if reply.event == "fatal" {
+            fatalMessage = reply.error
+            return
+        }
+        guard let job = active, let id = reply.id, id == job.wireID else { return }
+        job.timer?.cancel()
+        job.timer = nil
+        switch job.stage {
+        case .loading:
+            loadingRepo = nil
+            guard reply.ok == true else {
+                // The worker drops its model on a failed load; stay in sync.
+                loadedRepo = nil
+                finish(job, .failure(CohereError.workerError(reply.error ?? "could not load \(job.repo)")))
+                return
+            }
+            loadedRepo = job.repo
+            if job.audio == nil || job.continuation == nil {
+                finish(job, .success(""))
+            } else {
+                startDecode(job)
+            }
+        case .decoding:
+            guard reply.ok == true else {
+                finish(job, .failure(CohereError.workerError(reply.error ?? "unknown error")))
+                return
+            }
+            finish(job, .success(reply.text ?? ""))
+        case .queued:
+            break
+        }
+    }
+
+    /// The running request took too long. The worker is single-threaded and
+    /// busy with it, so a restart is the only recovery; only this request
+    /// fails, and the queue continues on the new worker.
+    private func stageTimedOut(jobID: Int, wireID: Int) {
+        guard let job = active, job.id == jobID, job.wireID == wireID else { return }
+        let error: Error
+        switch job.stage {
+        case .loading:
+            logger.error("Cohere worker model load \(wireID) timed out; restarting worker")
+            error = CohereError.workerError("loading the model timed out; the worker was restarted")
+        case .decoding:
+            logger.error("Cohere worker request \(wireID) timed out; restarting worker")
+            error = job.budgetError?() ?? CohereError.workerError("timed out; the worker was restarted")
+        case .queued:
+            return
+        }
+        stopProcess()
+        finish(job, .failure(error))
+    }
+
+    private func cancel(jobID: Int) {
+        if let index = queue.firstIndex(where: { $0.id == jobID }) {
+            // Still waiting: nothing has reached the worker yet.
+            let job = queue.remove(at: index)
+            resume(job, with: .failure(CancellationError()))
+            if isIdle { scheduleIdleShutdown() }
+            return
+        }
+        guard let job = active, job.id == jobID else { return }
+        switch job.stage {
+        case .loading:
+            // Let the load finish: the next request most likely wants the
+            // same model. Its own timer still guards against a hang.
+            resume(job, with: .failure(CancellationError()))
+        case .decoding:
+            // A running decode cannot be interrupted; restart so the queue
+            // behind it is not held up by audio nobody is waiting for.
+            stopProcess()
+            finish(job, .failure(CancellationError()))
+        case .queued:
+            finish(job, .failure(CancellationError()))
+        }
+    }
+
+    /// Ends `job`, answers its caller if still waiting, and moves the queue on.
+    private func finish(_ job: Job, _ result: Result<String, Error>) {
+        job.timer?.cancel()
+        job.timer = nil
+        if active === job { active = nil }
+        resume(job, with: result)
+        pump()
+    }
+
+    /// Answers the caller only; the job may keep running (an abandoned load).
+    private func resume(_ job: Job, with result: Result<String, Error>) {
+        guard let continuation = job.continuation else { return }
+        job.continuation = nil
+        continuation.resume(with: result)
     }
 
     // MARK: Process lifecycle
 
     private func launchIfNeeded() throws {
         if let process, process.isRunning { return }
-        guard CohereRuntime.isInstalled else { throw CohereError.runtimeNotInstalled }
-        guard let script = CohereRuntime.scriptURL() else { throw CohereError.scriptNotFound }
+        let launch = try launcher()
 
         // Writing to a worker that has just died would otherwise raise SIGPIPE
         // and take the whole app down; with it ignored the write throws EPIPE.
@@ -1238,9 +1537,9 @@ actor CohereWorker {
         let tail = stderrTail
 
         let process = Process()
-        process.executableURL = CohereRuntime.venvPython
-        process.arguments = ["-I", script.path, "serve"]
-        process.environment = CohereRuntime.environment(offline: true)
+        process.executableURL = launch.executable
+        process.arguments = launch.arguments
+        if let environment = launch.environment { process.environment = environment }
         let stdin = Pipe()
         let stdout = Pipe()
         let stderr = Pipe()
@@ -1275,6 +1574,7 @@ actor CohereWorker {
         }
         self.process = process
         self.stdinHandle = stdin.fileHandleForWriting
+        live.set(process)
         logger.info("Cohere worker launched (pid \(process.processIdentifier))")
     }
 
@@ -1285,90 +1585,32 @@ actor CohereWorker {
         process = nil
         stdinHandle = nil
         loadedRepo = nil
-        failAllPending(CohereError.workerExited(String(detail.suffix(300))))
+        loadingRepo = nil
+        live.set(nil)
+        // Only the request it was running dies with it; the rest relaunch.
+        if let job = active {
+            finish(job, .failure(CohereError.workerExited(String(detail.suffix(300)))))
+        }
     }
 
-    private func stopProcess(failPendingWith error: Error) {
+    /// Stops the process without touching any request.
+    private func stopProcess() {
         let running = process
         process = nil
         stdinHandle = nil
         loadedRepo = nil
+        loadingRepo = nil
         generation += 1  // Ignore callbacks from the process being stopped.
+        live.set(nil)
         if let running, running.isRunning { CohereProcessSignal.terminate(running) }
-        failAllPending(error)
-    }
-
-    // MARK: Requests
-
-    private func send(_ template: CohereWorkerRequest, timeout: TimeInterval) async throws -> CohereWorkerReply {
-        try Task.checkCancellation()
-        try launchIfNeeded()
-        let id = nextID
-        nextID += 1
-        var request = template
-        request.id = id
-        guard let stdinHandle else { throw CohereError.workerExited("") }
-        var line = try JSONEncoder().encode(request)
-        line.append(0x0A)
-
-        idleTask?.cancel()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CohereWorkerReply, Error>) in
-                pending[id] = continuation
-                do {
-                    try stdinHandle.write(contentsOf: line)
-                } catch {
-                    pending[id] = nil
-                    continuation.resume(throwing: CohereError.workerExited(error.localizedDescription))
-                    return
-                }
-                timeouts[id] = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                    guard !Task.isCancelled else { return }
-                    await self?.requestTimedOut(id)
-                }
-            }
-        } onCancel: {
-            Task { await self.requestCancelled(id) }
-        }
-    }
-
-    private func handle(_ reply: CohereWorkerReply, generation replyGeneration: Int) {
-        guard replyGeneration == generation else { return }
-        if reply.event == "fatal" {
-            fatalMessage = reply.error
-            return
-        }
-        guard let id = reply.id, let continuation = pending.removeValue(forKey: id) else { return }
-        timeouts.removeValue(forKey: id)?.cancel()
-        continuation.resume(returning: reply)
-    }
-
-    private func requestTimedOut(_ id: Int) {
-        guard pending[id] != nil else { return }
-        logger.error("Cohere worker request \(id) timed out; restarting worker")
-        // The worker is single-threaded and wedged — a restart is the only recovery.
-        stopProcess(failPendingWith: CohereError.workerError("timed out; the worker was restarted"))
-    }
-
-    private func requestCancelled(_ id: Int) {
-        guard pending[id] != nil else { return }
-        // Cannot interrupt a running decode; restart so the next dictation is clean.
-        stopProcess(failPendingWith: CancellationError())
-    }
-
-    private func failAllPending(_ error: Error) {
-        let waiting = pending
-        pending.removeAll()
-        timeouts.values.forEach { $0.cancel() }
-        timeouts.removeAll()
-        for continuation in waiting.values { continuation.resume(throwing: error) }
     }
 
     private func scheduleIdleShutdown() {
         idleTask?.cancel()
+        idleTask = nil
+        guard process != nil else { return }
+        let idle = idleOverride ?? (Self.keepsModelLoaded ? Self.keepLoadedIdleSeconds : Self.idleShutdownSeconds)
         idleTask = Task { [weak self] in
-            let idle = Self.keepsModelLoaded ? Self.keepLoadedIdleSeconds : Self.idleShutdownSeconds
             try? await Task.sleep(nanoseconds: UInt64(idle * 1_000_000_000))
             guard !Task.isCancelled else { return }
             await self?.idleShutdown()
@@ -1376,9 +1618,38 @@ actor CohereWorker {
     }
 
     private func idleShutdown() {
-        guard pending.isEmpty else { return }
+        guard isIdle else { return }
         logger.info("Cohere worker idle; releasing model memory")
-        stopProcess(failPendingWith: CancellationError())
+        stopProcess()
+    }
+
+    // MARK: Test hooks
+
+    /// Whether a request is running, and how many wait behind it.
+    func test_state() -> (running: Bool, queued: Int, pid: Int32?) {
+        (active != nil, queue.count, process?.processIdentifier)
+    }
+}
+
+/// The worker's current process, behind a lock so app quit can stop it
+/// synchronously from the main thread.
+final class CohereLiveProcess: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+
+    func set(_ process: Process?) {
+        lock.lock()
+        self.process = process
+        lock.unlock()
+    }
+
+    func terminateNow() {
+        lock.lock()
+        let process = self.process
+        self.process = nil
+        lock.unlock()
+        guard let process, process.isRunning else { return }
+        CohereProcessSignal.terminateNow(process)
     }
 }
 
@@ -1423,22 +1694,17 @@ final class CohereEngine: ASREngine {
         } else {
             seconds = LocalTranscriptionDeadline.minimumTimeout
         }
-        let worker = worker
-        let model = model
-        // A cold load (first dictation after launch or idle shutdown) has its
-        // own budget; it must not eat the short decode deadline below.
-        // A crash or OOM kill while the weights load gets the same one retry
-        // that transcribe() gives a crash mid-decode.
-        do {
-            try await worker.load(model)
-        } catch CohereError.workerExited {
-            try await worker.load(model)
-        }
-        return try await LocalTranscriptionDeadline.run(seconds: seconds, engineName: displayName) {
-            try await worker.transcribe(
-                model: model, audioURL: audioURL, language: language, mode: mode, timeout: seconds
-            )
-        }
+        let engineName = displayName
+        // The deadline covers the decode only. Waiting behind another request
+        // (a paired Mac's, say) and a cold model load have their own limits in
+        // the worker, so they can neither eat this budget nor, when it runs
+        // out, take anyone else's request down with it. A crash or OOM kill
+        // gets one automatic retry inside the worker.
+        return try await worker.transcribe(
+            model: model, audioURL: audioURL, language: language, mode: mode,
+            decodeBudget: seconds,
+            budgetError: { LocalTranscriptionTimeout(engineName: engineName, seconds: seconds) }
+        )
     }
 
     /// Loads the model into the worker ahead of the first dictation.
