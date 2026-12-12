@@ -89,6 +89,13 @@ final class PhoneticMatcherTests: XCTestCase {
         XCTAssertTrue(PhoneticMatcher.guardAccepts(heard: "Groq", candidate: "Grok", lexicon: noRealWords))
     }
 
+    func testGuardAcceptsRejectsTokensContainingDigits() {
+        let noRealWords = fakeLexicon([])
+        XCTAssertFalse(PhoneticMatcher.guardAccepts(heard: "IPv6", candidate: "IPv4", primaryKeyMatch: true, lexicon: noRealWords))
+        XCTAssertFalse(PhoneticMatcher.guardAccepts(heard: "HTTP3", candidate: "HTTP2", primaryKeyMatch: true, lexicon: noRealWords))
+        XCTAssertFalse(PhoneticMatcher.guardAccepts(heard: "GPT4", candidate: "GPT5", primaryKeyMatch: true, lexicon: noRealWords))
+    }
+
     func testRealWordLexiconLowercasesMembershipChecks() {
         let lexicon = fakeLexicon(["money"])
         XCTAssertTrue(lexicon.contains("Money"))

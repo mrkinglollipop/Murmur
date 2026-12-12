@@ -2085,4 +2085,226 @@ final class ClipboardStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("clipboard.json.pre-migration-backup").path))
         XCTAssertFalse(store.isActivated)
     }
+
+    // MARK: - Quit during activation & budget overflow safety
+
+    func testFlushDuringActivationDoesNotWriteEmptyMetadataOrEnableOrphanSweep() throws {
+        let directory = tempDirectory()
+        let key = SymmetricKey(size: .bits256)
+        let crypto = ClipboardCrypto(key: key)
+        let blobs = directory.appendingPathComponent("blobs", isDirectory: true)
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        let preserved = blobs.appendingPathComponent(UUID().uuidString)
+        let payload = try crypto.seal(Data("saved history blob".utf8))
+        try payload.write(to: preserved)
+
+        let entered = DispatchSemaphore(value: 0)
+        let gate = DispatchSemaphore(value: 0)
+        var first = true
+        var operations = ClipboardFileOperations()
+        operations.contents = { url in
+            if first, url.lastPathComponent == "blobs" {
+                first = false
+                entered.signal()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+        }
+
+        let store = ClipboardStore(
+            directory: directory,
+            crypto: crypto,
+            fileOperations: operations,
+            loadOnInit: false
+        )
+        store.activate()
+        XCTAssertTrue(waitUntil { entered.wait(timeout: .now()) == .success })
+
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { gate.signal() }
+        store.flush()
+
+        let metadata = directory.appendingPathComponent("clipboard.json")
+        XCTAssertFalse(store.isActivated)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: metadata.path),
+            "quitting during activation must not fabricate empty metadata"
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: preserved.path))
+
+        // A later launch must still treat the blob as preserved history, not an orphan.
+        let relaunched = activated(ClipboardStore(directory: directory, crypto: crypto))
+        XCTAssertTrue(relaunched.isMetadataCorrupt)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: preserved.path))
+    }
+
+    func testCancelledActivationDuringReconcileSkipsOrphanDeletion() throws {
+        let directory = tempDirectory()
+        let blobs = directory.appendingPathComponent("blobs", isDirectory: true)
+        let thumbs = directory.appendingPathComponent("thumbs", isDirectory: true)
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: thumbs, withIntermediateDirectories: true)
+        try Data("[]".utf8).write(to: directory.appendingPathComponent("clipboard.json"))
+        let blobFile = blobs.appendingPathComponent(UUID().uuidString)
+        let thumbFile = thumbs.appendingPathComponent(UUID().uuidString)
+        try Data("blob".utf8).write(to: blobFile)
+        try Data("thumb".utf8).write(to: thumbFile)
+
+        let entered = DispatchSemaphore(value: 0)
+        let gate = DispatchSemaphore(value: 0)
+        var first = true
+        var operations = ClipboardFileOperations()
+        operations.contents = { url in
+            if first, url.lastPathComponent == "blobs" {
+                first = false
+                entered.signal()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+        }
+
+        let store = ClipboardStore(
+            directory: directory,
+            crypto: ClipboardCrypto(key: SymmetricKey(size: .bits256)),
+            fileOperations: operations
+        )
+        store.activate()
+        XCTAssertTrue(waitUntil { entered.wait(timeout: .now()) == .success })
+        store.cancelActivation()
+        gate.signal()
+        settle(0.5)
+
+        XCTAssertFalse(store.isActivated)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: blobFile.path),
+            "cancelled activation must not delete blobs"
+        )
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: thumbFile.path),
+            "cancelled activation must not delete thumbnails"
+        )
+    }
+
+    func testFlushDuringActivationWithSavedHistorySkipsOrphanDeletionAndMetadataWrite() throws {
+        let directory = tempDirectory()
+        let key = SymmetricKey(size: .bits256)
+        let crypto = ClipboardCrypto(key: key)
+        seedHistory(directory, key: key, texts: ["saved one"])
+        let metadata = directory.appendingPathComponent("clipboard.json")
+        let originalMetadata = try Data(contentsOf: metadata)
+        let extraBlob = directory.appendingPathComponent("blobs").appendingPathComponent(UUID().uuidString)
+        try Data("unactivated file".utf8).write(to: extraBlob)
+
+        let entered = DispatchSemaphore(value: 0)
+        let gate = DispatchSemaphore(value: 0)
+        var first = true
+        var operations = ClipboardFileOperations()
+        operations.contents = { url in
+            if first, url.lastPathComponent == "blobs" {
+                first = false
+                entered.signal()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+        }
+
+        let store = ClipboardStore(
+            directory: directory,
+            crypto: crypto,
+            fileOperations: operations,
+            loadOnInit: false
+        )
+        store.activate()
+        XCTAssertTrue(waitUntil { entered.wait(timeout: .now()) == .success })
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { gate.signal() }
+        store.flush()
+
+        XCTAssertFalse(store.isActivated)
+        XCTAssertEqual(try Data(contentsOf: metadata), originalMetadata)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: extraBlob.path))
+    }
+
+    private func budgetEntry(preview: String, byteCount: Int) -> ClipboardEntry {
+        ClipboardEntry(
+            id: UUID(),
+            date: Date(timeIntervalSince1970: 1_700_000_000),
+            kind: .text,
+            preview: preview,
+            sourceBundleID: nil,
+            types: [NSPasteboard.PasteboardType.string.rawValue],
+            byteCount: byteCount,
+            fingerprint: preview
+        )
+    }
+
+    func testPartitionForBudgetHandlesIntMaxAndNegativeByteCountsWithoutTrapping() {
+        let huge = budgetEntry(preview: "huge", byteCount: Int.max)
+        let firstValid = budgetEntry(preview: "first", byteCount: 100)
+        let negative = budgetEntry(preview: "neg", byteCount: -500)
+        let minInt = budgetEntry(preview: "min", byteCount: Int.min)
+        let secondValid = budgetEntry(preview: "second", byteCount: 200)
+
+        let result = ClipboardStore.partitionForBudget(
+            [huge, firstValid, negative, minInt, secondValid],
+            maxEntries: 10,
+            maxBytes: 1_000
+        )
+        XCTAssertEqual(result.drop.map(\.preview), ["huge"])
+        XCTAssertEqual(result.keep.map(\.preview), ["first", "neg", "min", "second"])
+
+        // Saturating add must not trap when summing multiple Int.max entries.
+        let hugeA = budgetEntry(preview: "hugeA", byteCount: Int.max)
+        let hugeB = budgetEntry(preview: "hugeB", byteCount: Int.max)
+        let tiny = budgetEntry(preview: "tiny", byteCount: 1)
+        let maxBudgetResult = ClipboardStore.partitionForBudget(
+            [hugeA, hugeB, tiny],
+            maxEntries: 10,
+            maxBytes: Int.max
+        )
+        XCTAssertEqual(maxBudgetResult.keep.map(\.preview), ["hugeA"])
+        XCTAssertEqual(maxBudgetResult.drop.map(\.preview), ["hugeB", "tiny"])
+
+        // Negative byteCounts clamp to 0 and cannot reduce the running total.
+        let neg = budgetEntry(preview: "neg", byteCount: -1_000)
+        let a = budgetEntry(preview: "a", byteCount: 600)
+        let b = budgetEntry(preview: "b", byteCount: 600)
+        let clampedResult = ClipboardStore.partitionForBudget(
+            [neg, a, b],
+            maxEntries: 10,
+            maxBytes: 1_000
+        )
+        XCTAssertEqual(clampedResult.keep.map(\.preview), ["neg", "a"])
+        XCTAssertEqual(clampedResult.drop.map(\.preview), ["b"])
+    }
+
+    func testPruneToBudgetWithCorruptIntMaxAndNegativeByteCountsDoesNotTrap() throws {
+        let directory = tempDirectory()
+        let crypto = ClipboardCrypto(key: SymmetricKey(size: .bits256))
+        let blobs = directory.appendingPathComponent("blobs", isDirectory: true)
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+
+        let huge = budgetEntry(preview: "huge", byteCount: Int.max)
+        let negative = budgetEntry(preview: "negative", byteCount: -10_000)
+        let valid = budgetEntry(preview: "valid", byteCount: 100)
+
+        for entry in [huge, negative, valid] {
+            let sealed = try crypto.seal(Data(entry.preview.utf8))
+            try sealed.write(to: blobs.appendingPathComponent(entry.id.uuidString))
+        }
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([huge, negative, valid])
+            .write(to: directory.appendingPathComponent("clipboard.json"))
+
+        let store = activated(ClipboardStore(
+            directory: directory,
+            crypto: crypto,
+            maxBytes: 500,
+            maxEntries: 10
+        ))
+
+        XCTAssertEqual(store.entries.map(\.id), [negative.id, valid.id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: blobs.appendingPathComponent(huge.id.uuidString).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: blobs.appendingPathComponent(valid.id.uuidString).path))
+    }
 }
