@@ -196,6 +196,7 @@ final class TranscriptionPipeline {
     ) -> UInt64 {
         assert(Thread.isMainThread, "holdCaretSnapshotFromRecordingWillStart requires main thread")
         heldCaretToken &+= 1
+        if let route = engineSelector?.currentTakeRoute() { rememberTakeRoute(route, for: heldCaretToken) }
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let snapshot = CaretContext.snapshot(frontmostPID: pid)
         heldCaretSnapshot = snapshot
@@ -223,6 +224,10 @@ final class TranscriptionPipeline {
         if let token {
             voiceEditIntents.removeValue(forKey: token)
             unboundHoldTokens.remove(token)
+            // Every token-scoped clear ends that take (tap, cancel, discard,
+            // delivered stream), so its frozen route goes too and can't pile
+            // up and evict a take still in flight.
+            takeRoutes.removeValue(forKey: token)
             if heldCaretToken != token { return }
         } else {
             voiceEditIntents.removeAll()
@@ -253,6 +258,28 @@ final class TranscriptionPipeline {
     private func consumeVoiceEditIntent(matching token: UInt64) -> VoiceEditIntent? {
         voiceEditIntents.removeValue(forKey: token)
     }
+
+    /// Each take's route, frozen at recording start (audit H4). Main thread
+    /// only. Consumed by batch transcription, dropped by every token-scoped
+    /// `clearHeldCaretSnapshot`; the cap is only a backstop.
+    private var takeRoutes: [UInt64: TakeRoute] = [:]
+    private static let takeRouteCap = 16
+
+    func rememberTakeRoute(_ route: TakeRoute, for token: UInt64) {
+        takeRoutes[token] = route
+        if takeRoutes.count > Self.takeRouteCap, let oldest = takeRoutes.keys.min() {
+            takeRoutes.removeValue(forKey: oldest)
+        }
+    }
+
+    /// The take's frozen route, consumed once; nil for holds that never
+    /// recorded one (History retry passes its own).
+    private func takeTakeRoute(_ token: UInt64) -> TakeRoute? {
+        if Thread.isMainThread { return takeRoutes.removeValue(forKey: token) }
+        return DispatchQueue.main.sync { takeRoutes.removeValue(forKey: token) }
+    }
+
+    var test_takeRoutes: [UInt64: TakeRoute] { takeRoutes }
 
     /// Holds released with nothing editable focused. Their text goes to the
     /// editable field focused at insert, in any app, as ordinary dictation.
@@ -508,6 +535,7 @@ final class TranscriptionPipeline {
         sessionHeldToken providedToken: UInt64? = nil,
         sessionHeldSnapshot providedSnapshot: CaretContext.Snapshot? = nil,
         sessionHeldFrontmostPID providedPID: pid_t? = nil,
+        route explicitRoute: TakeRoute? = nil,
         onHoldAbandoned: (() -> Void)? = nil,
         completion originalCompletion: ((InjectPipelineResult) -> Void)? = nil
     ) {
@@ -532,7 +560,14 @@ final class TranscriptionPipeline {
                 providedSnapshot: providedSnapshot,
                 providedPID: providedPID
             )
-        if let cloudModel = selector.cloudModel,
+        // Where this take goes: History's choice, else the route frozen when
+        // it started recording, else (no recorded start) the current one.
+        // Never the live selector, so a Settings change mid-take can't
+        // redirect audio already recorded (audit H4).
+        let take = explicitRoute
+            ?? (providedToken == nil ? nil : takeTakeRoute(sessionHeldToken))
+            ?? selector.currentTakeRoute()
+        if let cloudModel = take.cloudModel,
            let key = selector.apiKeyProvider?(cloudModel.provider),
            !key.isEmpty,
            selector.providerHealth.allowsBatch(for: cloudModel.provider) == false {
@@ -541,6 +576,7 @@ final class TranscriptionPipeline {
             vlog("cloud skipped [cloud:\(cloudModel.provider.rawValue)] — provider refusing; using local")
             onCloudSkippedForOutage?(cloudModel.provider)
             transcribeLocally(
+                take: take,
                 audioURL: audioURL,
                 audioPath: audioPath,
                 replaceHistoryEntryID: replaceID,
@@ -551,7 +587,7 @@ final class TranscriptionPipeline {
             )
             return
         }
-        if let cloudModel = selector.cloudModel,
+        if let cloudModel = take.cloudModel,
            let key = selector.apiKeyProvider?(cloudModel.provider),
            !key.isEmpty {
             let engineTag = "cloud:\(cloudModel.provider.rawValue)"
@@ -616,6 +652,7 @@ final class TranscriptionPipeline {
                         vlog("cloud transcription error [\(engineTag)]: \(error.localizedDescription) — falling back to local")
                     }
                     self.transcribeLocally(
+                        take: take,
                         audioURL: audioURL,
                         audioPath: audioPath,
                         replaceHistoryEntryID: replaceID,
@@ -631,6 +668,7 @@ final class TranscriptionPipeline {
         }
 
         transcribeLocally(
+            take: take,
             audioURL: audioURL,
             audioPath: audioPath,
             replaceHistoryEntryID: replaceID,
@@ -720,6 +758,7 @@ final class TranscriptionPipeline {
     }
 
     private func transcribeLocally(
+        take: TakeRoute,
         audioURL: URL,
         audioPath: String?,
         replaceHistoryEntryID: UUID?,
@@ -735,7 +774,10 @@ final class TranscriptionPipeline {
             return
         }
 
-        let engine = localEngineProvider?() ?? selector.makeEngine()
+        // The take's own server or local model: a cloud take that falls
+        // back here uses this Mac, never a server switched on since.
+        let engine = localEngineProvider?() ?? selector.makeEngine(for: take.route == .cloud
+            ? .thisMac(take.localModel) : take)
         logger.info("Transcribing \(audioURL.lastPathComponent) with engine '\(engine.id)'")
 
         Task {

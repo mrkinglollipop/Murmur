@@ -346,7 +346,10 @@ final class HistoryStore: ObservableObject {
     /// A failed retry preserves any previous usable transcript.
     /// Passes `replaceEntryID` through the transcription pipeline so concurrent
     /// live dictation cannot steal the slot via a global pending flag.
-    func retryTranscription(id: UUID, asrSelector: ASREngineSelector, completion: (() -> Void)? = nil) {
+    /// `route` nil retries where the take went before (`TakeRoute.recorded`),
+    /// so a retry never sends audio somewhere new unless the person picked it.
+    func retryTranscription(id: UUID, asrSelector: ASREngineSelector, route: TakeRoute? = nil,
+                            completion: (() -> Void)? = nil) {
         func start() {
             guard let entry = self.entries.first(where: { $0.id == id }),
                   let path = entry.audioPath,
@@ -356,7 +359,8 @@ final class HistoryStore: ObservableObject {
             }
 
             let url = URL(fileURLWithPath: path)
-            asrSelector.transcribeAndLog(audioURL: url, replaceHistoryEntryID: id) { _ in
+            let take = route ?? asrSelector.recordedTakeRoute(engineID: entry.engine)
+            asrSelector.transcribeAndLog(audioURL: url, replaceHistoryEntryID: id, route: take) { _ in
                 completion?()
             }
         }

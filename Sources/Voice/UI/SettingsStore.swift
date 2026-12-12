@@ -1043,6 +1043,9 @@ final class SettingsStore: ObservableObject {
         asrEngineSelector?.reloadSelfHostedConfig = { [defaults, readSecret] in
             SelfHostedConnection.current(defaults: defaults, readToken: readSecret)
         }
+        asrEngineSelector?.savedSelfHostedConfig = { [defaults, readSecret] in
+            SelfHostedConnection.saved(defaults: defaults, readToken: readSecret)
+        }
         asrEngineSelector?.selfHostedFallbackToLocal = SelfHostedConnection.fallbackEnabled(defaults)
         NotificationCenter.default.post(name: .murmurEngineRouteChanged, object: nil)
     }

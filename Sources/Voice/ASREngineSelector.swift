@@ -312,25 +312,61 @@ final class ASREngineSelector {
         lastRetainedRecordingURL = url
     }
 
+    /// The saved server whatever the route (`SelfHostedConnection.saved`),
+    /// for History's "as before" retry. Wired by `SettingsStore`.
+    var savedSelfHostedConfig: (() -> SelfHostedConfig?)?
+
+    /// Where a take starting now goes. `SettingsStore` keeps `cloudModel`
+    /// and `selfHostedConfig` mutually exclusive (`EngineRouteStore`).
+    func currentTakeRoute() -> TakeRoute {
+        if let cloudModel {
+            return TakeRoute(route: .cloud, cloudModel: cloudModel, server: nil,
+                             fallbackToLocal: true, localModel: selectedModel)
+        }
+        if let selfHostedConfig {
+            return TakeRoute(route: .myMac, cloudModel: nil, server: selfHostedConfig,
+                             fallbackToLocal: selfHostedFallbackToLocal, localModel: selectedModel)
+        }
+        return .thisMac(selectedModel)
+    }
+
+    /// Where a History entry's audio went, for "Retry (as before)".
+    func recordedTakeRoute(engineID: String) -> TakeRoute {
+        TakeRoute.recorded(engineID: engineID, localModel: selectedModel,
+                           savedServer: { [weak self] in self?.savedSelfHostedConfig?() },
+                           fallbackToLocal: selfHostedFallbackToLocal,
+                           preferredCloudModel: cloudModel)
+    }
+
     /// Returns a concrete engine instance for the current selection, reusing
     /// a cached instance when one already exists for that specific model.
     /// Refreshes WhisperKit language on cache hit so a Settings language
     /// change applies without rebuilding the CoreML engine.
     func makeEngine() -> any ASREngine {
-        if var config = selfHostedConfig {
-            if config.needsRepair, let fresh = reloadSelfHostedConfig?() { config = fresh }
+        makeEngine(for: currentTakeRoute())
+    }
+
+    /// The non-cloud engine for one take: its server (with this Mac as the
+    /// fallback when allowed) or its local model.
+    func makeEngine(for take: TakeRoute) -> any ASREngine {
+        if var config = take.server {
+            if config.needsRepair, let fresh = reloadSelfHostedConfig?(), fresh.baseURL == config.baseURL {
+                config = fresh
+            }
+            let model = take.localModel
             return SelfHostedEngine(
                 config: config,
                 language: selectedLanguage,
                 removeFillers: removeFillerWordsEnabled,
-                fallback: selfHostedFallbackToLocal ? { [unowned self] in self.localEngine() } : nil
+                fallback: take.fallbackToLocal ? { [unowned self] in self.localEngine(model) } : nil
             )
         }
-        return localEngine()
+        return localEngine(take.localModel)
     }
 
-    /// The engine for the selected LOCAL model (cached per model).
-    private func localEngine() -> any ASREngine {
+    /// The engine for a LOCAL model (cached per model). The parameter
+    /// shadows `self.selectedModel` on purpose: a take uses its own model.
+    private func localEngine(_ selectedModel: LocalModel) -> any ASREngine {
         if let cached = engineCache[selectedModel] {
             if let wk = cached as? WhisperKitEngine {
                 wk.language = selectedLanguage
@@ -509,6 +545,7 @@ final class ASREngineSelector {
         sessionHeldToken: UInt64? = nil,
         sessionHeldSnapshot: CaretContext.Snapshot? = nil,
         sessionHeldFrontmostPID: pid_t? = nil,
+        route: TakeRoute? = nil,
         completion: ((TranscriptionPipeline.InjectPipelineResult) -> Void)? = nil
     ) {
         pipeline.transcribeAndLog(
@@ -518,6 +555,7 @@ final class ASREngineSelector {
             sessionHeldToken: sessionHeldToken,
             sessionHeldSnapshot: sessionHeldSnapshot,
             sessionHeldFrontmostPID: sessionHeldFrontmostPID,
+            route: route,
             completion: completion
         )
     }
