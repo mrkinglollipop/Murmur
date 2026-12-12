@@ -342,11 +342,11 @@ private struct UseAnotherMacView: View {
         pairTask?.cancel()
         isPairing = true
         pairError = nil
-        let code = self.code
+        let pairingCode = code
         pairTask = Task { @MainActor in
             defer { if pairAttempts.isCurrent(attempt) { isPairing = false; pairTask = nil } }
             do {
-                let result = try await MacServerPairing.pair(baseURL: url, code: code)
+                let result = try await MacServerPairing.pair(baseURL: url, code: pairingCode)
                 // Cancelled, superseded or left while waiting: save nothing.
                 guard pairAttempts.isCurrent(attempt), !Task.isCancelled else { return }
                 // Throws (and saves nothing) if the key didn't reach the Keychain.
