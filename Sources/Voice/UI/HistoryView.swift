@@ -279,15 +279,29 @@ struct HistoryView: View {
 
                 Group {
                     if entry.audioPath != nil, !retries.contains(entry.id) {
-                        Button {
-                            retryEntry(entry)
-                        } label: {
-                            Text("Retry")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(Theme.primary)
+                        if let choices = retryChoices(entry), choices.count > 1 {
+                            Menu {
+                                retryMenuItems(entry, choices)
+                            } label: {
+                                Text("Retry")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(Theme.primary)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .help("Transcribe the recording again and save the result in History")
+                        } else {
+                            Button {
+                                retryEntry(entry)
+                            } label: {
+                                Text("Retry")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(Theme.primary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Transcribe the recording again and save the result in History")
                         }
-                        .buttonStyle(.plain)
-                        .help("Transcribe the recording again and save the result in History")
                     } else if retries.contains(entry.id) {
                         ProgressView()
                             .controlSize(.small)
@@ -360,8 +374,13 @@ struct HistoryView: View {
                 Button("Edit") { beginEdit(entry) }
                 Button("Copy") { copyEntry(entry) }
                 if entry.audioPath != nil {
-                    Button("Retry") { retryEntry(entry) }
-                        .disabled(retries.contains(entry.id))
+                    if let choices = retryChoices(entry), choices.count > 1 {
+                        retryMenuItems(entry, choices)
+                            .disabled(retries.contains(entry.id))
+                    } else {
+                        Button("Retry") { retryEntry(entry) }
+                            .disabled(retries.contains(entry.id))
+                    }
                 }
                 Divider()
                 Button("Delete", role: .destructive) {
@@ -472,9 +491,29 @@ struct HistoryView: View {
         }
     }
 
-    private func retryEntry(_ entry: HistoryEntry) {
+    /// Where a retry can go: first where the take went before, then the
+    /// current engine when that is somewhere else (named, so uploading a
+    /// take recorded on this Mac is always an explicit choice).
+    private func retryChoices(_ entry: HistoryEntry) -> [TakeRoute]? {
+        guard let selector = asrEngineSelector() else { return nil }
+        let before = selector.recordedTakeRoute(engineID: entry.engine)
+        let now = selector.currentTakeRoute()
+        return before.sameDestination(as: now) ? [before] : [before, now]
+    }
+
+    @ViewBuilder
+    private func retryMenuItems(_ entry: HistoryEntry, _ choices: [TakeRoute]) -> some View {
+        let serverName = VoiceDefaults.shared.string(forKey: MacShare.pairedServerNameKey)
+        ForEach(Array(choices.enumerated()), id: \.offset) { index, route in
+            Button(route.retryTitle(asBefore: index == 0, serverName: serverName)) {
+                retryEntry(entry, route: route)
+            }
+        }
+    }
+
+    private func retryEntry(_ entry: HistoryEntry, route: TakeRoute? = nil) {
         guard let selector = asrEngineSelector(), retries.begin(entry.id) else { return }
-        store.retryTranscription(id: entry.id, asrSelector: selector) {
+        store.retryTranscription(id: entry.id, asrSelector: selector, route: route) {
             DispatchQueue.main.async {
                 retries.finish(entry.id)
             }

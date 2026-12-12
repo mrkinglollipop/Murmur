@@ -123,3 +123,70 @@ struct EngineRouteStatus: Equatable {
         }
     }
 }
+
+// MARK: - Route per take (audit batch 2, H4)
+
+/// Where one take goes, frozen when recording starts. The pipeline, its
+/// cloud-to-local recovery and stream-to-batch fallbacks all use the take's
+/// route, so changing Settings while a take is processing can't send audio
+/// recorded for this Mac to a cloud provider or a server.
+struct TakeRoute: Equatable {
+    var route: EngineRoute
+    /// Set only for `.cloud`.
+    var cloudModel: CloudModel?
+    /// Set only for `.myMac` with a saved server.
+    var server: SelfHostedConfig?
+    var fallbackToLocal: Bool
+    var localModel: LocalModel
+
+    static func thisMac(_ model: LocalModel) -> TakeRoute {
+        TakeRoute(route: .thisMac, cloudModel: nil, server: nil, fallbackToLocal: true, localModel: model)
+    }
+
+    /// Where a finished take went, read back from the engine id History
+    /// stored: "cloud:<provider>[-streaming]", "server:…", else a local
+    /// engine. A take that fell back to this Mac stored the local engine's
+    /// id, so a retry never sends audio further than it already went.
+    static func recorded(engineID: String, localModel: LocalModel, savedServer: () -> SelfHostedConfig?,
+                         fallbackToLocal: Bool, preferredCloudModel: CloudModel?) -> TakeRoute {
+        if engineID.hasPrefix("cloud:") {
+            var name = String(engineID.dropFirst("cloud:".count)).lowercased()
+            if name.hasSuffix("-streaming") { name.removeLast("-streaming".count) }
+            if let provider = CloudProvider.allCases.first(where: { $0.rawValue.lowercased() == name }) {
+                let model = preferredCloudModel.flatMap { $0.provider == provider ? $0 : nil }
+                    ?? CloudModel.selectable.first { $0.provider == provider }
+                    ?? CloudModel.allCases.first { $0.provider == provider }
+                if let model {
+                    return TakeRoute(route: .cloud, cloudModel: model, server: nil,
+                                     fallbackToLocal: true, localModel: localModel)
+                }
+            }
+        }
+        // Read lazily: it touches the Keychain, and History asks per row.
+        if engineID.hasPrefix("server:"), let savedServer = savedServer() {
+            return TakeRoute(route: .myMac, cloudModel: nil, server: savedServer,
+                             fallbackToLocal: fallbackToLocal, localModel: localModel)
+        }
+        return .thisMac(localModel)
+    }
+
+    /// Same destination (ignores the local model, which never leaves this Mac).
+    func sameDestination(as other: TakeRoute) -> Bool {
+        route == other.route && cloudModel?.provider == other.cloudModel?.provider
+            && server?.baseURL == other.server?.baseURL
+    }
+
+    /// History retry menu wording.
+    func retryTitle(asBefore: Bool, serverName: String?) -> String {
+        let suffix = asBefore ? " (as before)" : ""
+        switch route {
+        case .thisMac:
+            return "Retry on this Mac" + suffix
+        case .myMac:
+            return "Retry with \(serverName ?? "My Mac server")" + suffix
+        case .cloud:
+            let name = cloudModel?.provider.shortName ?? "the cloud"
+            return "Retry with \(name)" + suffix + " · audio leaves this Mac"
+        }
+    }
+}
