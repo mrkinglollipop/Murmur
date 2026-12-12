@@ -1276,6 +1276,30 @@ final class SettingsStore: ObservableObject {
     /// recovery), rather than the old behavior of silently downloading on
     /// first transcription. No-op for the Parakeet sidecar model and for
     /// models already downloaded.
+    /// The model dictation would switch to if the selected local model were
+    /// deleted now, or nil when no other local model is downloaded.
+    func replacementIfDeleting(
+        _ model: LocalModel,
+        lookup: (LocalModel) -> LocalModel? = ModelManager.firstDownloadedModelOtherThan
+    ) -> LocalModel? {
+        guard selectedLocalModel == model else { return nil }
+        return lookup(model)
+    }
+
+    /// Call right after deleting `model`: when it was the selected local model,
+    /// moves the selection to another downloaded one so dictation keeps working.
+    /// Returns the model switched to, or nil when nothing needed (or was
+    /// possible) to switch.
+    @discardableResult
+    func switchAwayFromDeleted(
+        _ model: LocalModel,
+        lookup: (LocalModel) -> LocalModel? = ModelManager.firstDownloadedModelOtherThan
+    ) -> LocalModel? {
+        guard let replacement = replacementIfDeleting(model, lookup: lookup) else { return nil }
+        selectedLocalModel = replacement
+        return replacement
+    }
+
     private func ensureSelectedModelDownloaded() {
         guard let modelManager else { return }
         modelManager.downloadIfNeeded(selectedLocalModel)

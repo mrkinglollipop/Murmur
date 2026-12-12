@@ -48,6 +48,10 @@ struct PinnedDownload: Equatable {
     let sha256: String
 }
 
+enum CohereRuntimeLog {
+    static let logger = Logger(subsystem: "com.matt.voice-dictation", category: "cohere")
+}
+
 // MARK: - Runtime (private Python + venv + paths)
 
 /// Everything Murmur needs on disk to run Cohere Transcribe 2 through MLX:
@@ -88,20 +92,121 @@ enum CohereRuntime {
     static var installMarkerVersion: String { "\(pythonVersion)-\(pythonBuildTag)-\(mlxAudioCommit.prefix(12))-l2" }  // l2 = dependency lock revision
 
     // MARK: Paths
+    //
+    // Layout: `Cohere/runtime/<version>-<build>/{python,venv,.installed}`. A
+    // python venv records absolute paths and cannot be moved, so an upgrade or
+    // repair is built in its own brand-new directory at its final location.
+    // Only when it is complete and verified does it become the active runtime,
+    // and only then are older ones removed. A failed, cancelled or offline
+    // upgrade therefore never touches the runtime that already works.
+    // Installs from before this layout (`Cohere/python`, `Cohere/venv`,
+    // `Cohere/.installed-<version>`) are still recognised as runtimes.
 
     static var rootDirectory: URL {
         VoicePaths.applicationSupportVoiceDirectory.appendingPathComponent("Cohere", isDirectory: true)
     }
-    static var pythonDirectory: URL { rootDirectory.appendingPathComponent("python", isDirectory: true) }
-    static var basePython: URL { pythonDirectory.appendingPathComponent("bin/python3") }
-    static var venvDirectory: URL { rootDirectory.appendingPathComponent("venv", isDirectory: true) }
-    static var venvPython: URL { venvDirectory.appendingPathComponent("bin/python3") }
+    static var runtimesDirectory: URL { rootDirectory.appendingPathComponent("runtime", isDirectory: true) }
     static var hubDirectory: URL { rootDirectory.appendingPathComponent("hub", isDirectory: true) }
-    static var installMarker: URL { rootDirectory.appendingPathComponent(".installed-\(installMarkerVersion)") }
 
-    static var isInstalled: Bool {
+    /// One complete runtime on disk (private Python + venv with `mlx-audio`).
+    struct InstalledRuntime: Equatable {
+        let directory: URL
+        let version: String
+        var pythonDirectory: URL { directory.appendingPathComponent("python", isDirectory: true) }
+        var basePython: URL { pythonDirectory.appendingPathComponent("bin/python3") }
+        var venvDirectory: URL { directory.appendingPathComponent("venv", isDirectory: true) }
+        var venvPython: URL { venvDirectory.appendingPathComponent("bin/python3") }
+        var markerFile: URL { directory.appendingPathComponent(".installed") }
+    }
+
+    /// Every complete runtime under `root`: those matching the pinned version
+    /// first, then the rest newest first.
+    static func installedRuntimes(in root: URL, preferring version: String = installMarkerVersion) -> [InstalledRuntime] {
         let fm = FileManager.default
-        return fm.fileExists(atPath: installMarker.path) && fm.isExecutableFile(atPath: venvPython.path)
+        var found: [(runtime: InstalledRuntime, modified: Date)] = []
+
+        let runtimes = root.appendingPathComponent("runtime", isDirectory: true)
+        let children = (try? fm.contentsOfDirectory(at: runtimes, includingPropertiesForKeys: nil)) ?? []
+        for directory in children {
+            var candidate = InstalledRuntime(directory: directory, version: "")
+            guard let raw = try? String(contentsOf: candidate.markerFile, encoding: .utf8) else { continue }
+            let marker = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !marker.isEmpty else { continue }
+            candidate = InstalledRuntime(directory: directory, version: marker)
+            guard fm.isExecutableFile(atPath: candidate.venvPython.path) else { continue }
+            found.append((candidate, modificationDate(candidate.markerFile)))
+        }
+
+        // Pre-`runtime/` installs: `.installed-<version>` beside `python/` and `venv/`.
+        let rootNames = (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
+        for name in rootNames where name.hasPrefix(".installed-") {
+            let legacy = InstalledRuntime(directory: root, version: String(name.dropFirst(".installed-".count)))
+            guard fm.isExecutableFile(atPath: legacy.venvPython.path) else { continue }
+            found.append((legacy, modificationDate(root.appendingPathComponent(name))))
+        }
+
+        return found.sorted { lhs, rhs in
+            let lhsCurrent = lhs.runtime.version == version
+            let rhsCurrent = rhs.runtime.version == version
+            if lhsCurrent != rhsCurrent { return lhsCurrent }
+            return lhs.modified > rhs.modified
+        }.map(\.runtime)
+    }
+
+    private static func modificationDate(_ url: URL) -> Date {
+        (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+    }
+
+    /// The runtime to use right now: the first complete one that has not
+    /// failed its import check. Falls back to an older runtime when the pinned
+    /// version is not installed (yet), so an interrupted upgrade never leaves
+    /// the person without a local engine.
+    static var activeRuntime: InstalledRuntime? {
+        let broken = health.brokenPaths
+        return installedRuntimes(in: rootDirectory).first { !broken.contains($0.directory.path) }
+    }
+
+    /// Where the next install is built. Never an existing directory.
+    static func newBuildDirectory(in root: URL = rootDirectory) -> URL {
+        root.appendingPathComponent("runtime", isDirectory: true)
+            .appendingPathComponent("\(installMarkerVersion)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    }
+
+    /// Placeholder used when nothing is installed, so callers get a path that
+    /// simply does not exist instead of an optional.
+    private static var missingVenvPython: URL {
+        runtimesDirectory.appendingPathComponent("none/venv/bin/python3")
+    }
+    static var venvPython: URL { activeRuntime?.venvPython ?? missingVenvPython }
+
+    static var isInstalled: Bool { activeRuntime != nil }
+
+    enum EngineStatus: Equatable {
+        case ready, updating, broken, notInstalled
+
+        var summary: String {
+            switch self {
+            case .ready:
+                return "Ready. Reinstalling keeps your downloaded models."
+            case .updating:
+                return "Ready. A newer version installs in the background; the current one keeps working until then."
+            case .broken:
+                return "Damaged: it failed its self-check. Reinstall to fix it. Your downloaded models are kept."
+            case .notInstalled:
+                return "Not installed yet. It also sets up on its own when you download a Cohere model."
+            }
+        }
+    }
+
+    static var engineStatus: EngineStatus {
+        if isInstalled { return hasOlderRuntimeOnly ? .updating : .ready }
+        return health.brokenPaths.isEmpty ? .notInstalled : .broken
+    }
+
+    /// A working runtime is present but older than the one this app pins.
+    static var hasOlderRuntimeOnly: Bool {
+        guard let active = activeRuntime else { return false }
+        return active.version != installMarkerVersion
     }
 
     static func resolveScriptURL(bundledURL: URL?, appBundleURL: URL) -> URL? {
@@ -200,7 +305,112 @@ enum CohereRuntime {
               (try? JSONSerialization.jsonObject(with: config)) is [String: Any] else {
             return (false, nil)
         }
+        // A file can be non-empty and still truncated or damaged. These checks
+        // read only the headers, so they are cheap enough for every status poll.
+        guard jsonObjectIsComplete(snapshot.appendingPathComponent("tokenizer.json").resolvingSymlinksInPath()),
+              safetensorsIsComplete(snapshot.appendingPathComponent("model.safetensors").resolvingSymlinksInPath()) else {
+            return (false, nil)
+        }
         return (true, directorySize(repoDir))
+    }
+
+    /// Structural check of a `.safetensors` file: an 8-byte little-endian
+    /// header length, a JSON header, and tensor data that ends exactly at the
+    /// end of the file. A truncated or overwritten download fails this.
+    static func safetensorsIsComplete(_ file: URL) -> Bool {
+        guard let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map({ UInt64($0) }),
+              size > 8,
+              let handle = try? FileHandle(forReadingFrom: file) else { return false }
+        defer { try? handle.close() }
+        guard let prefix = try? handle.read(upToCount: 8), prefix.count == 8 else { return false }
+        var headerLength: UInt64 = 0
+        for (index, byte) in prefix.enumerated() { headerLength |= UInt64(byte) << (8 * UInt64(index)) }
+        guard headerLength > 1, headerLength <= 64 * 1024 * 1024, 8 + headerLength <= size,
+              let headerData = try? handle.read(upToCount: Int(headerLength)),
+              UInt64(headerData.count) == headerLength,
+              let header = (try? JSONSerialization.jsonObject(with: headerData)) as? [String: Any] else {
+            return false
+        }
+        var dataEnd: UInt64 = 0
+        var tensors = 0
+        for (name, value) in header where name != "__metadata__" {
+            guard let entry = value as? [String: Any],
+                  let offsets = entry["data_offsets"] as? [NSNumber], offsets.count == 2,
+                  offsets[0].int64Value >= 0, offsets[1].int64Value >= offsets[0].int64Value else { return false }
+            dataEnd = max(dataEnd, UInt64(offsets[1].int64Value))
+            tensors += 1
+        }
+        return tensors > 0 && 8 + headerLength + dataEnd == size
+    }
+
+    /// Cheap truncation check for a JSON object file: it must start with `{`
+    /// and end with `}` (ignoring whitespace).
+    static func jsonObjectIsComplete(_ file: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 1), head.first == UInt8(ascii: "{") else { return false }
+        guard let end = try? handle.seekToEnd(), end > 0 else { return false }
+        let tailLength = min(end, 64)
+        guard (try? handle.seek(toOffset: end - tailLength)) != nil,
+              let tail = try? handle.read(upToCount: Int(tailLength)) else { return false }
+        let whitespace: Set<UInt8> = [0x20, 0x0A, 0x0D, 0x09]
+        guard let last = tail.last(where: { !whitespace.contains($0) }) else { return false }
+        return last == UInt8(ascii: "}")
+    }
+
+    enum WeightsHealth: Equatable {
+        case absent       // nothing cached for this model
+        case incomplete   // a download that never finished; resuming fixes it
+        case damaged      // looks complete but is truncated or fails its checksum
+        case healthy
+    }
+
+    /// Full integrity check for one model's cached weights, for the repair
+    /// path (hashing a few GB takes seconds, so it is not run on every poll).
+    /// Hugging Face names large-file blobs after their SHA-256, so a blob
+    /// whose content does not hash to its own name is damaged.
+    static func weightsHealth(repo: String, hub: URL, revision: String? = nil) -> WeightsHealth {
+        let repoDir = hub.appendingPathComponent(hubFolderName(forRepo: repo), isDirectory: true)
+        guard FileManager.default.fileExists(atPath: repoDir.path) else { return .absent }
+        if snapshotInfo(repo: repo, hub: hub, revision: revision).complete {
+            if blobChecksumsMatch(repo: repo, hub: hub) { return .healthy }
+            return .damaged
+        }
+        // Not complete: damaged if the three files are all present (non-empty)
+        // yet fail the structural checks; otherwise it is a partial download.
+        return filesPresentButInvalid(repo: repo, hub: hub) ? .damaged : .incomplete
+    }
+
+    private static func snapshotDirectory(repo: String, hub: URL) -> URL? {
+        let repoDir = hub.appendingPathComponent(hubFolderName(forRepo: repo), isDirectory: true)
+        guard let ref = try? String(contentsOf: repoDir.appendingPathComponent("refs/main"), encoding: .utf8) else { return nil }
+        let revision = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !revision.isEmpty else { return nil }
+        return repoDir.appendingPathComponent("snapshots/\(revision)", isDirectory: true)
+    }
+
+    private static func filesPresentButInvalid(repo: String, hub: URL) -> Bool {
+        guard let snapshot = snapshotDirectory(repo: repo, hub: hub) else { return false }
+        let weights = snapshot.appendingPathComponent("model.safetensors").resolvingSymlinksInPath()
+        let size = (try? weights.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        // An unfinished download has no final weights file yet (the partial
+        // lives in blobs/*.incomplete); a final file that fails the check is damage.
+        if size > 0 && !safetensorsIsComplete(weights) { return true }
+        let tokenizer = snapshot.appendingPathComponent("tokenizer.json").resolvingSymlinksInPath()
+        let tokenizerSize = (try? tokenizer.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        return tokenizerSize > 0 && !jsonObjectIsComplete(tokenizer)
+    }
+
+    private static func blobChecksumsMatch(repo: String, hub: URL) -> Bool {
+        guard let snapshot = snapshotDirectory(repo: repo, hub: hub) else { return false }
+        for name in ["config.json", "tokenizer.json", "model.safetensors"] {
+            let blob = snapshot.appendingPathComponent(name).resolvingSymlinksInPath()
+            let expected = blob.lastPathComponent
+            // Only LFS blobs are named by SHA-256 (64 hex digits).
+            guard expected.count == 64, expected.allSatisfy({ "0123456789abcdef".contains($0) }) else { continue }
+            guard let actual = try? sha256Hex(of: blob), actual == expected else { return false }
+        }
+        return true
     }
 
     static func directorySize(_ url: URL) -> Int64 {
@@ -234,17 +444,38 @@ enum CohereRuntime {
 
     // MARK: Install
 
-    /// Creates the private venv and installs the pinned `mlx-audio`. Serialized
-    /// and idempotent: concurrent callers share one install.
+    /// Installs the runtime when none is usable. Serialized and idempotent:
+    /// concurrent callers share one install.
     static func ensureInstalled() async throws {
-        try await CohereInstaller.shared.ensureInstalled()
+        try await CohereInstaller.shared.run(.ifMissing)
+    }
+
+    /// Builds the pinned runtime beside the current one when the current one is
+    /// older. The old runtime keeps working until the new one is verified.
+    static func upgradeIfStale() async throws {
+        try await CohereInstaller.shared.run(.ifStale)
+    }
+
+    /// Repair: builds a fresh runtime and swaps it in only when it passes the
+    /// import check. A failed attempt (offline, disk full) changes nothing.
+    static func reinstall() async throws {
+        try await CohereInstaller.shared.run(.force)
+    }
+
+    enum InstallMode: Equatable { case ifMissing, ifStale, force }
+
+    static func needsInstall(_ mode: InstallMode) -> Bool {
+        switch mode {
+        case .ifMissing: return !isInstalled
+        case .ifStale: return !isInstalled || hasOlderRuntimeOnly
+        case .force: return true
+        }
     }
 
     fileprivate static func performInstall() async throws {
-        if isInstalled { return }
         let fm = FileManager.default
         try fm.createDirectory(
-            at: rootDirectory,
+            at: runtimesDirectory,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
@@ -255,20 +486,20 @@ enum CohereRuntime {
         values.isExcludedFromBackup = true
         try? root.setResourceValues(values)
 
-        // Rebuild from scratch: partial or older runtimes are never reused.
-        try? fm.removeItem(at: pythonDirectory)
-        try? fm.removeItem(at: venvDirectory)
-        if let stale = try? fm.contentsOfDirectory(atPath: rootDirectory.path) {
-            for name in stale where name.hasPrefix(".installed-") {
-                try? fm.removeItem(at: rootDirectory.appendingPathComponent(name))
-            }
-        }
+        // Leftovers of a build that crashed or was cancelled hard (no marker).
+        removeUnfinishedBuilds()
+
+        let build = newBuildDirectory()
+        var finished = false
+        defer { if !finished { try? fm.removeItem(at: build) } }
+        try fm.createDirectory(at: build, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let runtime = InstalledRuntime(directory: build, version: installMarkerVersion)
 
         let work = fm.temporaryDirectory.appendingPathComponent("murmur-cohere-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: work) }
 
-        // 1. Standalone Python (verified, then unpacked to Cohere/python).
+        // 1. Standalone Python (verified, then unpacked to <build>/python).
         let pythonTar = try await fetchVerified(pythonArchive, into: work)
         let unpack = work.appendingPathComponent("python-unpacked", isDirectory: true)
         try fm.createDirectory(at: unpack, withIntermediateDirectories: true)
@@ -285,12 +516,12 @@ enum CohereRuntime {
         guard fm.isExecutableFile(atPath: unpackedPython.appendingPathComponent("bin/python3").path) else {
             throw CohereError.runtimeInstallFailed("the Python archive had an unexpected layout")
         }
-        try fm.moveItem(at: unpackedPython, to: pythonDirectory)
+        try fm.moveItem(at: unpackedPython, to: runtime.pythonDirectory)
 
         // 2. Private venv on that Python.
         let venv = try await CohereProcess.run(
-            executable: basePython,
-            arguments: ["-m", "venv", venvDirectory.path],
+            executable: runtime.basePython,
+            arguments: ["-m", "venv", runtime.venvDirectory.path],
             timeout: 120
         )
         guard venv.status == 0 else {
@@ -304,7 +535,7 @@ enum CohereRuntime {
             throw CohereError.runtimeInstallFailed("the dependency lock file is missing from the app bundle")
         }
         let deps = try await CohereProcess.run(
-            executable: venvPython,
+            executable: runtime.venvPython,
             arguments: ["-I", "-m", "pip", "--isolated", "install", "--disable-pip-version-check", "--no-input",
                         "--only-binary", ":all:", "--require-hashes", "--no-deps", "-r", lock.path],
             timeout: 1200
@@ -314,7 +545,7 @@ enum CohereRuntime {
         }
         let mlxTar = try await fetchVerified(mlxAudioArchive, into: work, fileName: "mlx-audio.tar.gz")
         let pip = try await CohereProcess.run(
-            executable: venvPython,
+            executable: runtime.venvPython,
             arguments: ["-I", "-m", "pip", "--isolated", "install", "--disable-pip-version-check", "--no-input",
                         "--no-deps", "--no-build-isolation", mlxTar.path],
             timeout: 600
@@ -323,17 +554,122 @@ enum CohereRuntime {
             throw CohereError.runtimeInstallFailed("pip install failed (\(pip.errorTail))")
         }
 
-        let check = try await CohereProcess.run(
-            executable: venvPython,
-            arguments: ["-I", "-c", "import mlx_audio.stt.models.cohere_asr_v2"],
-            timeout: 120
-        )
-        guard check.status == 0 else {
-            throw CohereError.runtimeInstallFailed("installed mlx-audio does not include Cohere Transcribe 2 (\(check.errorTail))")
+        // 4. The new runtime must import Cohere Transcribe 2 before it can be
+        //    used. Only then is the marker written, which is what makes it a
+        //    candidate runtime at all.
+        let check = await smokeTest(runtime)
+        guard check.ok else {
+            throw CohereError.runtimeInstallFailed("installed mlx-audio does not include Cohere Transcribe 2 (\(check.detail))")
         }
-
-        guard fm.createFile(atPath: installMarker.path, contents: Data(installMarkerVersion.utf8)) else {
+        try Task.checkCancellation()
+        guard fm.createFile(atPath: runtime.markerFile.path, contents: Data(installMarkerVersion.utf8)) else {
             throw CohereError.runtimeInstallFailed("could not write the install marker")
+        }
+        finished = true
+        health.markVerified(build.path)
+
+        // 5. The swap is done (the new runtime now sorts first). Retire the
+        //    old ones, unless a dictation still has one open: the next launch
+        //    sweeps them instead.
+        if await CohereWorker.shared.shutdownIfIdle() {
+            sweepSuperseded(keeping: runtime)
+        }
+    }
+
+    /// Removes runtime directories that never got a marker.
+    static func removeUnfinishedBuilds(in root: URL = rootDirectory) {
+        let fm = FileManager.default
+        let runtimes = root.appendingPathComponent("runtime", isDirectory: true)
+        for directory in (try? fm.contentsOfDirectory(at: runtimes, includingPropertiesForKeys: nil)) ?? [] {
+            let marker = InstalledRuntime(directory: directory, version: "").markerFile
+            if !fm.fileExists(atPath: marker.path) { try? fm.removeItem(at: directory) }
+        }
+    }
+
+    /// Deletes every runtime except `keeping`: other `runtime/` builds and the
+    /// pre-`runtime/` layout. Never touches the model cache.
+    static func sweepSuperseded(keeping: InstalledRuntime, in root: URL = rootDirectory) {
+        let fm = FileManager.default
+        let runtimes = root.appendingPathComponent("runtime", isDirectory: true)
+        for directory in (try? fm.contentsOfDirectory(at: runtimes, includingPropertiesForKeys: nil)) ?? []
+        where directory.standardizedFileURL != keeping.directory.standardizedFileURL {
+            try? fm.removeItem(at: directory)
+        }
+        if keeping.directory.standardizedFileURL != root.standardizedFileURL {
+            try? fm.removeItem(at: root.appendingPathComponent("python", isDirectory: true))
+            try? fm.removeItem(at: root.appendingPathComponent("venv", isDirectory: true))
+            for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] where name.hasPrefix(".installed-") {
+                try? fm.removeItem(at: root.appendingPathComponent(name))
+            }
+        }
+    }
+
+    // MARK: Health
+
+    /// What the import check has learned this launch, per runtime directory.
+    final class RuntimeHealth: @unchecked Sendable {
+        private let lock = NSLock()
+        private var verified = Set<String>()
+        private var broken = Set<String>()
+        func markVerified(_ path: String) { lock.lock(); verified.insert(path); broken.remove(path); lock.unlock() }
+        func markBroken(_ path: String) { lock.lock(); broken.insert(path); verified.remove(path); lock.unlock() }
+        func isVerified(_ path: String) -> Bool { lock.lock(); defer { lock.unlock() }; return verified.contains(path) }
+        var brokenPaths: Set<String> { lock.lock(); defer { lock.unlock() }; return broken }
+        func reset() { lock.lock(); verified.removeAll(); broken.removeAll(); lock.unlock() }
+    }
+    static let health = RuntimeHealth()
+
+    /// Starts the runtime's own Python and imports the Cohere model code.
+    /// Catches a damaged venv, a half-upgraded package and a missing
+    /// interpreter. Loads no weights, so it is cheap and frees its memory at once.
+    static func smokeTest(_ runtime: InstalledRuntime) async -> (ok: Bool, detail: String) {
+        guard FileManager.default.isExecutableFile(atPath: runtime.venvPython.path) else {
+            return (false, "the Python interpreter is missing")
+        }
+        do {
+            let result = try await CohereProcess.run(
+                executable: runtime.venvPython,
+                arguments: ["-I", "-c", "import mlx_audio.stt.models.cohere_asr_v2"],
+                environment: environment(offline: true),
+                timeout: 120
+            )
+            return (result.status == 0, result.errorTail)
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    /// Runs the import check on the active runtime once per launch. A runtime
+    /// that fails it stops counting as installed, which is what lets Download
+    /// and "Reinstall local engine" rebuild it; an older runtime that passes
+    /// takes over meanwhile.
+    static func verifyActiveRuntime() async {
+        while let runtime = activeRuntime {
+            if health.isVerified(runtime.directory.path) { return }
+            let check = await smokeTest(runtime)
+            if Task.isCancelled { return }
+            if check.ok {
+                health.markVerified(runtime.directory.path)
+                return
+            }
+            CohereRuntimeLog.logger.error("Cohere runtime failed its import check: \(check.detail, privacy: .public)")
+            health.markBroken(runtime.directory.path)
+        }
+    }
+
+    /// Launch-time upkeep: verify, retire superseded runtimes, and quietly
+    /// build the pinned runtime beside an older one. Never throws; a failure
+    /// (offline, no space) leaves the working runtime in place.
+    static func maintain() async {
+        await verifyActiveRuntime()
+        guard let active = activeRuntime else { return }
+        if active.version == installMarkerVersion {
+            sweepSuperseded(keeping: active)
+            removeUnfinishedBuilds()
+        } else {
+            do { try await upgradeIfStale() } catch {
+                CohereRuntimeLog.logger.error("Cohere runtime upgrade deferred: \(error.localizedDescription, privacy: .public)")
+            }
         }
     }
 
@@ -447,8 +783,8 @@ private actor CohereInstaller {
     /// another that still needs the runtime.
     private var waiters = 0
 
-    func ensureInstalled() async throws {
-        if CohereRuntime.isInstalled { return }
+    func run(_ mode: CohereRuntime.InstallMode) async throws {
+        if !CohereRuntime.needsInstall(mode) { return }
         let task: Task<Void, Error>
         if let existing = inFlight {
             task = existing
@@ -773,6 +1109,14 @@ actor CohereWorker {
     func shutdownIfHolding(_ model: LocalModel) {
         guard let repo = model.cohereRepoID, loadedRepo == repo || loadingRepo == repo else { return }
         shutdown()
+    }
+
+    /// Stops the worker only when no request is waiting on it. Returns whether
+    /// it is now stopped, so callers can delete files it had open.
+    func shutdownIfIdle() -> Bool {
+        guard pending.isEmpty else { return false }
+        shutdown()
+        return true
     }
 
     /// Stops the worker and frees the model. Safe to call at any time.
