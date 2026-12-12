@@ -224,6 +224,10 @@ final class TranscriptionPipeline {
         if let token {
             voiceEditIntents.removeValue(forKey: token)
             unboundHoldTokens.remove(token)
+            // Every token-scoped clear ends that take (tap, cancel, discard,
+            // delivered stream), so its frozen route goes too and can't pile
+            // up and evict a take still in flight.
+            takeRoutes.removeValue(forKey: token)
             if heldCaretToken != token { return }
         } else {
             voiceEditIntents.removeAll()
@@ -256,8 +260,8 @@ final class TranscriptionPipeline {
     }
 
     /// Each take's route, frozen at recording start (audit H4). Main thread
-    /// only; capped like `abandonedHoldTokens`, since a streamed take that
-    /// succeeds never comes back for its entry.
+    /// only. Consumed by batch transcription, dropped by every token-scoped
+    /// `clearHeldCaretSnapshot`; the cap is only a backstop.
     private var takeRoutes: [UInt64: TakeRoute] = [:]
     private static let takeRouteCap = 16
 

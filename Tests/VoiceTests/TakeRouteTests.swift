@@ -119,6 +119,18 @@ final class TakeRouteTests: XCTestCase {
         XCTAssertNotNil(pipeline.test_takeRoutes[40])
     }
 
+    /// Taps, cancels and delivered streams end with a token-scoped clear and
+    /// never reach batch transcription, so the clear must drop the route.
+    @MainActor
+    func testEndedTakeDropsItsRoute() {
+        let pipeline = ASREngineSelector().pipeline
+        pipeline.rememberTakeRoute(.thisMac(.whisperBase), for: 7)
+        pipeline.rememberTakeRoute(.thisMac(.whisperBase), for: 8)
+        pipeline.clearHeldCaretSnapshot(matching: 7)
+        XCTAssertNil(pipeline.test_takeRoutes[7])
+        XCTAssertNotNil(pipeline.test_takeRoutes[8], "other takes keep their routes")
+    }
+
     // MARK: History "as before"
 
     private func recorded(_ id: String, server: SelfHostedConfig? = nil, preferred: CloudModel? = nil) -> TakeRoute {
