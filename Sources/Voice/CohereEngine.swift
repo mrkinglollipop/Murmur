@@ -1522,6 +1522,9 @@ actor CohereWorker {
 
     private func launchIfNeeded() throws {
         if let process, process.isRunning { return }
+        // Murmur is quitting: a request retried after the quit kill must not
+        // start a worker that would outlive the app.
+        guard !live.isTerminating else { throw CohereError.workerLaunchFailed("Murmur is quitting") }
         let launch = try launcher()
 
         // Writing to a worker that has just died would otherwise raise SIGPIPE
@@ -1633,19 +1636,35 @@ actor CohereWorker {
 }
 
 /// The worker's current process, behind a lock so app quit can stop it
-/// synchronously from the main thread.
+/// synchronously from the main thread. Once quit has asked, it stays asked:
+/// no new worker may launch, and one that launched in the race is killed as
+/// soon as it is registered.
 final class CohereLiveProcess: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
+    private var terminating = false
+
+    var isTerminating: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return terminating
+    }
 
     func set(_ process: Process?) {
         lock.lock()
+        if terminating, let process {
+            self.process = nil
+            lock.unlock()
+            if process.isRunning { CohereProcessSignal.terminateNow(process) }
+            return
+        }
         self.process = process
         lock.unlock()
     }
 
     func terminateNow() {
         lock.lock()
+        terminating = true
         let process = self.process
         self.process = nil
         lock.unlock()

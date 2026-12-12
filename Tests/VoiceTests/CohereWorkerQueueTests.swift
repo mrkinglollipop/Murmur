@@ -203,9 +203,16 @@ final class CohereWorkerQueueTests: XCTestCase {
         worker.terminateForAppExit()
 
         XCTAssertTrue(kill(pid, 0) != 0 || isZombie(pid), "the worker process is gone when quit returns")
-        running.cancel()
-        _ = try? await running.value
-        await worker.shutdown()
+        // The killed request's automatic retry must not start a new worker.
+        do {
+            _ = try await running.value
+            XCTFail("the request should fail once Murmur is quitting")
+        } catch let error as CohereError {
+            guard case .workerLaunchFailed = error else { return XCTFail("unexpected \(error)") }
+        }
+        XCTAssertEqual(launches.count, 1, "no worker launches after quit")
+        let after = await worker.test_state()
+        XCTAssertNil(after.pid)
     }
 
     // MARK: - Helpers
