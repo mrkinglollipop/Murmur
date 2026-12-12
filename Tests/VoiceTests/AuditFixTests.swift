@@ -11,13 +11,18 @@ final class AuditFixTests: XCTestCase {
         XCTAssertEqual(TransformRunner.orderedBackends(preferring: .onDevice), [.onDevice])
     }
 
-    func testOrderedBackends_cloudSelectionsKeepConfiguredFallbacks() {
-        for preferred in [CleanupBackend.cloud, .xaiGrok] {
-            let ordered = TransformRunner.orderedBackends(preferring: preferred)
-            XCTAssertEqual(ordered.first, preferred)
-            XCTAssertEqual(Set(ordered), Set(CleanupBackend.allCases))
-            XCTAssertEqual(ordered.count, CleanupBackend.allCases.count, "no duplicates")
-        }
+    /// Audit batch 2 (M5): a cloud selection never falls through to a
+    /// different cloud provider; only to this Mac.
+    func testOrderedBackends_cloudSelectionsFallBackOnlyOnDevice() {
+        XCTAssertEqual(TransformRunner.orderedBackends(preferring: .cloud), [.cloud, .onDevice])
+        XCTAssertEqual(TransformRunner.orderedBackends(preferring: .xaiGrok), [.xaiGrok, .onDevice])
+    }
+
+    func testTransformDestinationLine() {
+        XCTAssertEqual(CleanupBackend.xaiGrok.destinationLine,
+                       "Selected text is sent to xAI. If xAI can't run it, nothing is sent anywhere else.")
+        XCTAssertEqual(CleanupBackend.onDevice.destinationLine,
+                       "Selected text stays on this Mac (Apple Intelligence).")
     }
 
     func testUnavailableOnDeviceTransformExplainsPrivacyBoundary() {
