@@ -23,7 +23,7 @@ final class EnrollmentCoordinator: ObservableObject, Identifiable {
     private let retryEmbeddingProvider: (SpeakerEmbeddingProviding) -> Void
 
     private var embeddingProvider: SpeakerEmbeddingProviding?
-    private let enrollmentCapture = EnrollmentCapture()
+    private let enrollmentCapture: EnrollmentCapture
     private var downloadTask: Task<Void, Never>?
     private var recordingTask: Task<Void, Never>?
     private var enrollmentTask: Task<VoiceProfile?, Never>?
@@ -33,12 +33,14 @@ final class EnrollmentCoordinator: ObservableObject, Identifiable {
         profileStore: VoiceProfileStore,
         sensitivityProvider: @escaping () -> VoiceGateSensitivity,
         onGatingShouldRefresh: @escaping () -> Void,
+        excludedInputDeviceUIDsProvider: @escaping () -> Set<String> = { [] },
         makeEmbeddingProvider: @escaping () -> SpeakerEmbeddingProviding = { FluidAudioEmbeddingProvider() },
         retryEmbeddingProvider: @escaping (SpeakerEmbeddingProviding) -> Void = {
             ($0 as? FluidAudioEmbeddingProvider)?.retryLoadingIfNeeded()
         }
     ) {
         self.profileStore = profileStore
+        self.enrollmentCapture = EnrollmentCapture(excludedInputDeviceUIDsProvider: excludedInputDeviceUIDsProvider)
         self.sensitivityProvider = sensitivityProvider
         self.onGatingShouldRefresh = onGatingShouldRefresh
         self.makeEmbeddingProvider = makeEmbeddingProvider
@@ -116,7 +118,7 @@ final class EnrollmentCoordinator: ObservableObject, Identifiable {
 
             if !started {
                 await MainActor.run {
-                    self.flow.stepFailed("Microphone access is required to enroll your voice.")
+                    self.flow.stepFailed("Microphone access is required to enroll your voice, and your current input must not be set to Never use.")
                     self.level = 0
                 }
                 return

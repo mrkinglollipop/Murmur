@@ -182,6 +182,7 @@ final class GeminiLiveTests: XCTestCase {
             vocabulary: ["Murmur"]
         )
         XCTAssertEqual(verbatim["model"] as? String, "gemini-3.5-transcribe")
+        XCTAssertEqual(verbatim["store"] as? Bool, false, "provider-side storage must be off")
         let config = try XCTUnwrap(
             (verbatim["generation_config"] as? [String: Any])?["transcription_config"] as? [String: Any]
         )

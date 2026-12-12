@@ -297,6 +297,32 @@ final class AudioRecorder {
             alreadyRetried: watchdogRetriedThisTake,
             startInFlight: engineStartInFlight
         ) else {
+            if Self.shouldEndCaptureOnRepeatedInputLoss(
+                stillWanted: wantsRecording,
+                tapInstalled: isSetUp,
+                alreadyRetried: watchdogRetriedThisTake,
+                startInFlight: engineStartInFlight
+            ) {
+                let route = micInputRoute()
+                let action = MicHealth.inputRerouteAction(
+                    lastBound: lastBoundInputDeviceID,
+                    currentDefault: route.defaultID,
+                    boundUID: route.boundUID,
+                    preferredUID: preferredInputDeviceUIDProvider?(),
+                    boundIsHealthy: route.boundIsHealthy,
+                    engineRunning: micEngineIsRunning
+                )
+                if case .rebuild = action {
+                    // The one retry this hold is spent and the input is gone
+                    // again: the tap feeds nothing, so end the hold now
+                    // (keeping its captured audio) instead of showing
+                    // Listening on a dead recorder.
+                    vlog("audio engine configuration change MID-HOLD after retry — input lost again, ending capture")
+                    terminateFailedMicCapture()
+                    asrSelector.onFailure?(.micDeliveredNoAudio)
+                    return
+                }
+            }
             if Self.shouldFlagRebuildOnConfigChange(startInFlight: engineStartInFlight) {
                 vlog("audio engine configuration change — flagging engine rebuild")
                 engineNeedsRebuild = true
@@ -710,6 +736,13 @@ final class AudioRecorder {
         return status == noErr && alive != 0
     }
 
+    /// UID of the system default input, or nil when it can't be read.
+    static func defaultInputDeviceUID() -> String? {
+        guard let id = halDefaultInputDeviceID() else { return nil }
+        let uid = audioDeviceCFString(id, kAudioDevicePropertyDeviceUID)
+        return uid.isEmpty ? nil : uid
+    }
+
     private static func halDefaultInputDeviceID() -> AudioDeviceID? {
         var deviceID = AudioDeviceID()
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
@@ -901,6 +934,16 @@ final class AudioRecorder {
     /// budget with the zero-buffer watchdog so the two recovery paths cannot
     /// ping-pong). `isSetUp` stays true after tap install so teardown can
     /// still remove the tap; in-flight start is a separate guard.
+    /// Mid-hold config change after the hold's single retry was already spent.
+    static func shouldEndCaptureOnRepeatedInputLoss(
+        stillWanted: Bool,
+        tapInstalled: Bool,
+        alreadyRetried: Bool,
+        startInFlight: Bool
+    ) -> Bool {
+        stillWanted && tapInstalled && alreadyRetried && !startInFlight
+    }
+
     static func shouldRestartCaptureOnConfigChange(
         stillWanted: Bool,
         tapInstalled: Bool,
@@ -1270,7 +1313,10 @@ final class AudioRecorder {
         case .startRequested:
             return .keep
         case .recordingStarted:
-            return .cancel
+            // A new hold must not remove an earlier take's late-insertion
+            // deadline: that take may still be processing. Its timer only
+            // hides the HUD while it still owns it.
+            return .keep
         case .alreadyStopping:
             return hudIsProcessing ? .rearm : .keep
         }
@@ -1282,6 +1328,11 @@ final class AudioRecorder {
     /// Hold the armed watchdog belongs to, so a late finish for an older hold
     /// cannot cancel a newer hold's timer.
     private var processingWatchdogToken: UInt64?
+    /// Timers of earlier holds that a newer hold's timer displaced from the
+    /// single slot above, keyed by hold token. Each keeps its own generation
+    /// so a take still in flight keeps its deadline.
+    private var detachedProcessingWatchdogs: [UInt64: UInt64] = [:]
+    private var processingWatchdogLive = false
     private var processingWatchdogAudioDuration: TimeInterval = 0
 
     /// Tracks the most recent start/stop request. Guards against a stale
@@ -1949,6 +2000,11 @@ final class AudioRecorder {
             DispatchQueue.main.sync { self.startRecording(heldCaretToken: heldCaretToken) }
             return
         }
+        // A stop queued by `stopRecording()` that has not drained yet would be
+        // skipped as stale once this request re-arms the hold, stranding the
+        // earlier take's tap and cloud session. Settle it first, then end its
+        // capture grace.
+        settleQueuedStopBeforeStart()
         if Self.shouldSettleStopGrace(at: .request) { flushPendingStopGrace() }
         recordingStartGeneration &+= 1
         let generation = recordingStartGeneration
@@ -2042,11 +2098,42 @@ final class AudioRecorder {
         // Counted only from main (the quit and update paths); an off-main
         // caller cannot race the counter.
         let counted = Thread.isMainThread
-        if counted { pendingStopCount += 1 }
-        DispatchQueue.main.async { [weak self] in
-            if counted { self?.pendingStopCount = max(0, (self?.pendingStopCount ?? 1) - 1) }
-            self?.doStop(capturedGeneration: generation)
+        if counted {
+            pendingStopCount += 1
+            queuedStopGeneration = generation
         }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if counted {
+                self.pendingStopCount = max(0, self.pendingStopCount - 1)
+                // Already run inline by a re-press, or superseded by a newer stop.
+                guard Self.shouldRunQueuedStop(queued: self.queuedStopGeneration, captured: generation) else { return }
+                self.queuedStopGeneration = nil
+            }
+            self.doStop(capturedGeneration: generation)
+        }
+    }
+
+    /// Generation of the main-thread stop queued by `stopRecording()` whose
+    /// `doStop` has not run yet; nil once it ran (queued or inline).
+    private var queuedStopGeneration: UInt64?
+
+    /// The queued block runs its stop only while it is still the one queued.
+    static func shouldRunQueuedStop(queued: UInt64?, captured: UInt64) -> Bool {
+        queued == captured
+    }
+
+    /// A start request settles a stop that has not drained yet, so the earlier
+    /// take is finalized instead of being merged into (or lost behind) the new hold.
+    static func shouldSettleQueuedStopAtStart(queued: UInt64?, current: UInt64) -> Bool {
+        queued == current
+    }
+
+    private func settleQueuedStopBeforeStart() {
+        guard Self.shouldSettleQueuedStopAtStart(queued: queuedStopGeneration, current: stopGeneration) else { return }
+        let generation = stopGeneration
+        queuedStopGeneration = nil
+        doStop(capturedGeneration: generation)
     }
 
     /// Pushes live speaker-gating settings from `SettingsStore`. Active only
@@ -2372,7 +2459,7 @@ final class AudioRecorder {
         // Avoid double-installing a tap
         if !isSetUp {
             let tapGeneration = captureGeneration
-            installMicTap(format: format) { [weak self] tapBuffer, _ in
+            let tapInstalled = installMicTap(format: format) { [weak self] tapBuffer, _ in
                 guard let self = self else { return }
                 let buffer: AVAudioPCMBuffer
                 if extractFirstChannel {
@@ -2452,6 +2539,14 @@ final class AudioRecorder {
                 // single-value `cloudModel` selection), so both sends are
                 // safe no-ops when their session is nil.
                 self.sendCapturedAudioToCloud(buffer)
+            }
+            guard tapInstalled else {
+                excludeOnNextStartDeviceID = Self.persistedExcludeOnFailClosed(
+                    candidate: lastBoundInputDeviceID,
+                    existing: excludeOnNextStartDeviceID
+                )
+                failMicStart(reason: "installTap raised during input transition")
+                return
             }
             isSetUp = true
         }
@@ -3029,6 +3124,10 @@ final class AudioRecorder {
     /// HUD is hidden and the hold marked abandoned, so a late result is saved
     /// to History instead of typed into whatever app is focused by then.
     private func armProcessingWatchdog(sessionToken: UInt64?, audioDuration: TimeInterval) {
+        if processingWatchdogLive, let oldToken = processingWatchdogToken, oldToken != sessionToken {
+            detachedProcessingWatchdogs[oldToken] = processingWatchdogGeneration
+        }
+        processingWatchdogLive = true
         processingWatchdogGeneration &+= 1
         let generation = processingWatchdogGeneration
         processingWatchdogToken = sessionToken
@@ -3055,21 +3154,29 @@ final class AudioRecorder {
 
     private func cancelProcessingWatchdog() {
         processingWatchdogGeneration &+= 1
+        processingWatchdogLive = false
     }
 
     /// Cancels only when the finishing hold is the one the watchdog guards.
     private func cancelProcessingWatchdog(forToken token: UInt64?) {
+        if let token { detachedProcessingWatchdogs.removeValue(forKey: token) }
         guard token == processingWatchdogToken else { return }
         cancelProcessingWatchdog()
     }
 
     private func fireProcessingWatchdog(generation: UInt64, sessionToken: UInt64?) {
+        let detachedGeneration = sessionToken.flatMap { detachedProcessingWatchdogs[$0] }
         guard Self.shouldFireProcessingWatchdog(
             generation: generation,
-            currentGeneration: processingWatchdogGeneration,
+            currentGeneration: detachedGeneration ?? processingWatchdogGeneration,
             hudIsProcessing: hud.isProcessing
         ) else { return }
-        processingWatchdogGeneration &+= 1
+        if detachedGeneration != nil, let sessionToken {
+            detachedProcessingWatchdogs.removeValue(forKey: sessionToken)
+        } else {
+            processingWatchdogGeneration &+= 1
+            processingWatchdogLive = false
+        }
         logger.warning("Processing HUD watchdog fired — abandoning hold.")
         vlog("processing HUD watchdog fired — hold abandoned, late result goes to History only")
         if let sessionToken {
@@ -3745,14 +3852,25 @@ final class AudioRecorder {
         return engine.inputNode.outputFormat(forBus: 0)
     }
 
-    private func installMicTap(format: AVAudioFormat, receive: @escaping AVAudioNodeTapBlock) {
+    /// Installs the mic tap. The install can raise an `NSException` while the
+    /// input device is mid-transition, which Swift `try` cannot catch.
+    /// Returns false when it raised, so the caller can fail closed.
+    private func installMicTap(format: AVAudioFormat, receive: @escaping AVAudioNodeTapBlock) -> Bool {
         #if DEBUG
         if let hooks = micCaptureTestHooks {
             hooks.receiveBuffer = receive
-            return
+            return true
         }
         #endif
-        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: format, block: receive)
+        let engine = self.engine
+        let result = ObjCExceptionCatcher.run {
+            engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: format, block: receive)
+        }
+        if case .failure(let error) = result {
+            logger.error("installTap raised: \(error.localizedDescription)")
+            return false
+        }
+        return true
     }
 
     private func scheduleMicHealthCheck(after delay: TimeInterval, action: @escaping () -> Void) {

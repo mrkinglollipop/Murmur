@@ -1010,7 +1010,8 @@ struct SettingsView: View {
                 // settingsStore is a class (ObservableObject); safe from this
                 // long-lived coordinator callback (unlike mutating @State).
                 settingsStore.refreshEnrolledVoiceProfile(autoEnableGatingIfPresent: true)
-            }
+            },
+            excludedInputDeviceUIDsProvider: { [settingsStore] in settingsStore.excludedInputDeviceUIDs }
         )
     }
 

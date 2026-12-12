@@ -182,6 +182,9 @@ struct GeminiLiveOptions: Equatable {
         }
         return [
             "model": "gemini-3.5-transcribe",
+            // The Interactions API stores requests by default (55 days on the
+            // paid tier). Dictation audio must not be retained provider-side.
+            "store": false,
             "input": [[
                 "type": "audio",
                 "data": wavBase64,
