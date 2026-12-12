@@ -93,6 +93,11 @@ run_fix installed_before_launch 2 'AVAudioEngine started — recording' \
 run_fix installed_other_pid 2 'AVAudioEngine started — recording' \
   '/Applications/Murmur.app/Contents/MacOS/Murmur' '2026-10-11 07:44:00.000000-0400' 5678
 run_fix missing_identity 2 'AVAudioEngine started — recording' '' ''
+# Shapes `log --style json` emits that Python 3.9's fromisoformat() rejects.
+run_fix ts_short_fraction 0 'AVAudioEngine started — recording' \
+  '/Applications/Murmur.app/Contents/MacOS/Murmur' '2026-10-11 07:44:00.5-0400'
+run_fix ts_zulu 0 'AVAudioEngine started — recording' \
+  '/Applications/Murmur.app/Contents/MacOS/Murmur' '2026-10-11T11:44:00.000Z'
 run_fix invalid_timestamp 2 'AVAudioEngine started — recording' \
   '/Applications/Murmur.app/Contents/MacOS/Murmur' 'not-a-timestamp'
 

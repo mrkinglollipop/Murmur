@@ -44,6 +44,15 @@ xcodebuild -scheme Voice -configuration Release build \
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
   "$PRODUCT/Contents/Info.plist" 2>/dev/null || echo dev)"
 DMG="${DMG_PATH:-$ROOT/build/Murmur-$VERSION.dmg}"
+# DMG is deleted below; refuse anything that is not a plain .dmg file path.
+if [[ "$DMG" != *.dmg || -d "$DMG" || -L "$DMG" || "$DMG" == "/" ]]; then
+  echo "error: DMG_PATH must be a .dmg file path (not a directory or symlink): $DMG" >&2
+  exit 1
+fi
+if [[ ! -d "$(dirname "$DMG")" ]]; then
+  echo "error: DMG_PATH parent directory does not exist: $(dirname "$DMG")" >&2
+  exit 1
+fi
 
 # Sparkle ships nested helpers that SPM leaves unsigned / non–Developer-ID.
 # Notary rejects those unless we deep-sign inside-out with our Developer ID.
@@ -72,7 +81,8 @@ codesign --verify --deep --strict "$PRODUCT"
 assert_no_get_task_allow "$PRODUCT" || exit 1
 
 echo "==> Staging (Murmur.app + /Applications symlink)"
-rm -rf "$STAGE" "$DMG"
+rm -rf "$STAGE"
+rm -f "$DMG"
 mkdir -p "$STAGE"
 ditto "$PRODUCT" "$STAGE/Murmur.app"
 ln -s /Applications "$STAGE/Applications"
@@ -85,8 +95,18 @@ echo "==> Signing DMG"
 codesign --force --timestamp --sign "$IDENTITY" "$DMG"
 
 echo "==> Verifying"
-hdiutil verify "$DMG" >/dev/null && echo "  image checksum OK"
-codesign --verify "$DMG" && echo "  signature OK"
+# Plain commands, not `a && echo`: a failing left side of && is exempt from
+# `set -e`, which let a bad image through.
+if ! hdiutil verify "$DMG" >/dev/null; then
+  echo "error: DMG image checksum verification failed: $DMG" >&2
+  exit 1
+fi
+echo "  image checksum OK"
+if ! codesign --verify "$DMG"; then
+  echo "error: DMG signature verification failed: $DMG" >&2
+  exit 1
+fi
+echo "  signature OK"
 
 if [[ "${NOTARIZE:-0}" == "1" ]]; then
   PROFILE="${NOTARY_PROFILE:-AC_PASSWORD}"

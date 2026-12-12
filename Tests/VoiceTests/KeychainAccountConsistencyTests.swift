@@ -20,10 +20,15 @@ import Security
 /// entirely; the legacy login keychain is the only store this app can use.
 /// There is no dual-store or migration design — there never was one.
 final class KeychainAccountConsistencyTests: XCTestCase {
-    /// ISOLATED test service — NEVER KeychainStore's default. Round-trip tests
-    /// write and delete real Keychain items; using the production service here
-    /// overwrote and then deleted the user's live xAI API key on 2026-07-09.
-    private let store = KeychainStore(service: "com.matt.voice-dictation.apikeys.TESTS")
+    /// ISOLATED, per-instance test service — NEVER KeychainStore's default.
+    /// Round-trip tests write and delete real Keychain items; using the
+    /// production service here overwrote and then deleted the user's live xAI
+    /// API key on 2026-07-09. The shared `.TESTS` service is also where
+    /// LiveTailReplayTests reads the maintainer's replay credentials, so this
+    /// suite uses a unique service per run and can only touch its own items.
+    private let store = KeychainStore(
+        service: "com.matt.voice-dictation.apikeys.TESTS.consistency.\(UUID().uuidString)"
+    )
 
     override func tearDown() {
         store.deleteKey(for: CloudProvider.elevenLabs.keychainAccount)
