@@ -1,6 +1,6 @@
 """Offline tests for murmur_server.py (no model, no MLX). Run from server/:
 
-    pip install -r requirements-test.txt   # or: pip install fastapi httpx python-multipart pytest
+    pip install fastapi httpx python-multipart pytest
     python -m pytest test_murmur_server.py
 """
 import asyncio
