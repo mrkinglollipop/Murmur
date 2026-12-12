@@ -43,6 +43,19 @@ Tailscale address (`--host 100.x.y.z`, encrypted by WireGuard); a LAN or
 log are created owner-only (umask 077). For a LAN, use the Murmur app's Share
 this Mac instead: it encrypts every request with a per-Mac key from pairing.
 
+## Timeouts
+A request waits up to 30 s for the transcription ahead of it (then `503 server busy`),
+and a transcription gets 90 s (then `504`). A decode that is still stuck 60 s
+after that makes the server exit so launchd starts a fresh one. Tune with
+`MURMUR_QUEUE_TIMEOUT`, `MURMUR_INFERENCE_TIMEOUT` and `MURMUR_HUNG_EXIT_SECONDS`.
+`GET /v1/check` includes `model_ready` (the model files are on this Mac), which
+Murmur's Diagnose reads.
+
+## Tests
+`pip install fastapi httpx python-multipart pytest` then
+`python -m pytest server/test_murmur_server.py` and
+`bash server/test-install-helpers.sh` (both run without MLX or a model).
+
 ## API
 `POST /v1/audio/transcriptions` (multipart: `file`, optional `language`,
 `transcript_mode` = `clean`|`verbatim`) returns `{"text": ...}`. `GET /health`.

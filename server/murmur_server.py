@@ -39,6 +39,17 @@ PORT = int(os.environ.get("MURMUR_PORT", "8790"))
 KEEP_WARM = os.environ.get("MURMUR_KEEP_WARM", "0") == "1"
 IDLE_UNLOAD_SECONDS = float(os.environ.get("MURMUR_IDLE_UNLOAD_SECONDS", "20"))
 MAX_BYTES = int(os.environ.get("MURMUR_MAX_BYTES", str(50 * 1024 * 1024)))
+# Deadlines, so one stuck decode can't hold every later dictation hostage:
+#  - a request waits at most QUEUE_TIMEOUT seconds for its turn (then 429 "busy";
+#    not 503, which Murmur reads as "no model downloaded");
+#  - a decode that runs past INFERENCE_TIMEOUT answers 504;
+#  - a decode that still hasn't finished HUNG_EXIT_SECONDS after that takes the
+#    process down so launchd (KeepAlive) starts a fresh one. A Python thread
+#    can't be cancelled, so a restart is the only real recovery.
+INFERENCE_TIMEOUT = float(os.environ.get("MURMUR_INFERENCE_TIMEOUT", "90"))
+QUEUE_TIMEOUT = float(os.environ.get("MURMUR_QUEUE_TIMEOUT", "30"))
+HUNG_EXIT_SECONDS = float(os.environ.get("MURMUR_HUNG_EXIT_SECONDS", "60"))
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 PROTECTED = ("/v1/audio/transcriptions", "/v1/check")
 
 # Every line in server.log gets a local timestamp, so problems can be matched
@@ -58,6 +69,17 @@ UVICORN_LOG_CONFIG = {
         "uvicorn.access": {"handlers": ["err"], "level": "INFO", "propagate": False},
     },
 }
+
+def require_token_for_host(token: str = None, host: str = None) -> None:
+    """A server on a network address must have a token. Checked at import (so
+    `uvicorn murmur_server:app` can't bypass it) and again at startup."""
+    token = TOKEN if token is None else token
+    host = HOST if host is None else host
+    if not token and host not in LOOPBACK_HOSTS:
+        raise SystemExit("Refusing to listen on a network address without MURMUR_TOKEN set.")
+
+
+require_token_for_host()
 
 app = FastAPI(title="Murmur server")
 bearer = HTTPBearer(auto_error=False)
@@ -174,10 +196,25 @@ async def health():
     return {"ok": True}
 
 
+def _model_cached() -> bool:
+    """True when the pinned model files are on this Mac (nothing is loaded or
+    downloaded). False means the first dictation would have to download them,
+    or can't, e.g. when the installer's download failed."""
+    try:
+        from huggingface_hub import snapshot_download
+        snapshot_download(MODEL_REPO, revision=REVISION, local_files_only=True)
+        return True
+    except Exception:
+        return False
+
+
 @app.get("/v1/check", dependencies=[Depends(check_auth)])
 async def check():
-    """Authenticated ping: lets Murmur's Test button verify the token."""
-    return {"ok": True, "model": MODEL_REPO, "loaded": _model is not None, "keep_warm": KEEP_WARM}
+    """Authenticated ping: lets Murmur's Test button verify the token, and
+    Diagnose see whether the model is really there."""
+    ready = _model is not None or await asyncio.to_thread(_model_cached)
+    return {"ok": True, "model": MODEL_REPO, "loaded": _model is not None, "keep_warm": KEEP_WARM,
+            "model_ready": ready}
 
 
 def _to_wav16k(src: str, dst: str) -> str:
@@ -196,6 +233,56 @@ def _transcribe(path: str, language: str, mode: str) -> str:
     return _load().generate(path, language=language, transcript_mode=mode).text.strip()
 
 
+def _hard_exit() -> None:
+    log.critical("a transcription never finished; exiting so launchd restarts the server")
+    logging.shutdown()
+    os._exit(75)
+
+
+async def _run_inference(wav: str, language: str, mode: str, cleanup=lambda: None) -> str:
+    """Runs one decode under the single-decode lock with deadlines.
+
+    The lock is released when the decode THREAD finishes, never earlier: if the
+    request times out or the client disconnects, the thread keeps running, and
+    letting a second decode start beside it would run two models at once.
+
+    `cleanup` removes the audio files. It runs when the decode thread ends, not
+    when the request does, because the thread is still reading `wav` after a
+    timeout or a client disconnect. If no decode starts, it runs right away."""
+    loop = asyncio.get_running_loop()
+    try:
+        await asyncio.wait_for(_lock.acquire(), QUEUE_TIMEOUT)
+    except BaseException as e:
+        cleanup()
+        if not isinstance(e, asyncio.TimeoutError):
+            raise
+        log.warning("busy: waited %.0f s for the previous transcription", QUEUE_TIMEOUT)
+        raise HTTPException(status_code=429, detail="server busy", headers={"Retry-After": "5"})
+    try:
+        fut = loop.run_in_executor(None, _transcribe, wav, language, mode)
+    except BaseException:
+        _lock.release()
+        cleanup()
+        raise
+    watchdog = loop.call_later(INFERENCE_TIMEOUT + HUNG_EXIT_SECONDS, _hard_exit)
+
+    def finished(f: "asyncio.Future") -> None:
+        global _last_used
+        watchdog.cancel()
+        _last_used = time.time()
+        _lock.release()
+        cleanup()
+        if not f.cancelled():
+            f.exception()  # mark retrieved; the awaiting request reports it
+
+    fut.add_done_callback(finished)
+    try:
+        return await asyncio.wait_for(asyncio.shield(fut), INFERENCE_TIMEOUT)
+    except asyncio.TimeoutError:
+        log.error("transcription exceeded %.0f s; answering 504 (decode still running)", INFERENCE_TIMEOUT)
+        raise HTTPException(status_code=504, detail="transcription timed out")
+
+
 @app.post("/v1/audio/transcriptions", dependencies=[Depends(check_auth)])
 async def transcriptions(
     file: UploadFile = File(...),
@@ -208,8 +295,12 @@ async def transcriptions(
         raise HTTPException(status_code=413 if data else 400, detail="bad audio size")
     if transcript_mode not in ("clean", "verbatim"):
         raise HTTPException(status_code=400, detail="transcript_mode must be clean or verbatim")
-    global _last_used
-    with tempfile.TemporaryDirectory(prefix="murmur-") as tmp:
+    tmp = tempfile.mkdtemp(prefix="murmur-")
+
+    def cleanup():
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    try:
         src = os.path.join(tmp, "in" + os.path.splitext(file.filename or "a.wav")[1][:8])
         with open(src, "wb") as f:
             f.write(data)
@@ -218,21 +309,18 @@ async def transcriptions(
         except (subprocess.SubprocessError, OSError) as e:
             log.warning("decode failed: %s", e)
             raise HTTPException(status_code=415, detail="could not decode audio")
-        t0 = time.time()
-        async with _lock:
-            try:
-                text = await asyncio.get_running_loop().run_in_executor(
-                    None, _transcribe, wav, language or "auto", transcript_mode)
-            finally:
-                _last_used = time.time()
+    except BaseException:
+        cleanup()
+        raise
+    t0 = time.time()
+    text = await _run_inference(wav, language or "auto", transcript_mode, cleanup)
     ms = int((time.time() - t0) * 1000)
     log.info("transcribed %d words in %d ms", len(text.split()), ms)
     return {"text": text, "duration_ms": ms}
 
 
 if __name__ == "__main__":
-    if not TOKEN and HOST not in ("127.0.0.1", "localhost", "::1"):
-        sys.exit("Refusing to listen on a network address without MURMUR_TOKEN set.")
+    require_token_for_host()
     import uvicorn
     log.info("Murmur server starting on %s:%s (model %s, keep warm %s)", HOST, PORT, MODEL_REPO, KEEP_WARM)
     uvicorn.run(app, host=HOST, port=PORT, log_config=UVICORN_LOG_CONFIG)

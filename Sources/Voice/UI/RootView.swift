@@ -72,6 +72,9 @@ struct RootView: View {
     /// Replays the first-launch onboarding flow — wired by `AppDelegate`.
     var onReplayOnboarding: () -> Void
 
+    /// Whether the push-to-talk key tap is installed — wired by `AppDelegate`.
+    var isHotkeyListening: () -> Bool = { true }
+
     @State private var selectedTab: RootTab = .history
     @State private var showWhatsNew = false
 
@@ -148,7 +151,8 @@ struct RootView: View {
                         settingsStore: settingsStore,
                         modelManager: modelManager,
                         onReplayOnboarding: onReplayOnboarding,
-                        clipboardStore: clipboardStore
+                        clipboardStore: clipboardStore,
+                        isHotkeyListening: isHotkeyListening
                     )
                 }
             }

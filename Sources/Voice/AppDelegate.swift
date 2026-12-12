@@ -88,7 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             settingsStore?.transformCredentials() ?? .unavailable
         },
         asrEngineSelector: { [weak self] in self?.activationController?.audioRecorder.asrSelector },
-        onReplayOnboarding: { [weak self] in self?.replayOnboarding() }
+        onReplayOnboarding: { [weak self] in self?.replayOnboarding() },
+        isHotkeyListening: { [weak self] in self?.activationController?.isListening ?? false }
     )
 
     /// AppKit's stock handler for the `quit` Apple event refuses (reply -128,

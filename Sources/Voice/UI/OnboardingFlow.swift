@@ -196,10 +196,42 @@ enum OnboardingEngineValidation {
     }
 }
 
+/// What the Try it step saw after the person last held the key. Recognizing
+/// speech is not success: the text must also have been typed into the app.
+enum TryItOutcome: Equatable {
+    case waiting
+    /// Heard and typed into the focused app.
+    case inserted
+    /// Heard, but the text was not typed (it is on the clipboard or in History only).
+    case notInserted
+    /// Nothing usable came back.
+    case failed
+
+    static func make(newest: HistoryEntry?, baselineID: UUID?) -> TryItOutcome {
+        guard let newest, newest.id != baselineID, newest.kind == .dictation else { return .waiting }
+        if newest.failed { return .failed }
+        return newest.injected && !newest.savedWithoutInsertion ? .inserted : .notInserted
+    }
+}
+
 /// Permissions as onboarding needs them, including the one case the old
 /// quit-modal covered: Input Monitoring granted after launch, which only
 /// takes effect after a relaunch.
 enum OnboardingPermissions {
+    /// What to tell the person about Input Monitoring. macOS can report it as
+    /// granted while this process still has no push-to-talk tap (it only takes
+    /// effect after a restart), so "granted" alone is not "working".
+    enum InputMonitoringStatus: Equatable {
+        case notGranted
+        case needsRestart
+        case active
+
+        static func make(granted: Bool, hotkeyListening: Bool) -> InputMonitoringStatus {
+            guard granted else { return .notGranted }
+            return hotkeyListening ? .active : .needsRestart
+        }
+    }
+
     static func needsRelaunchForHotkey(inputMonitoringGranted: Bool, hotkeyListening: Bool) -> Bool {
         inputMonitoringGranted && !hotkeyListening
     }

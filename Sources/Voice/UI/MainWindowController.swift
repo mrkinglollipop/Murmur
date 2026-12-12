@@ -20,7 +20,8 @@ final class MainWindowController: NSWindowController {
         modelManager: ModelManager,
         transformCredentialsProvider: @escaping () -> TransformCredentials,
         asrEngineSelector: @escaping () -> ASREngineSelector?,
-        onReplayOnboarding: @escaping () -> Void
+        onReplayOnboarding: @escaping () -> Void,
+        isHotkeyListening: @escaping () -> Bool = { true }
     ) {
         let rootView = RootView(
             historyStore: historyStore,
@@ -34,7 +35,8 @@ final class MainWindowController: NSWindowController {
             modelManager: modelManager,
             transformCredentialsProvider: transformCredentialsProvider,
             asrEngineSelector: asrEngineSelector,
-            onReplayOnboarding: onReplayOnboarding
+            onReplayOnboarding: onReplayOnboarding,
+            isHotkeyListening: isHotkeyListening
         )
         let hosting = NSHostingController(rootView: rootView)
 

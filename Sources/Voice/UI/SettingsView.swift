@@ -40,11 +40,15 @@ struct SettingsView: View {
     var onReplayOnboarding: () -> Void = {}
     @ObservedObject var clipboardStore: ClipboardStore
     var permissionOverride: PermissionSnapshot?
+    /// Whether the push-to-talk key tap is installed in this process. Wired by `AppDelegate`.
+    var isHotkeyListening: () -> Bool
 
     init(settingsStore: SettingsStore, modelManager: ModelManager,
          onReplayOnboarding: @escaping () -> Void = {},
          clipboardStore: ClipboardStore,
+         isHotkeyListening: @escaping () -> Bool = { true },
          initialSection: SettingsSection? = nil, permissionOverride: PermissionSnapshot? = nil) {
+        self.isHotkeyListening = isHotkeyListening
         self.settingsStore = settingsStore
         self.modelManager = modelManager
         self.onReplayOnboarding = onReplayOnboarding
@@ -71,6 +75,7 @@ struct SettingsView: View {
     @State private var showModelDeleteConfirmation = false
 
     @State private var showDeleteProfileConfirmation = false
+    @State private var deleteProfileFailed = false
     @State private var showAPIKeyRemoveConfirmation = false
     @State private var pendingAPIKeyRemoval: CloudProvider?
     @State private var showCleanupKeyRemoveConfirmation = false
@@ -688,10 +693,20 @@ struct SettingsView: View {
             title: "Delete voice profile?",
             message: "Focus on my voice will turn off until you enroll again.",
             onConfirm: {
-                VoiceProfileStore().deleteProfile()
-                settingsStore.clearEnrolledVoiceProfile()
+                // Turn Focus off only once the file is really gone; otherwise
+                // the profile would still be on disk while the UI says deleted.
+                if VoiceProfileStore().deleteProfile() {
+                    settingsStore.clearEnrolledVoiceProfile()
+                } else {
+                    deleteProfileFailed = true
+                }
             }
         )
+        .alert("Couldn't delete your voice profile", isPresented: $deleteProfileFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("The profile file is still on this Mac, so Focus on my voice stays on. Try again, or remove \(VoiceProfileStore.profileFileName) from Murmur's folder in Application Support.")
+        }
         .tint(Theme.primary)
     }
 
@@ -753,15 +768,41 @@ struct SettingsView: View {
                 settingsURL: PermissionDestination.accessibility.url
             )
             Divider().overlay(Theme.hairline)
-            permissionRow(
-                title: "Input Monitoring",
-                detail: "Lets Murmur see the push-to-talk key.",
-                missingDetail: "Not granted. Murmur cannot see the fn key.",
-                granted: snapshot.inputMonitoring,
-                settingsURL: PermissionDestination.inputMonitoring.url
-            )
+            let inputStatus = OnboardingPermissions.InputMonitoringStatus.make(
+                granted: snapshot.inputMonitoring, hotkeyListening: isHotkeyListening())
+            if inputStatus == .needsRestart {
+                inputMonitoringRestartRow
+            } else {
+                permissionRow(
+                    title: "Input Monitoring",
+                    detail: "Lets Murmur see the push-to-talk key.",
+                    missingDetail: "Not granted. Murmur cannot see the fn key.",
+                    granted: inputStatus == .active,
+                    settingsURL: PermissionDestination.inputMonitoring.url
+                )
+            }
         }
         .onAppear { refreshPermissionStatus() }
+    }
+
+    /// Allowed in System Settings, but this copy of Murmur isn't listening for
+    /// the key yet: say so instead of showing a green "Granted".
+    private var inputMonitoringRestartRow: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Input Monitoring").font(Theme.body(12, weight: .medium)).foregroundColor(Theme.textPrimary)
+                Text("Allowed, but push-to-talk is off until Murmur restarts.")
+                    .font(Theme.body(11)).foregroundColor(Theme.amberText)
+            }
+            Spacer()
+            Button("Restart Murmur") { AppRelauncher.relaunch() }
+                .buttonStyle(.glass)
+                .font(Theme.body(11, weight: .medium))
+                .foregroundColor(Theme.primary)
+                .accessibilityLabel("Restart Murmur to finish allowing Input Monitoring")
+        }
+        .padding(.vertical, 10)
+        .id(permissionRefreshTick)
     }
 
     @ViewBuilder

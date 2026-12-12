@@ -159,12 +159,16 @@ final class EnrollmentCoordinator: ObservableObject, Identifiable {
         flow.cancel()
     }
 
-    func deleteProfile(profileStore: VoiceProfileStore, disableGating: () -> Void) {
-        profileStore.deleteProfile()
+    /// Returns `false` (and changes nothing else) when the profile file could
+    /// not be removed, so the caller must not tell the person it is gone.
+    @discardableResult
+    func deleteProfile(profileStore: VoiceProfileStore, disableGating: () -> Void) -> Bool {
+        guard profileStore.deleteProfile() else { return false }
         disableGating()
         flow = EnrollmentFlow()
         accumulatedWindows.removeAll(keepingCapacity: false)
         level = 0
+        return true
     }
 
     // MARK: - Private
