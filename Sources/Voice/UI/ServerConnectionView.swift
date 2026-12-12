@@ -374,18 +374,20 @@ private struct UseAnotherMacView: View {
         if let config { defaults.set(config.baseURL.absoluteString, forKey: SelfHostedConnection.addressKey) }
         defaults.set(enabled && config != nil, forKey: SelfHostedConnection.useKey)
         defaults.set(fallback, forKey: SelfHostedConnection.fallbackKey)
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        let keychain = KeychainStore()
-        // nil: the Keychain couldn't be read. Then an unreadable pairing key
-        // (or one this view never saw) is left alone; only a token typed
-        // under Advanced is written.
-        let stored: String? = try? keychain.readKey(for: SelfHostedConnection.tokenAccount) ?? ""
-        let leaveAlone = stored == nil && (paired || trimmed.isEmpty)
-        if !leaveAlone, trimmed != stored {
-            let ok = trimmed.isEmpty
-                ? keychain.deleteKey(for: SelfHostedConnection.tokenAccount)
-                : keychain.setKey(trimmed, for: SelfHostedConnection.tokenAccount)
-            saveError = ok ? nil : "Murmur couldn't update the token in your Keychain. Try again, or restart this Mac if it keeps happening."
+        // A pairing key is written only by MacServerPairing.save and removed
+        // only by Unpair. Toggles never touch it: the token field may be empty
+        // just because the key couldn't be read when this view opened.
+        if !paired {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            let keychain = KeychainStore()
+            // nil: the Keychain couldn't be read. Then only a typed token is written.
+            let stored: String? = try? keychain.readKey(for: SelfHostedConnection.tokenAccount) ?? ""
+            if !(stored == nil && trimmed.isEmpty), trimmed != stored {
+                let ok = trimmed.isEmpty
+                    ? keychain.deleteKey(for: SelfHostedConnection.tokenAccount)
+                    : keychain.setKey(trimmed, for: SelfHostedConnection.tokenAccount)
+                saveError = ok ? nil : "Murmur couldn't update the token in your Keychain. Try again, or restart this Mac if it keeps happening."
+            }
         }
         settingsStore.applySelfHostedSettings()
         NotificationCenter.default.post(name: .murmurServerSettingsChanged, object: nil)

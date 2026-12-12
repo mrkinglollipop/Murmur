@@ -36,6 +36,8 @@ private final class RecordingURLProtocol: URLProtocol {
 private final class FakeKeychain {
     var items: [String: Data] = [:]
     var readStatus: OSStatus?
+    /// Reads start failing once anything has been written.
+    var readFailsAfterWrite = false
     var writeStatus: OSStatus?
     var deleteStatus: OSStatus?
     var writes = 0
@@ -47,6 +49,7 @@ private final class FakeKeychain {
         operations: KeychainOperations(
             read: { [unowned self] q in
                 if let s = self.readStatus { return (s, nil) }
+                if self.readFailsAfterWrite, self.writes > 0 { return (errSecInteractionNotAllowed, nil) }
                 guard let data = self.items[self.account(q)] else { return (errSecItemNotFound, nil) }
                 return (errSecSuccess, data)
             },
@@ -188,6 +191,25 @@ final class PairedConnectionFailClosedTests: XCTestCase {
         XCTAssertThrowsError(try MacServerPairing.save(result, address: "http://m.local:8790", defaults: d,
                                                        keychain: fake.store))
         XCTAssertFalse(d.bool(forKey: SelfHostedConnection.useKey))
+    }
+
+    func testFailedReadBackPutsThePreviousKeyBack() {
+        let d = suite()
+        let fake = FakeKeychain()
+        let old = MacShareCrypto.token(deviceID: UUID().uuidString, key: SymmetricKey(size: .bits256))
+        fake.items[SelfHostedConnection.tokenAccount] = Data(old.utf8)
+        fake.readFailsAfterWrite = true
+        let result = PairingResult(token: pairingToken, serverID: "sid", name: "Mini")
+        XCTAssertThrowsError(try MacServerPairing.save(result, address: "http://m.local:8790", defaults: d,
+                                                       keychain: fake.store))
+        XCTAssertEqual(fake.items[SelfHostedConnection.tokenAccount].flatMap { String(data: $0, encoding: .utf8) }, old)
+
+        // No earlier key: the half-saved one is removed.
+        let empty = FakeKeychain()
+        empty.readFailsAfterWrite = true
+        XCTAssertThrowsError(try MacServerPairing.save(result, address: "http://m.local:8790", defaults: d,
+                                                       keychain: empty.store))
+        XCTAssertNil(empty.items[SelfHostedConnection.tokenAccount])
     }
 
     func testPairingSaveAndForgetRoundTrip() throws {

@@ -184,8 +184,19 @@ enum MacServerPairing {
     /// changes nothing else, unless the key is in the Keychain and reads back.
     static func save(_ result: PairingResult, address: String, defaults: UserDefaults = VoiceDefaults.shared,
                      keychain: KeychainStore = KeychainStore()) throws {
-        guard keychain.setKey(result.token, for: SelfHostedConnection.tokenAccount),
-              (try? keychain.readKey(for: SelfHostedConnection.tokenAccount)) == result.token else {
+        let account = SelfHostedConnection.tokenAccount
+        // What was there before, to put back if the new key doesn't read back.
+        // nil: unreadable, so the old pairing was unusable anyway.
+        enum Previous { case value(String), absent, unreadable }
+        let previous: Previous
+        do { previous = try keychain.readKey(for: account).map(Previous.value) ?? .absent } catch { previous = .unreadable }
+        guard keychain.setKey(result.token, for: account) else { throw keychainSaveFailed }
+        guard (try? keychain.readKey(for: account)) == result.token else {
+            switch previous {
+            case .value(let old): keychain.setKey(old, for: account)
+            case .absent: keychain.deleteKey(for: account)
+            case .unreadable: break
+            }
             throw keychainSaveFailed
         }
         defaults.set(address, forKey: SelfHostedConnection.addressKey)
