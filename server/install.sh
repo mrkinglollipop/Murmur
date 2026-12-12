@@ -16,10 +16,17 @@ while [ $# -gt 0 ]; do case "$1" in
   --model) MODEL="$2"; shift 2;; --host) HOST="$2"; shift 2;; --port) PORT="$2"; shift 2;; --keep-warm) KEEP=1; shift;; --allow-plain-lan) PLAIN_LAN=1; shift;;
   *) echo "unknown arg $1"; exit 2;; esac; done
 [ "$(uname -m)" = arm64 ] || { echo "Apple Silicon required"; exit 1; }
+# A real dotted IPv4 inside 100.64.0.0/10 (Tailscale), not just a string that
+# starts with "100.64". Those addresses are shared (CGNAT) space, so this only
+# recognises the range; the app's Share this Mac is the encrypted option.
+is_tailscale_ip() {
+  [[ "$1" =~ ^100\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  local o2=$((10#${BASH_REMATCH[1]})) o3=$((10#${BASH_REMATCH[2]})) o4=$((10#${BASH_REMATCH[3]}))
+  [ "$o2" -ge 64 ] && [ "$o2" -le 127 ] && [ "$o3" -le 255 ] && [ "$o4" -le 255 ]
+}
 case "$HOST" in
   127.0.0.1|localhost|::1) ;;
-  100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) ;;  # Tailscale (100.64/10): WireGuard-encrypted
-  *) [ "$PLAIN_LAN" = 1 ] || { echo "Refusing --host $HOST: plain HTTP on a LAN exposes the token and audio. Use a Tailscale 100.x address, the Murmur app's Share this Mac, or add --allow-plain-lan if you accept that."; exit 2; };;
+  *) is_tailscale_ip "$HOST" || [ "$PLAIN_LAN" = 1 ] || { echo "Refusing --host $HOST: plain HTTP on a LAN exposes the token and audio. Use a Tailscale 100.x address, the Murmur app's Share this Mac, or add --allow-plain-lan if you accept that."; exit 2; };;
 esac
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DIR="$HOME/.murmur-server"; LABEL="com.murmur.server"
@@ -31,12 +38,18 @@ mkdir -p "$DIR" "$HOME/Library/LaunchAgents"
 "$PY" -m venv "$DIR/venv"
 "$DIR/venv/bin/pip" install -q -r "$HERE/requirements.txt"
 cp "$HERE/murmur_server.py" "$DIR/"
-# Fetch the model now (not inside the first dictation) without loading it into memory.
-(cd "$DIR" && MURMUR_MODEL="$MODEL" "$DIR/venv/bin/python" -c "
+# Fetch the model now (not inside the first dictation) without loading it into
+# memory. A failed download stops the install with the real reason: carrying on
+# would print a working-looking address for a server that has no model.
+if ! (cd "$DIR" && MURMUR_MODEL="$MODEL" "$DIR/venv/bin/python" -c "
 import murmur_server as m
 from huggingface_hub import snapshot_download
 snapshot_download(m.MODEL_REPO, revision=m.REVISION)
-") 2>/dev/null || true
+"); then
+  echo "The model download failed (see the error above): $MODEL"
+  echo "Check this Mac's internet connection and free disk space (the model is several GB), then run install.sh again; it picks up where it stopped."
+  exit 1
+fi
 [ -s "$DIR/token" ] || openssl rand -hex 24 > "$DIR/token"
 chmod 600 "$DIR/token"
 TOKEN="$(cat "$DIR/token")"
@@ -56,16 +69,34 @@ cat > "$PLIST" <<PL
 </dict></plist>
 PL
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+chmod 600 "$PLIST"
+BOOTSTRAPPED=0
 for _ in 1 2 3 4 5 6 7 8 9 10; do  # bootout is async; retry until the old job is gone
-  launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break
+  if launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null; then BOOTSTRAPPED=1; break; fi
   sleep 1
 done
-launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || { echo "launchd could not start the server"; exit 1; }
-chmod 600 "$PLIST"
-echo; echo "Murmur server starting (first run downloads the model; watch $DIR/server.log)."
+if [ "$BOOTSTRAPPED" != 1 ]; then
+  echo "launchd refused to load the server ($PLIST). Run: launchctl bootstrap gui/$(id -u) $PLIST   to see why."
+  exit 1
+fi
+# Don't claim success until the server really answers. /health needs no token
+# and doesn't load the model, so this is quick.
+case "$HOST" in 0.0.0.0|"") PROBE=127.0.0.1;; ::1) PROBE="[::1]";; *) PROBE="$HOST";; esac
+UP=0
+for _ in $(seq 1 30); do
+  if curl -fsS --max-time 2 "http://$PROBE:$PORT/health" >/dev/null 2>&1; then UP=1; break; fi
+  sleep 1
+done
+if [ "$UP" != 1 ]; then
+  echo "The server was loaded but is not answering on $PROBE:$PORT. Last lines of $DIR/server.log:"
+  tail -n 15 "$DIR/server.log" 2>/dev/null || true
+  exit 1
+fi
+echo; echo "Murmur server is running. The model is downloaded; it loads on the first dictation."
 echo "In Murmur: Settings -> My Mac Server -> Use another Mac -> Advanced: address and token"
 case "$HOST" in
-  127.0.0.1|localhost|::1) echo "  Address: http://127.0.0.1:$PORT  (this Mac only; see --host above to share it)";;
+  ::1) echo "  Address: http://[::1]:$PORT  (this Mac only; see --host above to share it)";;
+  127.0.0.1|localhost) echo "  Address: http://$HOST:$PORT  (this Mac only; see --host above to share it)";;
   100.*) echo "  Address: http://$HOST:$PORT  (Tailscale)";;
   *) echo "  Address: http://$(scutil --get LocalHostName 2>/dev/null || hostname).local:$PORT  (plain HTTP on your LAN)";;
 esac

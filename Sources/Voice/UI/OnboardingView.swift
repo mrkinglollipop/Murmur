@@ -115,10 +115,12 @@ struct OnboardingView: View {
 
     private var keyLabel: String { settingsStore.activationKeyOption.hudLabel }
 
-    private var heardDictation: Bool {
-        guard let newest = historyStore.entries.first, newest.id != historyBaselineID else { return false }
-        return newest.kind == .dictation && !newest.failed
+    private var tryItOutcome: TryItOutcome {
+        TryItOutcome.make(newest: historyStore.entries.first, baselineID: historyBaselineID)
     }
+
+    /// True only when the text actually reached the app, not merely when it was recognized.
+    private var heardDictation: Bool { tryItOutcome == .inserted }
 
     private var needsRelaunch: Bool {
         _ = permissionRefreshTick
@@ -620,6 +622,16 @@ struct OnboardingView: View {
                 Label("Heard you. Every dictation is also saved to History.", systemImage: "checkmark.circle.fill")
                     .font(Theme.body(11))
                     .foregroundColor(Theme.successGreen)
+            } else if tryItOutcome == .notInserted {
+                Label("Murmur heard you but couldn't type it here. Check Accessibility in step 2. The text is on your clipboard and in History.",
+                      systemImage: "exclamationmark.circle")
+                    .font(Theme.body(11))
+                    .foregroundColor(Theme.amberText)
+            } else if tryItOutcome == .failed {
+                Label("Murmur couldn't turn that into text. Try again, and check History for the saved recording.",
+                      systemImage: "exclamationmark.circle")
+                    .font(Theme.body(11))
+                    .foregroundColor(Theme.amberText)
             } else if needsRelaunch {
                 restartNotice(resumeAt: .tryIt)
             } else if !permissionSnapshot.allGranted {

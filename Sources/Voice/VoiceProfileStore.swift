@@ -10,12 +10,16 @@ final class VoiceProfileStore {
 
     private let directoryURL: URL
     private let writeProfile: (Data, URL) throws -> Void
+    private let removeProfile: (URL) throws -> Void
     private var profileFileURL: URL {
         directoryURL.appendingPathComponent(Self.profileFileName)
     }
 
-    init(directoryURL: URL? = nil, writeProfile: @escaping (Data, URL) throws -> Void = VoiceProfileStore.writeAtomically) {
+    init(directoryURL: URL? = nil,
+         writeProfile: @escaping (Data, URL) throws -> Void = VoiceProfileStore.writeAtomically,
+         removeProfile: @escaping (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }) {
         self.writeProfile = writeProfile
+        self.removeProfile = removeProfile
         if let directoryURL {
             self.directoryURL = directoryURL
         } else {
@@ -56,7 +60,18 @@ final class VoiceProfileStore {
         }
     }
 
-    func deleteProfile() {
-        try? FileManager.default.removeItem(at: profileFileURL)
+    /// Removes the stored profile. Returns `true` only when no profile file is
+    /// left on disk (including when there never was one), so callers can say
+    /// "deleted" only when it is true.
+    @discardableResult
+    func deleteProfile() -> Bool {
+        let url = profileFileURL
+        do {
+            try removeProfile(url)
+        } catch {
+            // Already gone is success; anything else is checked below.
+            vlog("voice profile: delete failed (\((error as NSError).domain) \((error as NSError).code))")
+        }
+        return !FileManager.default.fileExists(atPath: url.path)
     }
 }

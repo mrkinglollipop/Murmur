@@ -281,6 +281,17 @@ struct DiagnosisStep: Identifiable, Equatable {
     var state: State
 }
 
+/// What a server's `/v1/check` says about its model. A server that doesn't
+/// report it (older Terminal servers) is "not reported", never "ready".
+enum ModelReadiness: Equatable {
+    case ready, missing, notReported
+
+    init(checkResponse info: [String: Any]) {
+        guard let value = info["model_ready"] as? Bool else { self = .notReported; return }
+        self = value ? .ready : .missing
+    }
+}
+
 enum ServerDiagnosis {
     static let titles = [
         "Server address saved",
@@ -357,10 +368,10 @@ enum ServerDiagnosis {
         // 3. Paired (and 4. model)
         if Task.isCancelled { return }
         set(3, .running)
-        var modelReady = true
+        var readiness = ModelReadiness.notReported
         do {
             let info = try await SelfHostedTranscriptionService(config: config, session: session).check()
-            modelReady = info["model_ready"] as? Bool ?? true  // the Terminal server always has its model
+            readiness = ModelReadiness(checkResponse: info)
             set(3, .passed(""))
         } catch let error as SelfHostedError {
             if error.needsRepair { set(3, .failed(.repairNeeded(serverName))) }
@@ -374,8 +385,13 @@ enum ServerDiagnosis {
 
         if Task.isCancelled { return }
         set(4, .running)
-        guard modelReady else { set(4, .failed(.modelMissing(serverName))); return }
-        set(4, .passed(""))
+        switch readiness {
+        case .ready: set(4, .passed(""))
+        case .missing: set(4, .failed(.modelMissing(serverName))); return
+        // An older Terminal server doesn't say. Don't claim it is ready: the
+        // test sentence below is what proves it.
+        case .notReported: set(4, .passed("not reported; the test sentence checks it"))
+        }
 
         // 5. End to end with half a second of silence.
         if Task.isCancelled { return }
