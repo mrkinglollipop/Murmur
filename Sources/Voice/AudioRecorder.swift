@@ -213,6 +213,12 @@ final class AudioRecorder {
     func test_failMicStart() { failMicStart(reason: "injected bind failure") }
     func test_flushStopGrace() { flushPendingStopGrace() }
     func test_abortForSecureInput() { abortForSecureInput() }
+    /// Arms the guard without a Carbon-polling timer, so tests never read the
+    /// test Mac's live Secure Input state.
+    func test_armSecureInputGuard() { secureInputGuardArmed = true }
+    func test_pollSecureInput(_ secureInput: Bool) { pollSecureInput(secureInput: secureInput) }
+    var test_secureInputGuardArmed: Bool { secureInputGuardArmed }
+    var test_stopGracePending: Bool { stopGrace.isPending }
     func test_receiveAudio(_ buffer: AVAudioPCMBuffer) { sendCapturedAudioToCloud(buffer) }
     var test_captureDeliveryLock: NSLock { captureDeliveryLock }
     var test_bufferCount: Int { pcmBuffersLock.withLock { pcmBuffers.count } }
@@ -1346,6 +1352,17 @@ final class AudioRecorder {
             generation &+= 1
             finalize()
         }
+
+        /// Drops the deferred finalize without running it (secure-input abort
+        /// during the post-release grace: nothing may be transcribed or saved).
+        func cancel() {
+            guard finalize != nil else { return }
+            finalize = nil
+            generation &+= 1
+        }
+
+        /// True between release and the deferred finalize: the mic is still live.
+        var isPending: Bool { finalize != nil }
     }
 
     enum RecordingStartPhase { case request, capture }
@@ -1498,6 +1515,10 @@ final class AudioRecorder {
     /// checks on the realtime audio-tap thread.
     private var secureInputPollTimer: Timer?
 
+    /// True from engine start until capture ends (`finishStop`, abort, or a
+    /// failed start). Tracked apart from the timer so test hooks can drive it.
+    private var secureInputGuardArmed = false
+
     /// Held-caret generation from `onRecordingWillStart` for this start attempt.
     /// Promoted to `activeHeldCaretToken` when capture actually starts; cleared
     /// (token-matched) on start failure / skip before promote.
@@ -1523,6 +1544,19 @@ final class AudioRecorder {
     /// became active while we were already recording.
     static func shouldAbortForSecureInput(secureInput: Bool, isRecording: Bool) -> Bool {
         secureInput && isRecording
+    }
+
+    /// Whether the Secure Input guard still covers live capture. Releasing the
+    /// key does not end capture: the tap keeps recording and streaming through
+    /// the post-release grace until `finishStop` tears it down, so the guard
+    /// holds until then, not until `stopRecording`.
+    static func secureInputGuardCoversCapture(
+        wantsRecording: Bool,
+        isStopping: Bool,
+        stopGracePending: Bool,
+        tapInstalled: Bool
+    ) -> Bool {
+        (wantsRecording && !isStopping) || stopGracePending || tapInstalled
     }
 
     /// Clears the held caret for this start attempt (token-matched). No-op when
@@ -1997,7 +2031,8 @@ final class AudioRecorder {
             releaseSample = nil
             releaseFocusSample = nil
         }
-        invalidateSecureInputPollTimer()
+        // The Secure Input guard stays armed: capture continues through the
+        // post-release grace, and `finishStop` ends both together.
         endVoiceGateRecordingSession()
         // Counted only from main (the quit and update paths); an off-main
         // caller cannot race the counter.
@@ -2814,32 +2849,50 @@ final class AudioRecorder {
     }
 
     private func startSecureInputPollTimer() {
+        invalidateSecureInputPollTimer()
+        secureInputGuardArmed = true
         #if DEBUG
+        // Tests drive the poll through `test_pollSecureInput`, never Carbon.
         guard micCaptureTestHooks == nil else { return }
         #endif
-        invalidateSecureInputPollTimer()
         let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            if Self.shouldAbortForSecureInput(
-                secureInput: IsSecureEventInputEnabled(),
-                isRecording: self.wantsRecording && !self.isStopping
-            ) {
-                self.abortForSecureInput()
-            }
+            self?.pollSecureInput(secureInput: IsSecureEventInputEnabled())
         }
         RunLoop.main.add(timer, forMode: .common)
         secureInputPollTimer = timer
     }
 
+    /// One Secure Input check while the guard is armed. Covers the hold and
+    /// the post-release grace: audio still reaches the providers until
+    /// `finishStop` stops the tap.
+    private func pollSecureInput(secureInput: Bool) {
+        guard secureInputGuardArmed else { return }
+        if Self.shouldAbortForSecureInput(
+            secureInput: secureInput,
+            isRecording: Self.secureInputGuardCoversCapture(
+                wantsRecording: wantsRecording,
+                isStopping: isStopping,
+                stopGracePending: stopGrace.isPending,
+                tapInstalled: isSetUp
+            )
+        ) {
+            abortForSecureInput()
+        }
+    }
+
     private func invalidateSecureInputPollTimer() {
         secureInputPollTimer?.invalidate()
         secureInputPollTimer = nil
+        secureInputGuardArmed = false
     }
 
     /// Mid-hold secure-input abort: tear down capture/stream and discard audio.
     /// Must not write a file, transcribe, or retain the recording.
     private func abortForSecureInput() {
         invalidateSecureInputPollTimer()
+        // Released but still inside the capture grace: the deferred finalize
+        // must never run on this take, so nothing is transcribed or saved.
+        stopGrace.cancel()
         // Capture before clearing wantsRecording — a re-press may already own
         // a newer pending hold that must not be wiped with the aborted active.
         let abortWantsRecording = wantsRecording
@@ -2901,8 +2954,9 @@ final class AudioRecorder {
             }
         }
         if isStopping {
+            // A stop already in progress owns the guard; its finishStop (or
+            // the abort that set isStopping) ends it when capture ends.
             updateProcessingWatchdog(for: .alreadyStopping)
-            invalidateSecureInputPollTimer()
             logger.info("doStop ignored — stop already in progress")
             vlog("doStop ignored — already stopping")
             return
@@ -2915,7 +2969,7 @@ final class AudioRecorder {
             return
         }
         isStopping = true
-        invalidateSecureInputPollTimer()
+        // Keep the Secure Input guard through the capture grace below.
         // Belt-and-suspenders: a late doStart/startMicCapture that lost the
         // race to stopRecording may have re-begun the session after the
         // synchronous end in stopRecording. Re-end only when still active so
@@ -3080,6 +3134,10 @@ final class AudioRecorder {
     }
 
     private func finishStop(sessionHold: SessionHold, holdDuration: TimeInterval?) {
+        // Capture ends in this synchronous main-thread pass (stream teardown
+        // below, or the file path's teardown), so no poll can fire between
+        // ending the guard and stopping the tap.
+        invalidateSecureInputPollTimer()
         let elapsed = startTime.map { Date().timeIntervalSince($0) } ?? 0
         lastHoldDuration = elapsed
 

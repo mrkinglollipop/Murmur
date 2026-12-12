@@ -138,12 +138,16 @@ final class TextInjector {
         case deduped
         /// Failed, or delivery unconfirmed (paste-blind / unverified pid fallback).
         case failed
+        /// Secure Input was on at some check during this insert. Kept apart
+        /// from `.failed` so a Secure Input that clears again before the
+        /// pipeline re-reads it still suppresses History and corrections.
+        case blockedBySecureInput
 
         /// True only for confirmed field delivery. Dedupe is not a fresh paste.
         var wasInjectedForHistory: Bool {
             switch self {
             case .inserted: return true
-            case .deduped, .failed: return false
+            case .deduped, .failed, .blockedBySecureInput: return false
             }
         }
     }
@@ -788,7 +792,7 @@ final class TextInjector {
         let target = targetAtInsert()
         if target.secureInput {
             Self.log("blocked secure-input chars=\(trimmed.count)")
-            return .failed
+            return .blockedBySecureInput
         }
 
         // Keep the captured destination anchored across the pipeline-to-inject gap.
@@ -832,10 +836,11 @@ final class TextInjector {
                 case InjectionAbort.appSwitch, InjectionAbort.selectionChanged:
                     leaveOnClipboard(trimmed)
                     Self.log("inject aborted — destination or selection changed")
+                    result = .failed
                 default:
                     Self.log("inject aborted — secure input enabled")
+                    result = .blockedBySecureInput
                 }
-                result = .failed
             }
         }
 
@@ -946,7 +951,13 @@ final class TextInjector {
             // Do not restore the pre-insert pasteboard: the pipeline maps this
             // to `.failed` and the HUD tells the user the transcript is on
             // the clipboard. A deferred restore would clobber that promise.
-            _ = try insertViaPasteBlind(trimmed, targetPID: target.pid)
+            // A Secure Input abort is the exception: it posted no chord and
+            // promised nothing, so the user's own clipboard goes back.
+            let savedPasteboard = Self.pasteboardBaselineSnapshot(from: pasteboard)
+            pasteChordPostedThisLane = false
+            _ = try restoringPasteboardOnSecureAbort(trimmed, savedPasteboard: savedPasteboard) {
+                try insertViaPasteBlind(trimmed, targetPID: target.pid)
+            }
             return .failed
         }
         defer { observer.stop() }
@@ -1115,8 +1126,20 @@ final class TextInjector {
         targetPID: pid_t?,
         savedPasteboard: PasteboardSnapshot
     ) throws -> Bool {
+        try restoringPasteboardOnSecureAbort(text, savedPasteboard: savedPasteboard) {
+            try tryPasteLane(text, observer: observer, retryOnAmbiguous: retryOnAmbiguous, targetPID: targetPID)
+        }
+    }
+
+    /// Shared by the paste lane and the blind paste: both write the transcript
+    /// to the pasteboard before a Secure Input check can throw.
+    private func restoringPasteboardOnSecureAbort(
+        _ text: String,
+        savedPasteboard: PasteboardSnapshot,
+        _ body: () throws -> Bool
+    ) throws -> Bool {
         do {
-            return try tryPasteLane(text, observer: observer, retryOnAmbiguous: retryOnAmbiguous, targetPID: targetPID)
+            return try body()
         } catch InjectionAbort.secureInput {
             // Once a chord was posted the target may still be reading the
             // transcript; rewriting the clipboard now could race it.
