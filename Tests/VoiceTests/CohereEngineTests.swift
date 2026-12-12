@@ -591,6 +591,7 @@ final class CohereEngineTests: XCTestCase {
 
     // MARK: - Deleting the active model
 
+    @MainActor
     func testDeletingTheActiveModelSwitchesToAnotherDownloadedOne() throws {
         let suite = "murmur.cohere.delete.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

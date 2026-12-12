@@ -318,10 +318,11 @@ enum CohereRuntime {
     /// header length, a JSON header, and tensor data that ends exactly at the
     /// end of the file. A truncated or overwritten download fails this.
     static func safetensorsIsComplete(_ file: URL) -> Bool {
-        guard let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map({ UInt64($0) }),
-              size > 8,
-              let handle = try? FileHandle(forReadingFrom: file) else { return false }
+        // Size comes from the open file: URL resource values are cached per URL
+        // and would not notice a file that was rewritten since.
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
         defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), size > 8, (try? handle.seek(toOffset: 0)) != nil else { return false }
         guard let prefix = try? handle.read(upToCount: 8), prefix.count == 8 else { return false }
         var headerLength: UInt64 = 0
         for (index, byte) in prefix.enumerated() { headerLength |= UInt64(byte) << (8 * UInt64(index)) }
