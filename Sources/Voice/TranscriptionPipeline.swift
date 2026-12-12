@@ -1180,7 +1180,9 @@ final class TranscriptionPipeline {
             let (corrected, records) = voiceEditInstruction == nil
                 ? (self.onTranscription?(trimmed, engineID) ?? (trimmed, []))
                 : (trimmed, [])
-            if !records.isEmpty { self.onCorrectionsRecorded?(records) }
+            // Correction records quote the dictated words, so they reach disk
+            // only with the History row, after the delivery decision below.
+            let recordCorrections: () -> Void = { if !records.isEmpty { self.onCorrectionsRecorded?(records) } }
             let expanded = voiceEditInstruction == nil ? (self.onSnippetExpand?(corrected) ?? corrected) : corrected
             let snippetExpansionOccurred = expanded != corrected
             let hasExplicitCustomTransform = self.engineSelector?.autoRunTransform != nil
@@ -1212,6 +1214,7 @@ final class TranscriptionPipeline {
                 } else {
                     self.onTranscriptionLogged?(saved, engineID, false, audioPath, false, replaceHistoryEntryID)
                 }
+                recordCorrections()
                 completion?(.savedToHistory)
                 return
             }
@@ -1472,8 +1475,10 @@ final class TranscriptionPipeline {
                     // Gate sample, unless insert failed after secure flipped on,
                     // or abort leave re-read found secure (clipboard skipped).
                     let insertFailed: Bool = {
-                        if case .failed = insertResult { return true }
-                        return false
+                        switch insertResult {
+                        case .failed, .blockedBySecureInput: return true
+                        case .inserted, .deduped: return false
+                        }
                     }()
                     let liveSecureAfterInsert =
                         proceededToInsert && insertFailed
@@ -1495,6 +1500,7 @@ final class TranscriptionPipeline {
                         insertResult: insertResult
                     )
                     if outcome.shouldLog {
+                        recordCorrections()
                         // History matches inject intent (post-strip + leading space),
                         // not pasteboard bytes after TextInjector trailing-WS trim.
                         // Dedupe skips history (shouldLog false).
@@ -1607,6 +1613,9 @@ final class TranscriptionPipeline {
     /// - `.inserted`: log, no failure, HUD success.
     /// - `.deduped`: skip history, no failure, HUD neutral hide.
     /// - `.failed`: log, `.injectionFailed`, HUD failed.
+    /// - `.blockedBySecureInput`: as `secureInput == true`, even when the live
+    ///   flag has cleared since.
+    /// Correction records follow `shouldLog`, so they never outlive the row.
     static func secureInputOutcome(
         secureInput: Bool,
         insertResult: TextInjector.InsertResult
@@ -1621,6 +1630,10 @@ final class TranscriptionPipeline {
             return (false, nil, .deduped)
         case .failed:
             return (true, .injectionFailed, .failed)
+        case .blockedBySecureInput:
+            // The injector saw Secure Input mid-insert. It may have cleared
+            // again before the pipeline's re-read; the take stays unsaved.
+            return (false, .secureInputBlocked, .failed)
         }
     }
 }

@@ -404,7 +404,7 @@ final class TextInjectorTests: XCTestCase {
             }
             return 0
         }
-        XCTAssertEqual(harness.injector().insert("text"), .failed)
+        XCTAssertEqual(harness.injector().insert("text"), .blockedBySecureInput)
         XCTAssertEqual(harness.unicodePosts, 1)
         XCTAssertEqual(harness.pastePosts, 0)
         XCTAssertEqual(testPasteboard.changeCount, count)
@@ -434,7 +434,7 @@ final class TextInjectorTests: XCTestCase {
         let harness = InjectionHarness(pasteboard: testPasteboard)
         harness.unicodeResult = 0
         harness.afterUnicode = { harness.secureInput = true }
-        XCTAssertEqual(harness.injector().insert("text"), .failed)
+        XCTAssertEqual(harness.injector().insert("text"), .blockedBySecureInput)
         XCTAssertEqual(harness.pastePosts, 0)
         XCTAssertEqual(testPasteboard.changeCount, count)
     }
@@ -459,7 +459,7 @@ final class TextInjectorTests: XCTestCase {
             }
             return 0
         }
-        XCTAssertEqual(harness.injector().insert("text"), .failed)
+        XCTAssertEqual(harness.injector().insert("text"), .blockedBySecureInput)
         XCTAssertEqual(harness.pastePosts, 1)
         XCTAssertEqual(testPasteboard.changeCount, countAfterFirstPaste)
     }
@@ -485,7 +485,7 @@ final class TextInjectorTests: XCTestCase {
                 harness.secureInput = true
             }
         }
-        XCTAssertEqual(harness.injector().insert("text"), .failed)
+        XCTAssertEqual(harness.injector().insert("text"), .blockedBySecureInput)
         XCTAssertEqual(harness.pastePosts, 0)
     }
 
@@ -499,7 +499,7 @@ final class TextInjectorTests: XCTestCase {
                 harness.secureInput = true
             }
         }
-        XCTAssertEqual(harness.injector().insert("text"), .failed)
+        XCTAssertEqual(harness.injector().insert("text"), .blockedBySecureInput)
         XCTAssertEqual(harness.pastePosts, 0)
         XCTAssertEqual(
             testPasteboard.string(forType: .string), "user's prior copy",
@@ -547,9 +547,49 @@ final class TextInjectorTests: XCTestCase {
             reads += 1
             if reads > 1 { harness.secureInput = true }
         }
-        XCTAssertEqual(harness.injector().insert("text"), .failed)
+        XCTAssertEqual(harness.injector().insert("text"), .blockedBySecureInput)
         XCTAssertEqual(harness.pastePosts, 0)
         XCTAssertEqual(testPasteboard.string(forType: .string), "user copy")
+    }
+
+    /// Audit P1-08-01: the blind paste (no delivery observer) wrote the
+    /// transcript, then a Secure Input check before the chord threw and left
+    /// it on the clipboard. No chord was posted, so the user's copy goes back.
+    func testInsert_blindPasteSecureAbortAfterWriteRestoresPriorClipboard() {
+        testPasteboard.clearContents()
+        testPasteboard.setString("user's prior copy", forType: .string)
+        let harness = InjectionHarness(pasteboard: testPasteboard)
+        harness.observerAvailable = false
+        harness.beforeTargetRead = {
+            if self.testPasteboard.string(forType: .string) == "text" {
+                harness.secureInput = true
+            }
+        }
+        XCTAssertEqual(harness.injector().insert("text"), .blockedBySecureInput)
+        XCTAssertEqual(harness.pastePosts, 0)
+        XCTAssertEqual(
+            testPasteboard.string(forType: .string), "user's prior copy",
+            "A blind-paste Secure Input abort must not leave the transcript on the clipboard"
+        )
+    }
+
+    func testInsert_blindPasteWithoutSecureInputStillLeavesTranscript() {
+        testPasteboard.clearContents()
+        testPasteboard.setString("user's prior copy", forType: .string)
+        let harness = InjectionHarness(pasteboard: testPasteboard)
+        harness.observerAvailable = false
+        XCTAssertEqual(harness.injector().insert("text"), .failed)
+        XCTAssertEqual(harness.pastePosts, 1)
+        XCTAssertEqual(testPasteboard.string(forType: .string), "text",
+                       "An unconfirmed blind paste keeps its paste-it-yourself promise")
+    }
+
+    func testInsert_secureInputAtInsertIsBlockedNotFailed() {
+        let harness = InjectionHarness(pasteboard: testPasteboard)
+        harness.secureInput = true
+        XCTAssertEqual(harness.injector().insert("text"), .blockedBySecureInput)
+        XCTAssertEqual(harness.unicodePosts, 0)
+        XCTAssertFalse(TextInjector.InsertResult.blockedBySecureInput.wasInjectedForHistory)
     }
 
     func testInsert_safariPasteLaneRechecksAppIdentityBeforeWrite() {
