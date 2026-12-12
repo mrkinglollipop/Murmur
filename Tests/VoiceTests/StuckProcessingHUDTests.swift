@@ -631,21 +631,6 @@ final class StuckProcessingHUDTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testEarlierTakeKeepsItsDeadlineWhenNewerHoldArms() {
-        let recorder = recorder()
-        let pipeline = recorder.asrSelector.pipeline
-        let old = pipeline.test_holdSnapshot(.unknown)
-        let next = pipeline.test_holdSnapshot(.unknown)
-        let oldDeadline = recorder.test_armProcessingDeadline(token: old)
-        let nextDeadline = recorder.test_armProcessingDeadline(token: next)
-        oldDeadline()
-        XCTAssertTrue(pipeline.test_abandonedHoldTokens.contains(old))
-        XCTAssertFalse(pipeline.test_abandonedHoldTokens.contains(next))
-        nextDeadline()
-        XCTAssertTrue(pipeline.test_abandonedHoldTokens.contains(next))
-    }
-
     // MARK: - Abandoned hold reaches History without insertion
 
     private struct Logged {
@@ -890,6 +875,21 @@ final class HoldOwnershipRegressionTests: XCTestCase {
             hud: RecordingHUD(presentsWindows: false),
             observeInputDevices: false
         )
+    }
+
+    @MainActor
+    func testEarlierTakeKeepsItsDeadlineWhenNewerHoldArms() {
+        let recorder = recorder()
+        let pipeline = recorder.asrSelector.pipeline
+        let old = pipeline.test_holdSnapshot(.unknown)
+        let next = pipeline.test_holdSnapshot(.unknown)
+        let oldDeadline = recorder.test_armProcessingDeadline(token: old)
+        let nextDeadline = recorder.test_armProcessingDeadline(token: next)
+        oldDeadline()
+        XCTAssertTrue(pipeline.test_abandonedHoldTokens.contains(old))
+        XCTAssertFalse(pipeline.test_abandonedHoldTokens.contains(next))
+        nextDeadline()
+        XCTAssertTrue(pipeline.test_abandonedHoldTokens.contains(next))
     }
 
     @MainActor
