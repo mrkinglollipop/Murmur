@@ -374,6 +374,7 @@ private struct UseAnotherMacView: View {
     }
 
     private func unpair() {
+        cancelPairing()
         MacServerPairing.forget()
         address = ""
         token = ""
@@ -408,6 +409,9 @@ private struct UseAnotherMacView: View {
                             .buttonStyle(.link)
                     }
                     Button("Save and test") {
+                        // Typed settings win: a pairing still waiting must not
+                        // overwrite them when its reply lands.
+                        cancelPairing()
                         address = draftAddress
                         token = draftToken
                         // A typed token belongs to no paired server.
