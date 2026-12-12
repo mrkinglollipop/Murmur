@@ -270,6 +270,11 @@ struct SettingsView: View {
                                 }
                             }
                         }
+
+                        if settingsStore.selectedLocalModel.engineID == .cohere || CohereRuntime.isInstalled {
+                            Divider().overlay(Theme.hairline)
+                            cohereEngineRepairRow
+                        }
                     }
                 }
                 }
@@ -671,6 +676,9 @@ struct SettingsView: View {
             onConfirm: {
                 if let model = pendingModelDelete {
                     modelManager.delete(model)
+                    // The deleted model may be the active one: move dictation to
+                    // another downloaded model now, as the confirmation promised.
+                    settingsStore.switchAwayFromDeleted(model)
                 }
                 pendingModelDelete = nil
             }
@@ -1024,12 +1032,60 @@ struct SettingsView: View {
         return date.formatted(date: .abbreviated, time: .omitted)
     }
 
+    /// Status and repair for the private Cohere runtime. Fixes a damaged
+    /// install without Terminal; models already downloaded are kept unless a
+    /// file is found damaged.
+    @ViewBuilder
+    private var cohereEngineRepairRow: some View {
+        let repair = modelManager.cohereRepair
+        let status = CohereRuntime.engineStatus
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Local engine")
+                        .font(Theme.body(12, weight: .medium))
+                        .foregroundColor(Theme.textPrimary)
+                    Text(status.summary)
+                        .font(Theme.body(10))
+                        .foregroundColor(status == .broken ? Theme.amberText : Theme.textSecondary)
+                }
+                Spacer()
+                if repair.isWorking {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button(status == .notInstalled ? "Set up local engine" : "Reinstall local engine") {
+                        modelManager.repairCohereEngine()
+                    }
+                    .buttonStyle(.glass)
+                    .font(Theme.body(11, weight: .medium))
+                    .foregroundColor(Theme.primary)
+                    .accessibilityLabel("Reinstall the local Cohere engine")
+                }
+            }
+            switch repair {
+            case .idle:
+                EmptyView()
+            case .working(let message), .finished(let message):
+                Text(message)
+                    .font(Theme.body(10))
+                    .foregroundColor(Theme.textSecondary)
+            case .failed(let message):
+                Text(message)
+                    .font(Theme.body(10))
+                    .foregroundColor(Theme.amberText)
+            }
+        }
+    }
+
     private var modelDeleteMessage: String {
         guard let model = pendingModelDelete else {
             return "The model will need to be downloaded again."
         }
         if settingsStore.selectedLocalModel == model {
-            return "The model will need to be downloaded again. Dictation will fall back until you choose another local model."
+            if let replacement = settingsStore.replacementIfDeleting(model) {
+                return "The model will need to be downloaded again. Dictation will switch to \(replacement.displayName)."
+            }
+            return "The model will need to be downloaded again. No other local model is downloaded, so local dictation will not work until you download one."
         }
         return "The model will need to be downloaded again."
     }

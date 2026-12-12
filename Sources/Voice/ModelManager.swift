@@ -112,6 +112,16 @@ enum ModelDownloadState: Equatable {
     case failed(String)
 }
 
+/// Progress of the "Reinstall local engine" repair, shown in Settings.
+enum CohereRepairState: Equatable {
+    case idle
+    case working(String)
+    case finished(String)
+    case failed(String)
+
+    var isWorking: Bool { if case .working = self { return true } else { return false } }
+}
+
 // MARK: - Download ticket book
 
 /// Tags each download with an id so a task that was cancelled (or superseded
@@ -200,6 +210,10 @@ final class ModelManager: ObservableObject {
     /// `refreshStatus`.
     @Published private(set) var downloaded: [LocalModel: Bool] = [:]
 
+    /// State of the Cohere engine repair (`repairCohereEngine`).
+    @Published private(set) var cohereRepair: CohereRepairState = .idle
+    private var cohereRepairTask: Task<Void, Never>?
+
     private let logger = Logger(subsystem: "com.matt.voice-dictation", category: "model-manager")
 
     /// Shared HF download base — same value `WhisperKitEngine` must use so
@@ -239,6 +253,13 @@ final class ModelManager: ObservableObject {
         VoicePaths.prepareApplicationSupportVoiceDirectory()
         Self.migrateWhisperKitModelsFromDocumentsIfNeeded()
         refreshAllStatus()
+        // Check the Cohere runtime once per launch, retire superseded copies and
+        // quietly build the pinned one beside an older runtime. Never blocks launch.
+        Task(priority: .utility) { [weak self] in
+            await CohereRuntime.maintain()
+            guard let self else { return }
+            for model in LocalModel.allCases where model.engineID == .cohere { self.refreshStatus(model) }
+        }
     }
 
     /// Moves `models/argmaxinc/whisperkit-coreml` from the legacy Documents
@@ -452,6 +473,9 @@ final class ModelManager: ObservableObject {
     /// Filesystem scan, off the main actor. Returns (present, totalBytes).
     private nonisolated static func scanDisk(for model: LocalModel) async -> (Bool, Int64?) {
         if model.engineID == .cohere {
+            // Import check once per launch, so a damaged runtime stops
+            // reading as "installed" and the Download / Reinstall buttons repair it.
+            await CohereRuntime.verifyActiveRuntime()
             return CohereRuntime.isReady(model)
         }
         guard let folder = modelFolderURL(for: model) else {
@@ -567,6 +591,16 @@ final class ModelManager: ObservableObject {
     /// Settings resolves before ModelManager migrates the legacy cache, so use
     /// the same repository precedence as migration and retain the variant ID.
     nonisolated static func firstDownloadedModel() -> LocalModel? {
+        firstDownloadedModel(skipping: nil)
+    }
+
+    /// Same, ignoring `skipped` (a model that is being deleted, whose files
+    /// may still be on disk for a moment).
+    nonisolated static func firstDownloadedModelOtherThan(_ skipped: LocalModel) -> LocalModel? {
+        firstDownloadedModel(skipping: skipped)
+    }
+
+    private nonisolated static func firstDownloadedModel(skipping skipped: LocalModel?) -> LocalModel? {
         let newRepo = downloadBase.appendingPathComponent("models/\(repo)", isDirectory: true)
         let completion = newRepo.deletingLastPathComponent()
             .appendingPathComponent(".\(newRepo.lastPathComponent)-migration-complete")
@@ -581,7 +615,7 @@ final class ModelManager: ObservableObject {
             whisperRepo = newRepo
         }
         return LocalModel.allCases.first { model in
-            guard model != .appleSpeech else { return false }
+            guard model != .appleSpeech, model != skipped else { return false }
             if let variant = model.whisperKitModelID {
                 return variantFolderHasModelPayload(whisperRepo.appendingPathComponent(variant, isDirectory: true))
             }
@@ -946,6 +980,61 @@ final class ModelManager: ObservableObject {
             }.value
             self.refreshStatus(model)
             self.logger.info("ModelManager: deleted \(model.rawValue, privacy: .public)")
+        }
+    }
+
+    // MARK: - Cohere engine repair
+
+    /// "Reinstall local engine": builds a fresh runtime beside the current one
+    /// and swaps it in only once it works (an offline or failed attempt leaves
+    /// the existing engine untouched), then checks every downloaded Cohere
+    /// model against its checksums and re-downloads any that are damaged.
+    func repairCohereEngine() {
+        guard !cohereRepair.isWorking else { return }
+        guard !downloadTasks.keys.contains(where: { $0.engineID == .cohere }) else {
+            cohereRepair = .failed("A Cohere download is still running. Wait for it to finish, then try again.")
+            return
+        }
+        cohereRepair = .working("Reinstalling the local engine. This can take a few minutes.")
+        cohereRepairTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await CohereRuntime.reinstall()
+                await MainActor.run { self.cohereRepair = .working("Checking downloaded models…") }
+
+                var damaged: [LocalModel] = []
+                for model in LocalModel.allCases where model.engineID == .cohere {
+                    guard let repo = model.cohereRepoID else { continue }
+                    let revision = model.cohereRevision
+                    let health = await Task.detached {
+                        CohereRuntime.weightsHealth(repo: repo, hub: CohereRuntime.hubDirectory, revision: revision)
+                    }.value
+                    if health == .damaged { damaged.append(model) }
+                }
+                for model in damaged {
+                    await CohereWorker.shared.shutdownIfHolding(model)
+                    await Task.detached { CohereRuntime.deleteModel(model) }.value
+                }
+                await MainActor.run {
+                    for model in LocalModel.allCases where model.engineID == .cohere { self.refreshStatus(model) }
+                    for model in damaged { self.download(model) }
+                    self.cohereRepair = .finished(damaged.isEmpty
+                        ? "The local engine was reinstalled and your downloaded models checked out."
+                        : "The local engine was reinstalled. Damaged model files were removed and are downloading again.")
+                    self.cohereRepairTask = nil
+                }
+                self.logger.info("ModelManager: Cohere engine repaired (\(damaged.count) model(s) re-downloading)")
+            } catch {
+                let cancelled = Task.isCancelled || error is CancellationError
+                self.logger.error("ModelManager: Cohere repair failed: \(error.localizedDescription, privacy: .public)")
+                await MainActor.run {
+                    for model in LocalModel.allCases where model.engineID == .cohere { self.refreshStatus(model) }
+                    self.cohereRepair = cancelled ? .idle : .failed(
+                        error.localizedDescription + (CohereRuntime.isInstalled ? " Your existing engine was left as it was." : "")
+                    )
+                    self.cohereRepairTask = nil
+                }
+            }
         }
     }
 

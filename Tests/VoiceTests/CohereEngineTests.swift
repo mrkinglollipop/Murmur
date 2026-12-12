@@ -213,7 +213,7 @@ final class CohereEngineTests: XCTestCase {
         // Weights missing → incomplete.
         XCTAssertFalse(CohereRuntime.snapshotInfo(repo: repo, hub: hub).complete)
 
-        try Data(count: 1024).write(to: snapshot.appendingPathComponent("model.safetensors"))
+        try validSafetensors(payload: 1024).write(to: snapshot.appendingPathComponent("model.safetensors"))
         let info = CohereRuntime.snapshotInfo(repo: repo, hub: hub)
         XCTAssertTrue(info.complete)
         XCTAssertGreaterThanOrEqual(info.bytes ?? 0, 1024)
@@ -234,7 +234,7 @@ final class CohereEngineTests: XCTestCase {
         ])
         XCTAssertFalse(CohereRuntime.snapshotInfo(repo: repo, hub: hub).complete, "empty weights")
 
-        try Data(count: 16).write(to: snapshot.appendingPathComponent("model.safetensors"))
+        try validSafetensors(payload: 16).write(to: snapshot.appendingPathComponent("model.safetensors"))
         try "not json".write(to: snapshot.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         XCTAssertFalse(CohereRuntime.snapshotInfo(repo: repo, hub: hub).complete, "unparseable config")
 
@@ -252,7 +252,7 @@ final class CohereEngineTests: XCTestCase {
             revision: String(repeating: "c", count: 40),
             files: ["config.json": "{}", "tokenizer.json": "{}"]
         )
-        try Data(count: 8).write(to: snapshot.appendingPathComponent("model.safetensors"))
+        try validSafetensors(payload: 8).write(to: snapshot.appendingPathComponent("model.safetensors"))
         XCTAssertFalse(
             CohereRuntime.snapshotInfo(repo: "mlx-community/cohere-transcribe-2.0-8bit", hub: hub).complete
         )
@@ -428,6 +428,248 @@ final class CohereEngineTests: XCTestCase {
         let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         return String(decoding: data, as: UTF8.self)
+    }
+
+    // MARK: - Weights integrity
+
+    func testSafetensorsStructureCheckRejectsTruncatedAndPaddedFiles() throws {
+        let dir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let good = validSafetensors(payload: 64)
+
+        let file = dir.appendingPathComponent("w.safetensors")
+        try good.write(to: file)
+        XCTAssertTrue(CohereRuntime.safetensorsIsComplete(file))
+
+        try good.prefix(good.count - 1).write(to: file)
+        XCTAssertFalse(CohereRuntime.safetensorsIsComplete(file), "one byte short")
+
+        try (good + Data([0])).write(to: file)
+        XCTAssertFalse(CohereRuntime.safetensorsIsComplete(file), "trailing bytes")
+
+        try Data(count: 1024).write(to: file)
+        XCTAssertFalse(CohereRuntime.safetensorsIsComplete(file), "zeros are not a header")
+
+        try Data(good.prefix(6)).write(to: file)
+        XCTAssertFalse(CohereRuntime.safetensorsIsComplete(file), "shorter than the length prefix")
+    }
+
+    func testJSONObjectCompletenessCheckCatchesTruncation() throws {
+        let dir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("tokenizer.json")
+        try #"{"a": [1, 2, 3]}"#.appending("\n").write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertTrue(CohereRuntime.jsonObjectIsComplete(file))
+        try #"{"a": [1, 2"#.write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertFalse(CohereRuntime.jsonObjectIsComplete(file))
+    }
+
+    func testTruncatedWeightsDoNotCountAsReady() throws {
+        let hub = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: hub) }
+        let repo = "mlx-community/cohere-transcribe-2.0-nano-8bit"
+        let snapshot = try writeSnapshot(in: hub, repo: repo, revision: String(repeating: "d", count: 40), files: [
+            "config.json": #"{"model_type": "cohere_asr_v2"}"#,
+            "tokenizer.json": "{}",
+        ])
+        let weights = snapshot.appendingPathComponent("model.safetensors")
+        try validSafetensors(payload: 256).prefix(100).write(to: weights)
+        XCTAssertFalse(CohereRuntime.snapshotInfo(repo: repo, hub: hub).complete)
+        XCTAssertEqual(CohereRuntime.weightsHealth(repo: repo, hub: hub), .damaged)
+    }
+
+    func testWeightsHealthClassifiesAbsentIncompleteHealthyAndChecksumFailures() throws {
+        let hub = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: hub) }
+        let repo = "mlx-community/cohere-transcribe-2.0-nano-8bit"
+        XCTAssertEqual(CohereRuntime.weightsHealth(repo: repo, hub: hub), .absent)
+
+        let snapshot = try writeSnapshot(in: hub, repo: repo, revision: String(repeating: "e", count: 40), files: [
+            "config.json": #"{"model_type": "cohere_asr_v2"}"#,
+            "tokenizer.json": "{}",
+        ])
+        XCTAssertEqual(CohereRuntime.weightsHealth(repo: repo, hub: hub), .incomplete, "weights not downloaded yet")
+
+        let weights = snapshot.appendingPathComponent("model.safetensors")
+        let content = validSafetensors(payload: 128)
+        try content.write(to: weights)
+        XCTAssertEqual(CohereRuntime.weightsHealth(repo: repo, hub: hub), .healthy, "plain file, no blob name to check")
+
+        // A Hugging Face LFS blob is named after its SHA-256; same size, wrong bytes must fail.
+        let repoDir = hub.appendingPathComponent(CohereRuntime.hubFolderName(forRepo: repo), isDirectory: true)
+        let blobs = repoDir.appendingPathComponent("blobs", isDirectory: true)
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        let honestName = try {
+            let tmp = blobs.appendingPathComponent("tmp")
+            try content.write(to: tmp)
+            let name = try CohereRuntime.sha256Hex(of: tmp)
+            try FileManager.default.removeItem(at: tmp)
+            return name
+        }()
+        let blob = blobs.appendingPathComponent(honestName)
+        try content.write(to: blob)
+        try FileManager.default.removeItem(at: weights)
+        try FileManager.default.createSymbolicLink(at: weights, withDestinationURL: blob)
+        XCTAssertEqual(CohereRuntime.weightsHealth(repo: repo, hub: hub), .healthy)
+
+        var flipped = content
+        flipped[flipped.count - 1] ^= 0xFF  // same length, structurally valid, different bytes
+        try flipped.write(to: blob)
+        XCTAssertEqual(CohereRuntime.weightsHealth(repo: repo, hub: hub), .damaged)
+    }
+
+    // MARK: - Runtime layout and atomic upgrade
+
+    func testInstalledRuntimesPreferThePinnedVersionAndIgnoreUnfinishedBuilds() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertTrue(CohereRuntime.installedRuntimes(in: root, preferring: "v2").isEmpty)
+
+        let old = try makeRuntime(in: root, folder: "v1-aaaa", marker: "v1")
+        XCTAssertEqual(CohereRuntime.installedRuntimes(in: root, preferring: "v2").map(\.directory.lastPathComponent), ["v1-aaaa"],
+                       "an older runtime stays usable while no newer one exists")
+
+        // A build that was interrupted before it wrote its marker is not a runtime.
+        _ = try makeRuntime(in: root, folder: "v2-bbbb", marker: nil)
+        XCTAssertEqual(CohereRuntime.installedRuntimes(in: root, preferring: "v2").count, 1)
+
+        let current = try makeRuntime(in: root, folder: "v2-cccc", marker: "v2")
+        let list = CohereRuntime.installedRuntimes(in: root, preferring: "v2")
+        XCTAssertEqual(list.map(\.directory.lastPathComponent), ["v2-cccc", "v1-aaaa"])
+        XCTAssertEqual(list.first?.version, "v2")
+
+        CohereRuntime.removeUnfinishedBuilds(in: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("runtime/v2-bbbb").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.directory.path))
+
+        CohereRuntime.sweepSuperseded(keeping: current, in: root)
+        XCTAssertEqual(CohereRuntime.installedRuntimes(in: root, preferring: "v2").map(\.directory.lastPathComponent), ["v2-cccc"])
+    }
+
+    func testLegacyLayoutIsStillRecognisedAndSweptOnceSuperseded() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        try fm.createDirectory(at: root.appendingPathComponent("venv/bin"), withIntermediateDirectories: true)
+        let python = root.appendingPathComponent("venv/bin/python3")
+        try "#!/bin/sh\n".write(to: python, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
+        try fm.createDirectory(at: root.appendingPathComponent("python"), withIntermediateDirectories: true)
+        try "v1".write(to: root.appendingPathComponent(".installed-v1"), atomically: true, encoding: .utf8)
+        try fm.createDirectory(at: root.appendingPathComponent("hub/models--x"), withIntermediateDirectories: true)
+
+        let legacy = try XCTUnwrap(CohereRuntime.installedRuntimes(in: root, preferring: "v2").first)
+        XCTAssertEqual(legacy.version, "v1")
+        XCTAssertEqual(legacy.venvPython.standardizedFileURL, python.standardizedFileURL)
+
+        let current = try makeRuntime(in: root, folder: "v2-dddd", marker: "v2")
+        CohereRuntime.sweepSuperseded(keeping: current, in: root)
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("venv").path))
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("python").path))
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent(".installed-v1").path))
+        XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("hub/models--x").path),
+                      "downloaded models are never part of a runtime sweep")
+    }
+
+    func testRuntimeHealthMarksBrokenRuntimesAndForgetsThemWhenRebuilt() {
+        let health = CohereRuntime.RuntimeHealth()
+        XCTAssertTrue(health.brokenPaths.isEmpty)
+        health.markBroken("/a")
+        XCTAssertEqual(health.brokenPaths, ["/a"])
+        health.markVerified("/a")
+        XCTAssertTrue(health.brokenPaths.isEmpty)
+        XCTAssertTrue(health.isVerified("/a"))
+    }
+
+    func testRuntimesAreNotRetiredWhileAnInstallOrDownloadUsesOne() throws {
+        let health = CohereRuntime.RuntimeHealth()
+        var ran = false
+        health.beginUse()
+        XCTAssertNil(health.runIfQuiet { ran = true })
+        XCTAssertFalse(ran, "work must not run while something is using a runtime")
+        health.endUse()
+        XCTAssertNotNil(health.runIfQuiet { ran = true })
+        XCTAssertTrue(ran)
+        health.endUse()  // unbalanced end never goes negative
+        XCTAssertFalse(health.isBusy)
+    }
+
+    func testSweepMovesVictimsAsideAndKeepsTheActiveRuntime() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try makeRuntime(in: root, folder: "v1-aaaa", marker: "v1")
+        _ = try makeRuntime(in: root, folder: "v2-building", marker: nil)  // unfinished build of someone else
+        let keep = try makeRuntime(in: root, folder: "v2-cccc", marker: "v2")
+        CohereRuntime.sweepSuperseded(keeping: keep, in: root)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("runtime").path)
+        XCTAssertEqual(remaining, ["v2-cccc"])
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(".trash-") }
+        XCTAssertTrue(leftovers.isEmpty, "the trash folder is removed after the sweep")
+    }
+
+    func testInstallModesSkipWorkOnlyWhenNothingNeedsDoing() {
+        // In the test host nothing is installed, so every mode has work to do.
+        XCTAssertTrue(CohereRuntime.needsInstall(.ifMissing))
+        XCTAssertTrue(CohereRuntime.needsInstall(.ifStale))
+        XCTAssertTrue(CohereRuntime.needsInstall(.force))
+        XCTAssertEqual(CohereRuntime.engineStatus, .notInstalled)
+    }
+
+    // MARK: - Deleting the active model
+
+    @MainActor
+    func testDeletingTheActiveModelSwitchesToAnotherDownloadedOne() throws {
+        let suite = "murmur.cohere.delete.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(LocalModel.cohereTranscribe2Nano.rawValue, forKey: "voice.settings.selectedLocalModel")
+        let store = SettingsStore(defaults: defaults, apiKeyLookup: { _ in nil })
+        XCTAssertEqual(store.selectedLocalModel, .cohereTranscribe2Nano)
+
+        // Nothing else downloaded: no switch, and the dialog must say so.
+        XCTAssertNil(store.replacementIfDeleting(.cohereTranscribe2Nano, lookup: { _ in nil }))
+        XCTAssertNil(store.switchAwayFromDeleted(.cohereTranscribe2Nano, lookup: { _ in nil }))
+        XCTAssertEqual(store.selectedLocalModel, .cohereTranscribe2Nano)
+
+        // Deleting a model that is not the active one never changes the selection.
+        XCTAssertNil(store.switchAwayFromDeleted(.cohereTranscribe2, lookup: { _ in .appleSpeech }))
+        XCTAssertEqual(store.selectedLocalModel, .cohereTranscribe2Nano)
+
+        // The lookup receives the deleted model so it can be skipped.
+        var asked: LocalModel?
+        XCTAssertEqual(store.replacementIfDeleting(.cohereTranscribe2Nano, lookup: { asked = $0; return .whisperLargeV3Turbo }), .whisperLargeV3Turbo)
+        XCTAssertEqual(asked, .cohereTranscribe2Nano)
+
+        XCTAssertEqual(store.switchAwayFromDeleted(.cohereTranscribe2Nano, lookup: { _ in .whisperLargeV3Turbo }), .whisperLargeV3Turbo)
+        XCTAssertEqual(store.selectedLocalModel, .whisperLargeV3Turbo)
+        XCTAssertEqual(defaults.string(forKey: "voice.settings.selectedLocalModel"), LocalModel.whisperLargeV3Turbo.rawValue)
+    }
+
+    // MARK: - Fixtures
+
+    /// A minimal, structurally valid `.safetensors` file with one tensor.
+    private func validSafetensors(payload: Int) -> Data {
+        let header = #"{"w":{"dtype":"U8","shape":[\#(payload)],"data_offsets":[0,\#(payload)]}}"#
+        let headerData = Data(header.utf8)
+        var length = UInt64(headerData.count).littleEndian
+        var data = Data(bytes: &length, count: 8)
+        data.append(headerData)
+        data.append(Data(repeating: 7, count: payload))
+        return data
+    }
+
+    @discardableResult
+    private func makeRuntime(in root: URL, folder: String, marker: String?) throws -> CohereRuntime.InstalledRuntime {
+        let fm = FileManager.default
+        let directory = root.appendingPathComponent("runtime/\(folder)", isDirectory: true)
+        let runtime = CohereRuntime.InstalledRuntime(directory: directory, version: marker ?? "")
+        try fm.createDirectory(at: runtime.venvDirectory.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        try "#!/bin/sh\n".write(to: runtime.venvPython, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runtime.venvPython.path)
+        if let marker {
+            try marker.write(to: runtime.markerFile, atomically: true, encoding: .utf8)
+        }
+        return runtime
     }
 
     private func makeTemporaryDirectory() throws -> URL {
