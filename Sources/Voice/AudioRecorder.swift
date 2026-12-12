@@ -313,10 +313,19 @@ final class AudioRecorder {
                     // again: the tap feeds nothing, so end the hold now.
                     vlog("audio engine configuration change MID-HOLD after retry — input lost again, ending capture")
                     let keptAudio = pcmBuffersLock.withLock { micCaptureBeganThisHold && !pcmBuffers.isEmpty }
+                    let heldToken = activeHeldCaretToken ?? pendingHeldCaretToken
+                    let heldDuration = startTime.map { Date().timeIntervalSince($0) } ?? 0
                     terminateFailedMicCapture()
-                    // With audio kept, the take is already on its way to
-                    // History; an error pill would mislabel it as no audio.
-                    if !keptAudio { asrSelector.onFailure?(.micDeliveredNoAudio) }
+                    if keptAudio {
+                        // The take is already on its way to History; an error
+                        // pill would mislabel it as no audio. Move the HUD off
+                        // Listening and bound the wait like a normal release.
+                        hud.claimHold(heldToken)
+                        hud.setProcessing()
+                        armProcessingWatchdog(sessionToken: heldToken, audioDuration: heldDuration)
+                    } else {
+                        asrSelector.onFailure?(.micDeliveredNoAudio)
+                    }
                     return
                 }
             }
