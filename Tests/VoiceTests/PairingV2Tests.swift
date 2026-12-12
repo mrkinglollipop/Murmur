@@ -101,7 +101,7 @@ final class PairingV2KeysTests: XCTestCase {
         clientMessage: Data(repeating: 1, count: 32), serverMessage: Data(repeating: 2, count: 32))
 
     func testConfirmationsDependOnEveryField() {
-        let secret = SymmetricKey(size: .bits512)
+        let secret = SymmetricKey(size: SymmetricKeySize(bitCount: 512))
         let keys = PairingV2.Keys(secret: secret, transcript: transcript)
         XCTAssertNotEqual(keys.serverConfirm, keys.clientConfirm)
         XCTAssertEqual(keys.serverConfirm, PairingV2.Keys(secret: secret, transcript: transcript).serverConfirm)
@@ -121,7 +121,7 @@ final class PairingV2KeysTests: XCTestCase {
         var shifted = transcript
         shifted.deviceID = "DL"; shifted.deviceName = "aptop"
         XCTAssertNotEqual(shifted.encoded, transcript.encoded)
-        XCTAssertNotEqual(keyBytes(PairingV2.Keys(secret: SymmetricKey(size: .bits512), transcript: transcript).pairingKey),
+        XCTAssertNotEqual(keyBytes(PairingV2.Keys(secret: SymmetricKey(size: SymmetricKeySize(bitCount: 512)), transcript: transcript).pairingKey),
                           keyBytes(keys.pairingKey))
     }
 
@@ -290,8 +290,8 @@ final class MacShareServerPairingV2Tests: XCTestCase {
         XCTAssertEqual(stored.symmetricKey.map(keyBytes), keyBytes(token.key))
         XCTAssertEqual(stored.name.count, 60)
         XCTAssertNil(server.pairing, "a window pairs one Mac")
-        XCTAssertEqual(PairingHarness.split(await server.respond(to: PairingHarness.finishRequest(
-            deviceID: deviceID, confirm: "x"))).status, 410)
+        let again = await server.respond(to: PairingHarness.finishRequest(deviceID: deviceID, confirm: "x"))
+        XCTAssertEqual(PairingHarness.split(again).status, 410)
     }
 
     func testWrongCodeNeverPairsAndUsesUpAttempts() async throws {
@@ -333,8 +333,9 @@ final class MacShareServerPairingV2Tests: XCTestCase {
             deviceID: deviceID, confirm: Data(count: 32).base64EncodedString())))
         XCTAssertEqual(refused.status, 403)
         // The pending attempt is gone: retrying the same proof doesn't get another check.
-        XCTAssertEqual(PairingHarness.split(await server.respond(to: PairingHarness.finishRequest(
-            deviceID: deviceID, confirm: Data(count: 32).base64EncodedString()))).status, 410)
+        let retried = await server.respond(to: PairingHarness.finishRequest(
+            deviceID: deviceID, confirm: Data(count: 32).base64EncodedString()))
+        XCTAssertEqual(PairingHarness.split(retried).status, 410)
         XCTAssertTrue(server.devices.isEmpty)
         XCTAssertNotNil(server.pairing, "attempts are left, so the window stays open")
     }
