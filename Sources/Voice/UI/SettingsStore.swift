@@ -1215,22 +1215,24 @@ final class SettingsStore: ObservableObject {
         guard keychain.setKey(value, for: provider.keychainAccount) else { return false }
         // A fresh key earns a fresh try: forget any refusal recorded for the old one.
         providerHealth.keySaved(for: provider)
+        // Refresh presence first: applyCloudSettings rebuilds the menu's engine
+        // line, which reads this cache.
+        refreshKeyPresence()
         applyCloudSettings()
         if provider == .xai {
             applyCleanupSettings()
         }
-        refreshKeyPresence()
         return true
     }
 
     /// Removes the stored API key for `provider`.
     func removeAPIKey(for provider: CloudProvider) {
         keychain.deleteKey(for: provider.keychainAccount)
+        refreshKeyPresence()
         applyCloudSettings()
         if provider == .xai {
             applyCleanupSettings()
         }
-        refreshKeyPresence()
     }
 
     // MARK: - Provider health (plan 034)

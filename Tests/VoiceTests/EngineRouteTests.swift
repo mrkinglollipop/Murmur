@@ -119,4 +119,26 @@ final class EngineRouteTests: XCTestCase {
         XCTAssertEqual(V.skipKind(selected: .server, cloudKeyPresent: true, serverEnabled: false), .local)
         XCTAssertEqual(V.skipCaption(.local), "uses On this Mac")
     }
+
+    /// The menu's engine line is rebuilt from `onCloudSettingsApplied`, so the
+    /// key-presence cache must already be current when that callback runs.
+    @MainActor
+    func testKeyPresenceIsCurrentWhenCloudSettingsApply() throws {
+        let suite = "murmur.engine-route.key-order.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keychain = KeychainStore(service: "com.matt.voice-dictation.apikeys.TESTS.\(UUID().uuidString)")
+        defer { keychain.deleteKey(for: CloudProvider.xai.keychainAccount) }
+        let store = SettingsStore(defaults: defaults, keychain: keychain, apiKeyLookup: { keychain.key(for: $0) })
+        let selector = ASREngineSelector()   // held here: the store keeps it weakly
+        store.asrEngineSelector = selector
+        defer { withExtendedLifetime(selector) {} }
+
+        var seen: [Bool] = []
+        store.onCloudSettingsApplied = { seen.append(store.hasAPIKey(for: .xai)) }
+        XCTAssertTrue(store.saveAPIKey("test-key", for: .xai))
+        XCTAssertEqual(seen.last, true)
+        store.removeAPIKey(for: .xai)
+        XCTAssertEqual(seen.last, false)
+    }
 }
