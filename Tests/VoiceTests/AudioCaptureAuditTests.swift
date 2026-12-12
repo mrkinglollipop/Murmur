@@ -115,4 +115,10 @@ final class AudioCaptureAuditTests: XCTestCase {
         XCTAssertFalse(AudioRecorder.shouldEndCaptureOnRepeatedInputLoss(
             stillWanted: false, tapInstalled: true, alreadyRetried: true, startInFlight: false))
     }
+
+    func testBoundInputLostOnlyWhenUnhealthyOrEngineStopped() {
+        XCTAssertFalse(AudioRecorder.isBoundInputLost(boundIsHealthy: true, engineRunning: true))
+        XCTAssertTrue(AudioRecorder.isBoundInputLost(boundIsHealthy: false, engineRunning: true))
+        XCTAssertTrue(AudioRecorder.isBoundInputLost(boundIsHealthy: true, engineRunning: false))
+    }
 }

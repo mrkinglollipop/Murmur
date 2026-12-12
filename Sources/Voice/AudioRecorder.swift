@@ -303,23 +303,20 @@ final class AudioRecorder {
                 alreadyRetried: watchdogRetriedThisTake,
                 startInFlight: engineStartInFlight
             ) {
+                // Judge by the bound device's actual health, not by a reroute
+                // mismatch: a successful fallback after the retry still differs
+                // from the HAL default, and `engine.start()` itself posts this
+                // notification.
                 let route = micInputRoute()
-                let action = MicHealth.inputRerouteAction(
-                    lastBound: lastBoundInputDeviceID,
-                    currentDefault: route.defaultID,
-                    boundUID: route.boundUID,
-                    preferredUID: preferredInputDeviceUIDProvider?(),
-                    boundIsHealthy: route.boundIsHealthy,
-                    engineRunning: micEngineIsRunning
-                )
-                if case .rebuild = action {
+                if Self.isBoundInputLost(boundIsHealthy: route.boundIsHealthy, engineRunning: micEngineIsRunning) {
                     // The one retry this hold is spent and the input is gone
-                    // again: the tap feeds nothing, so end the hold now
-                    // (keeping its captured audio) instead of showing
-                    // Listening on a dead recorder.
+                    // again: the tap feeds nothing, so end the hold now.
                     vlog("audio engine configuration change MID-HOLD after retry — input lost again, ending capture")
+                    let keptAudio = pcmBuffersLock.withLock { micCaptureBeganThisHold && !pcmBuffers.isEmpty }
                     terminateFailedMicCapture()
-                    asrSelector.onFailure?(.micDeliveredNoAudio)
+                    // With audio kept, the take is already on its way to
+                    // History; an error pill would mislabel it as no audio.
+                    if !keptAudio { asrSelector.onFailure?(.micDeliveredNoAudio) }
                     return
                 }
             }
@@ -934,6 +931,11 @@ final class AudioRecorder {
     /// budget with the zero-buffer watchdog so the two recovery paths cannot
     /// ping-pong). `isSetUp` stays true after tap install so teardown can
     /// still remove the tap; in-flight start is a separate guard.
+    /// The bound input is unusable: unhealthy device, or the engine stopped.
+    static func isBoundInputLost(boundIsHealthy: Bool, engineRunning: Bool) -> Bool {
+        !boundIsHealthy || !engineRunning
+    }
+
     /// Mid-hold config change after the hold's single retry was already spent.
     static func shouldEndCaptureOnRepeatedInputLoss(
         stillWanted: Bool,
