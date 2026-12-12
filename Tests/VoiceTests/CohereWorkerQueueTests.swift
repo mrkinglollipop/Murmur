@@ -56,7 +56,7 @@ final class CohereWorkerQueueTests: XCTestCase {
         let next = try audio("next-1")
 
         let stuck = Task { try await worker.transcribe(repo: "a", audioURL: hang, language: "en", mode: "clean") }
-        try await waitFor(worker) { $0.running }
+        try await waitFor(worker) { $0.decoding }
         let behind = Task { try await worker.transcribe(repo: "a", audioURL: next, language: "en", mode: "clean") }
         try await waitFor(worker) { $0.queued == 1 }
 
@@ -99,7 +99,9 @@ final class CohereWorkerQueueTests: XCTestCase {
         let next = try audio("next-2")
 
         let running = Task { try await worker.transcribe(repo: "a", audioURL: hang, language: "en", mode: "clean") }
-        try await waitFor(worker) { $0.running }
+        // A cancel during the model load lets the load finish; this test is
+        // about cancelling the decode itself.
+        try await waitFor(worker) { $0.decoding }
         let behind = Task { try await worker.transcribe(repo: "a", audioURL: next, language: "en", mode: "clean") }
         try await waitFor(worker) { $0.queued == 1 }
         running.cancel()
@@ -194,7 +196,7 @@ final class CohereWorkerQueueTests: XCTestCase {
         let worker = makeWorker()
         let hang = try audio("hang-7")
         let running = Task { try await worker.transcribe(repo: "a", audioURL: hang, language: "en", mode: "clean") }
-        try await waitFor(worker) { $0.running && $0.pid != nil }
+        try await waitFor(worker) { $0.decoding && $0.pid != nil }
         let state = await worker.test_state()
         let pid = try XCTUnwrap(state.pid)
 
@@ -252,7 +254,7 @@ final class CohereWorkerQueueTests: XCTestCase {
     private func waitFor(
         _ worker: CohereWorker,
         timeout: TimeInterval = 10,
-        _ condition: @escaping ((running: Bool, queued: Int, pid: Int32?)) -> Bool
+        _ condition: @escaping ((running: Bool, decoding: Bool, queued: Int, pid: Int32?)) -> Bool
     ) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {

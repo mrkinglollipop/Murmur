@@ -1625,9 +1625,10 @@ actor CohereWorker {
 
     // MARK: Test hooks
 
-    /// Whether a request is running, and how many wait behind it.
-    func test_state() -> (running: Bool, queued: Int, pid: Int32?) {
-        (active != nil, queue.count, process?.processIdentifier)
+    /// Whether a request is running (and whether it has reached its decode),
+    /// and how many wait behind it.
+    func test_state() -> (running: Bool, decoding: Bool, queued: Int, pid: Int32?) {
+        (active != nil, active?.stage == .decoding, queue.count, process?.processIdentifier)
     }
 }
 
