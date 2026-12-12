@@ -623,11 +623,11 @@ final class StuckProcessingHUDTests: XCTestCase {
         ), .keep, "A repeated stop must not arm a timer for a non-processing HUD")
     }
 
-    func testStartedRecordingCancelsPreviousProcessingWatchdog() {
+    func testStartedRecordingKeepsPreviousTakesProcessingWatchdog() {
         for hudIsProcessing in [true, false] {
             XCTAssertEqual(AudioRecorder.processingWatchdogAction(
                 for: .recordingStarted, hudIsProcessing: hudIsProcessing
-            ), .cancel, "A confirmed recording start supersedes the previous hold's timer")
+            ), .keep, "A new hold must not remove the earlier take's late-insertion deadline")
         }
     }
 
@@ -875,6 +875,21 @@ final class HoldOwnershipRegressionTests: XCTestCase {
             hud: RecordingHUD(presentsWindows: false),
             observeInputDevices: false
         )
+    }
+
+    @MainActor
+    func testEarlierTakeKeepsItsDeadlineWhenNewerHoldArms() {
+        let recorder = recorder()
+        let pipeline = recorder.asrSelector.pipeline
+        let old = pipeline.test_holdSnapshot(.unknown)
+        let next = pipeline.test_holdSnapshot(.unknown)
+        let oldDeadline = recorder.test_armProcessingDeadline(token: old)
+        let nextDeadline = recorder.test_armProcessingDeadline(token: next)
+        oldDeadline()
+        XCTAssertTrue(pipeline.test_abandonedHoldTokens.contains(old))
+        XCTAssertFalse(pipeline.test_abandonedHoldTokens.contains(next))
+        nextDeadline()
+        XCTAssertTrue(pipeline.test_abandonedHoldTokens.contains(next))
     }
 
     @MainActor

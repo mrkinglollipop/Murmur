@@ -87,4 +87,38 @@ final class AudioCaptureAuditTests: XCTestCase {
         XCTAssertFalse(EnrollmentCapture.shouldAttemptTap(sampleRate: 0, channelCount: 0))
         XCTAssertTrue(EnrollmentCapture.shouldAttemptTap(sampleRate: 48_000, channelCount: 1))
     }
+
+    func testEnrollmentRefusesExcludedOrUnknownInputWhenExclusionsExist() {
+        XCTAssertTrue(EnrollmentCapture.mayCapture(defaultInputUID: nil, excluded: []))
+        XCTAssertTrue(EnrollmentCapture.mayCapture(defaultInputUID: "a", excluded: ["b"]))
+        XCTAssertFalse(EnrollmentCapture.mayCapture(defaultInputUID: "b", excluded: ["b"]))
+        XCTAssertFalse(EnrollmentCapture.mayCapture(defaultInputUID: nil, excluded: ["b"]))
+        XCTAssertFalse(EnrollmentCapture.mayCapture(defaultInputUID: "", excluded: ["b"]))
+    }
+
+    func testQueuedStopSettlesAtRePressOnlyWhileStillQueued() {
+        XCTAssertTrue(AudioRecorder.shouldSettleQueuedStopAtStart(queued: 3, current: 3))
+        XCTAssertFalse(AudioRecorder.shouldSettleQueuedStopAtStart(queued: nil, current: 3))
+        XCTAssertFalse(AudioRecorder.shouldSettleQueuedStopAtStart(queued: 2, current: 3))
+        XCTAssertTrue(AudioRecorder.shouldRunQueuedStop(queued: 3, captured: 3))
+        XCTAssertFalse(AudioRecorder.shouldRunQueuedStop(queued: nil, captured: 3), "already run inline")
+        XCTAssertFalse(AudioRecorder.shouldRunQueuedStop(queued: 4, captured: 3), "superseded")
+    }
+
+    func testRepeatedInputLossEndsCaptureOnlyAfterTheRetryIsSpent() {
+        XCTAssertTrue(AudioRecorder.shouldEndCaptureOnRepeatedInputLoss(
+            stillWanted: true, tapInstalled: true, alreadyRetried: true, startInFlight: false))
+        XCTAssertFalse(AudioRecorder.shouldEndCaptureOnRepeatedInputLoss(
+            stillWanted: true, tapInstalled: true, alreadyRetried: false, startInFlight: false))
+        XCTAssertFalse(AudioRecorder.shouldEndCaptureOnRepeatedInputLoss(
+            stillWanted: true, tapInstalled: true, alreadyRetried: true, startInFlight: true))
+        XCTAssertFalse(AudioRecorder.shouldEndCaptureOnRepeatedInputLoss(
+            stillWanted: false, tapInstalled: true, alreadyRetried: true, startInFlight: false))
+    }
+
+    func testBoundInputLostOnlyWhenUnhealthyOrEngineStopped() {
+        XCTAssertFalse(AudioRecorder.isBoundInputLost(boundIsHealthy: true, engineRunning: true))
+        XCTAssertTrue(AudioRecorder.isBoundInputLost(boundIsHealthy: false, engineRunning: true))
+        XCTAssertTrue(AudioRecorder.isBoundInputLost(boundIsHealthy: true, engineRunning: false))
+    }
 }

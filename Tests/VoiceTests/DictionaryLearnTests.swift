@@ -303,4 +303,115 @@ final class DictionaryLearnTests: XCTestCase {
             XCTAssertTrue(PhoneticMatcher.isProtectedHeardToken(word), word)
         }
     }
+
+    // MARK: - Single-pass replacement, selective approval, numeric phonetic guard
+
+    func testCorrectIsSinglePassAndDoesNotRewriteSubstitutedOutput() {
+        let store = makeStore()
+        store.add(term: "Beta", variants: ["Alpha"])
+        store.add(term: "Gamma", variants: ["Beta"])
+
+        let single = store.correct("Alpha")
+        XCTAssertEqual(single.text, "Beta")
+        XCTAssertEqual(single.records.count, 1)
+        XCTAssertEqual(single.records.first?.heard, "Alpha")
+        XCTAssertEqual(single.records.first?.replaced, "Beta")
+
+        let both = store.correct("Alpha and Beta")
+        XCTAssertEqual(both.text, "Beta and Gamma")
+    }
+
+    func testCorrectHandlesSwapCycleInSinglePass() {
+        let store = makeStore()
+        store.add(term: "Beta", variants: ["Alpha"])
+        store.add(term: "Alpha", variants: ["Beta"])
+
+        XCTAssertEqual(store.correct("Alpha Beta").text, "Beta Alpha")
+    }
+
+    func testCorrectPrefersLongestOverlappingMatchAtSameStart() {
+        let store = makeStore()
+        store.add(term: "Short", variants: ["foo"])
+        store.add(term: "Long", variants: ["foo bar"])
+
+        XCTAssertEqual(store.correct("foo bar").text, "Long")
+    }
+
+    func testCorrectDoesNotPhoneticRewriteLiteralReplacementOutput() {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dict-single-pass-phonetic-\(UUID().uuidString).json")
+        let store = DictionaryStore(
+            fileURL: url,
+            blocklistFileURL: url.appendingPathExtension("blocklist"),
+            lexicon: RealWordLexicon { _ in false }
+        )
+        store.add(term: "Kipu Bar", variants: ["foob"])
+        store.add(term: "Khipu", variants: [])
+
+        XCTAssertEqual(store.correct("foob and Kipu").text, "Kipu Bar and Khipu")
+    }
+
+    func testApprovingOneSuggestionLeavesOtherAutoLearnedVariantsPending() throws {
+        let store = makeStore()
+        let first = store.learn(from: "banana", to: "Schwartz", userInitiated: true)
+        let second = store.learn(from: "orange", to: "Schwartz", userInitiated: true)
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(second.count, 1)
+        XCTAssertEqual(store.entries.count, 1)
+        XCTAssertEqual(store.entries.first?.isAutoLearned, true)
+
+        // Approving only "banana" must not approve "orange".
+        store.approveLearnedBatch(LearnBatch(corrections: first))
+        let afterFirst = try XCTUnwrap(store.entries.first)
+        XCTAssertFalse(afterFirst.isAutoLearned)
+        XCTAssertEqual(afterFirst.variants, ["banana"])
+        XCTAssertEqual(afterFirst.pendingVariants, ["orange"])
+        XCTAssertTrue(afterFirst.hasPendingSuggestion)
+        XCTAssertEqual(store.correct("banana orange").text, "Schwartz orange")
+
+        // The remaining suggestion can still be approved independently.
+        store.approveLearnedBatch(LearnBatch(corrections: second))
+        let afterSecond = try XCTUnwrap(store.entries.first)
+        XCTAssertEqual(afterSecond.variants, ["banana", "orange"])
+        XCTAssertTrue(afterSecond.pendingVariants.isEmpty)
+        XCTAssertFalse(afterSecond.hasPendingSuggestion)
+        XCTAssertEqual(store.correct("banana orange").text, "Schwartz Schwartz")
+    }
+
+    func testRejectingUnapprovedSiblingAfterApprovingOneSuggestionKeepsApprovedVariant() throws {
+        let store = makeStore()
+        let first = store.learn(from: "banana", to: "Schwartz", userInitiated: true)
+        let second = store.learn(from: "orange", to: "Schwartz", userInitiated: true)
+
+        store.approveLearnedBatch(LearnBatch(corrections: first))
+        store.rejectLearnedBatch(LearnBatch(corrections: second))
+
+        let entry = try XCTUnwrap(store.entries.first)
+        XCTAssertEqual(entry.variants, ["banana"])
+        XCTAssertTrue(entry.pendingVariants.isEmpty)
+        XCTAssertTrue(store.isBlocklisted(heard: "orange", replaced: "Schwartz"))
+        XCTAssertFalse(store.isBlocklisted(heard: "banana", replaced: "Schwartz"))
+    }
+
+    func testPhoneticCorrectionSkipsTokensContainingDigits() {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dict-numeric-phonetic-\(UUID().uuidString).json")
+        let store = DictionaryStore(
+            fileURL: url,
+            blocklistFileURL: url.appendingPathExtension("blocklist"),
+            lexicon: RealWordLexicon { _ in false }
+        )
+        store.add(term: "IPv4", variants: [])
+        store.add(term: "HTTP2", variants: [])
+        store.add(term: "Khipu", variants: [])
+
+        let result = store.correct("Switch from IPv6 to HTTP3 and Kipu")
+        XCTAssertEqual(result.text, "Switch from IPv6 to HTTP3 and Khipu")
+        XCTAssertEqual(result.records.map(\.heard), ["Kipu"])
+        XCTAssertEqual(result.records.map(\.replaced), ["Khipu"])
+
+        // Explicit literal variants containing digits still work.
+        store.add(term: "IPv6", variants: ["ipv6-old"])
+        XCTAssertEqual(store.correct("use ipv6-old").text, "use IPv6")
+    }
 }

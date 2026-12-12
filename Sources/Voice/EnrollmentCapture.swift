@@ -6,6 +6,10 @@ import Foundation
 final class EnrollmentCapture {
 
     private let engine = AVAudioEngine()
+    /// Never use set (CoreAudio UIDs). Enrollment records from the system
+    /// default input, so it must refuse when that device is excluded.
+    private let excludedInputDeviceUIDsProvider: () -> Set<String>
+    private let defaultInputUIDProvider: () -> String?
     private var isCapturing = false
     private var accumulatedSamples: [Float] = []
     private var smoothedLevel: Float = 0
@@ -18,6 +22,14 @@ final class EnrollmentCapture {
         channels: 1,
         interleaved: false
     )!
+
+    init(
+        excludedInputDeviceUIDsProvider: @escaping () -> Set<String> = { [] },
+        defaultInputUIDProvider: @escaping () -> String? = { AudioRecorder.defaultInputDeviceUID() }
+    ) {
+        self.excludedInputDeviceUIDsProvider = excludedInputDeviceUIDsProvider
+        self.defaultInputUIDProvider = defaultInputUIDProvider
+    }
 
     private static let windowSampleCount = 16_000
     private static let minimumPartialWindow = 8_000
@@ -60,8 +72,25 @@ final class EnrollmentCapture {
     ) {
         resetCaptureState()
 
-        let inputNode = engine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
+        let excluded = excludedInputDeviceUIDsProvider()
+        guard Self.mayCapture(defaultInputUID: defaultInputUIDProvider(), excluded: excluded) else {
+            completion(false)
+            return
+        }
+
+        // `engine.inputNode` and its format query can raise an NSException on a
+        // device that is mid-transition; keep both inside the catcher.
+        var node: AVAudioInputNode?
+        var nodeFormat: AVAudioFormat?
+        let nodeResult = ObjCExceptionCatcher.run {
+            let candidate = self.engine.inputNode
+            node = candidate
+            nodeFormat = candidate.outputFormat(forBus: 0)
+        }
+        guard case .success = nodeResult, let inputNode = node, let format = nodeFormat else {
+            completion(false)
+            return
+        }
 
         // A ghost / mid-transition default input reports 0 Hz or 0 ch; the tap
         // install (and start) on it raises an NSException that aborts the app.
@@ -124,6 +153,14 @@ final class EnrollmentCapture {
         }
     }
 
+    /// Enrollment may record only when the default input is known and is not in
+    /// Never use. With any exclusion set, an unknown UID fails closed.
+    static func mayCapture(defaultInputUID: String?, excluded: Set<String>) -> Bool {
+        guard !excluded.isEmpty else { return true }
+        guard let uid = defaultInputUID, !uid.isEmpty else { return false }
+        return !excluded.contains(uid)
+    }
+
     /// Whether the default input's format is live enough to tap.
     static func shouldAttemptTap(sampleRate: Double, channelCount: UInt32) -> Bool {
         !AudioRecorder.inputFormatLooksDead(sampleRate: sampleRate, channelCount: channelCount)
@@ -131,8 +168,10 @@ final class EnrollmentCapture {
 
     private func stopEngine() {
         guard isCapturing else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        _ = ObjCExceptionCatcher.run {
+            self.engine.inputNode.removeTap(onBus: 0)
+            self.engine.stop()
+        }
         isCapturing = false
     }
 

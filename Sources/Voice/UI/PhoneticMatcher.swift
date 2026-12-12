@@ -51,6 +51,7 @@ enum PhoneticMatcher {
         // distinctive — is never a mishearing worth "fixing".
         let heardLower = heardTrimmed.lowercased()
         guard heardLower.count >= 3 else { return false }
+        guard !heardTrimmed.contains(where: \.isNumber) else { return false }
         guard !isProtectedHeardToken(heardLower, lexicon: lexicon),
               !isContraction(candidateTrimmed) else { return false }
 
