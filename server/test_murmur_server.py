@@ -91,7 +91,7 @@ def test_stuck_decode_times_out_and_the_lock_is_held_until_it_ends(monkeypatch):
 
     first, second, third = asyncio.run(go())
     assert first.status_code == 504
-    assert second.status_code == 503 and second.headers.get("retry-after")
+    assert second.status_code == 429 and second.headers.get("retry-after")
     assert third.status_code == 200 and third.json()["text"] == "fresh"
     assert len(calls) == 1, "no second decode may start beside the stuck one"
 
@@ -134,3 +134,32 @@ def test_network_host_without_token_is_refused():
         m.require_token_for_host(token="", host="100.64.0.5")
     m.require_token_for_host(token="", host="127.0.0.1")
     m.require_token_for_host(token="t", host="100.64.0.5")
+
+
+def test_audio_files_outlive_a_timed_out_decode_and_are_removed_after(monkeypatch):
+    import os
+    release = threading.Event()
+    seen = {}
+
+    def slow(wav, lang, mode):
+        seen["wav"] = wav
+        release.wait(5)
+        seen["existed_at_end"] = os.path.exists(wav)
+        return "late"
+
+    monkeypatch.setattr(m, "_transcribe", slow)
+
+    async def go():
+        async with client() as c:
+            r = await post(c)
+            assert r.status_code == 504
+            assert os.path.exists(seen["wav"]), "request ended but the decode still needs its audio"
+            release.set()
+            for _ in range(50):
+                if not os.path.exists(seen["wav"]):
+                    break
+                await asyncio.sleep(0.02)
+
+    asyncio.run(go())
+    assert seen["existed_at_end"] is True
+    assert not os.path.exists(seen["wav"])

@@ -177,6 +177,8 @@ final class ServerProblemTests: XCTestCase {
     func testDictationMessagesArePlain() {
         XCTAssertTrue(ServerProblem.dictationMessage(status: 401).contains("pair again"))
         XCTAssertTrue(ServerProblem.dictationMessage(status: 503).contains("no Cohere model"))
+        XCTAssertTrue(ServerProblem.dictationMessage(status: 429).contains("busy"))
+        XCTAssertTrue(ServerProblem.dictationMessage(status: 504).contains("too long"))
         XCTAssertEqual(ServerProblem.notPaired("Mini").fixes, [.pairAgain])
         XCTAssertTrue(ServerProblem.unreachable("Mini").fixes.contains(.openLocalNetworkSettings))
         XCTAssertEqual(ServerDiagnosis.sentence("can't reach it"), "Can't reach it.")

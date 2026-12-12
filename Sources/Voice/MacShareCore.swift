@@ -503,6 +503,8 @@ struct ServerProblem: Equatable {
         case 410, 403: return "pairing was refused. Get a new code on the server Mac and try again"
         case 413: return "the recording was too long to send"
         case 503: return "the server Mac has no Cohere model downloaded yet"
+        case 429: return "the server Mac is busy with another dictation. Try again in a moment"
+        case 504: return "the server Mac took too long to transcribe"
         default: return "the server Mac had a problem (HTTP \(status)). Try Check connection in Settings → My Mac Server"
         }
     }

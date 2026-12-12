@@ -80,10 +80,12 @@ if [ "$BOOTSTRAPPED" != 1 ]; then
   exit 1
 fi
 # Don't claim success until the server really answers. /health needs no token
-# and doesn't load the model, so this is quick.
+# and (unless --keep-warm) doesn't load the model, so this is quick.
 case "$HOST" in 0.0.0.0|"") PROBE=127.0.0.1;; ::1) PROBE="[::1]";; *) PROBE="$HOST";; esac
+# With --keep-warm the server loads the model before it answers, so allow longer.
+WAIT=30; [ "$KEEP" = 1 ] && WAIT=240
 UP=0
-for _ in $(seq 1 30); do
+for _ in $(seq 1 "$WAIT"); do
   if curl -fsS --max-time 2 "http://$PROBE:$PORT/health" >/dev/null 2>&1; then UP=1; break; fi
   sleep 1
 done
