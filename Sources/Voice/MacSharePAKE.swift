@@ -137,8 +137,12 @@ enum PairingV2 {
 
     /// Both sides put the same, length-capped name in the transcript.
     static func deviceName(_ raw: String?) -> String {
+        // Trim again after the cut so the result is stable when applied
+        // twice: the client sends deviceName(...) and the server runs it
+        // again, and both must hash the same name into the transcript.
         let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return String((trimmed.isEmpty ? "Mac" : trimmed).prefix(60))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func matches(_ given: String?, _ expected: String) -> Bool {

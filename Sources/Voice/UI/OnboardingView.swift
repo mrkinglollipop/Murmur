@@ -766,20 +766,22 @@ struct OnboardingView: View {
         switch engineKind {
         case .local:
             turnOffServer()
-            settingsStore.useCloudEngine = false
-            // didSet persists, applies and starts the download if needed.
+            // Pick the model first so leaving Cloud fetches this one, not
+            // the previously stored model. didSet persists, applies and
+            // starts the download if needed.
             settingsStore.selectedLocalModel = localModel
+            settingsStore.useCloudEngine = false
         case .cloud:
             turnOffServer()
             settingsStore.selectedCloudModel = cloudModel
             settingsStore.useCloudEngine = true
         case .server:
             // ServerConnectionView already saved address, token and fallback.
-            settingsStore.useCloudEngine = false
             // The local model is the fallback when the server is unreachable.
             if SelfHostedConnection.fallbackEnabled(VoiceDefaults.shared) {
                 settingsStore.selectedLocalModel = localModel
             }
+            settingsStore.useCloudEngine = false
             settingsStore.applySelfHostedSettings()
         }
     }
@@ -794,8 +796,9 @@ struct OnboardingView: View {
 
     /// Skip saves the highlighted card when it works as is, else On this
     /// Mac, so an older Cloud choice can't survive "On this Mac" being
-    /// highlighted. Unlike Continue it never picks a model, so nothing
-    /// starts downloading.
+    /// highlighted. Unlike Continue it never picks a model; leaving an
+    /// older Cloud choice fetches the stored local model, as the next
+    /// launch would anyway.
     private func applySkipChoice() {
         switch skipKind {
         case .local:

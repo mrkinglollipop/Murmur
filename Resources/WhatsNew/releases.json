@@ -1,5 +1,17 @@
 [
   {
+    "version": "0.1.60",
+    "build": "61",
+    "title": "What's New in 0.1.60",
+    "items": [
+      "The on-device Cohere engine now checks and repairs itself. If its files are damaged or a download was cut short, Murmur fixes it instead of failing.",
+      "Whisper has been removed. Cohere Transcribe 2 is now the on-device engine, and if you used Whisper, Murmur switches you to Cohere and clears the old files for you.",
+      "Share this Mac pairing is now safer: the 6-digit code itself protects the connection. Update Murmur on both Macs, then pair them again. A Mac on 0.1.59 can't pair with one on 0.1.60.",
+      "Murmur now tells you clearly where your dictation goes: this Mac, your server Mac or the cloud. If your server Mac stops accepting this Mac, Settings shows Pairing needed with a Pair again button.",
+      "Many reliability fixes for the microphone, long dictations, the local engine, dictionary replacements, the clipboard and Secure Input."
+    ]
+  },
+  {
     "version": "0.1.59",
     "build": "60",
     "title": "What's New in 0.1.59",
