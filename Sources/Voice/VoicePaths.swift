@@ -17,22 +17,11 @@ enum VoicePaths {
         return appSupport.appendingPathComponent("Voice", isDirectory: true)
     }
 
-    /// WhisperKit `downloadBase` — `Application Support/Voice/Models`.
-    static var modelsDirectory: URL {
-        let directory = applicationSupportVoiceDirectory.appendingPathComponent("Models", isDirectory: true)
-        do {
-            try prepareModelCacheDirectory(directory)
-        } catch {
-            logger.error("Model cache preparation failed: \(error.localizedDescription, privacy: .public)")
-        }
-        return directory
-    }
-
-    static var legacyWhisperKitDirectory: URL {
-        let documents = isTestHost
-            ? applicationSupportVoiceDirectory.appendingPathComponent("Documents", isDirectory: true)
-            : FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return documents.appendingPathComponent("huggingface", isDirectory: true)
+    /// Where the removed Whisper engine kept its models
+    /// (`Application Support/Voice/Models`). Read only by the launch cleanup
+    /// in `ModelManager`; never created.
+    static var legacyWhisperModelsDirectory: URL {
+        applicationSupportVoiceDirectory.appendingPathComponent("Models", isDirectory: true)
     }
 
     static var huggingFaceHubDirectory: URL {

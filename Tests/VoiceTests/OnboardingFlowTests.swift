@@ -26,7 +26,7 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertEqual(OnboardingEngineCatalog.localOptions.filter(\.isRecommended).count, 1)
     }
 
-    func testCohereIsRecommendedBySizeOfMemoryAndWhisperStaysAChoice() {
+    func testCohereIsRecommendedBySizeOfMemoryAndIsTheOnlyDownload() {
         let gib: UInt64 = 1_024 * 1_024 * 1_024
         XCTAssertEqual(LocalModel.recommended(physicalMemory: 16 * gib), .cohereTranscribe2)
         XCTAssertEqual(LocalModel.recommended(physicalMemory: 64 * gib), .cohereTranscribe2)
@@ -37,12 +37,12 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertEqual(LocalModel.recommended(physicalMemory: 15_500 * mib - 1), .cohereTranscribe2Nano)
 
         let big = OnboardingEngineCatalog.localOptions(forPhysicalMemory: 32 * gib)
-        XCTAssertEqual(big.map(\.model), [.cohereTranscribe2, .cohereTranscribe2Nano, .whisperLargeV3Turbo])
-        XCTAssertEqual(big.map(\.isRecommended), [true, false, false])
+        XCTAssertEqual(big.map(\.model), [.cohereTranscribe2, .cohereTranscribe2Nano])
+        XCTAssertEqual(big.map(\.isRecommended), [true, false])
 
         let small = OnboardingEngineCatalog.localOptions(forPhysicalMemory: 8 * gib)
-        XCTAssertEqual(small.map(\.model), [.cohereTranscribe2Nano, .cohereTranscribe2, .whisperLargeV3Turbo])
-        XCTAssertEqual(small.map(\.isRecommended), [true, false, false])
+        XCTAssertEqual(small.map(\.model), [.cohereTranscribe2Nano, .cohereTranscribe2])
+        XCTAssertEqual(small.map(\.isRecommended), [true, false])
 
         XCTAssertEqual(OnboardingEngineCatalog.recommendedLocalModel, LocalModel.recommendedForThisMac)
     }
@@ -166,10 +166,10 @@ final class OnboardingFlowTests: XCTestCase {
     func testMenuShowsDownloadingModelInWholePercents() {
         XCTAssertNil(AppDelegate.modelDownloadMenuTitle(progress: [:], state: [:]))
         XCTAssertNil(AppDelegate.modelDownloadMenuTitle(
-            progress: [.whisperBase: 0.5], state: [.whisperBase: .idle]))
+            progress: [.cohereTranscribe2Nano: 0.5], state: [.cohereTranscribe2Nano: .idle]))
         XCTAssertEqual(
-            AppDelegate.modelDownloadMenuTitle(progress: [.whisperBase: 0.426], state: [.whisperBase: .downloading]),
-            "Downloading \(LocalModel.whisperBase.displayName) · 42%"
+            AppDelegate.modelDownloadMenuTitle(progress: [.cohereTranscribe2Nano: 0.426], state: [.cohereTranscribe2Nano: .downloading]),
+            "Downloading \(LocalModel.cohereTranscribe2Nano.displayName) · 42%"
         )
     }
 

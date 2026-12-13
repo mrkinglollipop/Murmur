@@ -13,9 +13,7 @@ struct TranscriptWord: Equatable {
 // MARK: - Streaming transcription session (xAI Grok Voice Transcribe WebSocket)
 
 /// Push-to-talk streaming speech-to-text client for xAI's Grok streaming STT
-/// WebSocket (`wss://api.x.ai/v1/stt`). Unlike `StreamingTranscriber` (which
-/// wraps WhisperKit's `AudioStreamTranscriber` and captures the mic itself),
-/// this class does NOT own the mic — it is fed `AVAudioPCMBuffer`s by the
+/// WebSocket (`wss://api.x.ai/v1/stt`). This class does NOT own the mic — it is fed `AVAudioPCMBuffer`s by the
 /// app's existing `AVAudioEngine` tap (see `AudioRecorder`'s tap install) and
 /// only owns the network side: format conversion, framing, and the
 /// WebSocket lifecycle. That split keeps mic ownership in exactly one place
@@ -108,8 +106,7 @@ final class XAIStreamingTranscriber: NSObject, URLSessionWebSocketDelegate {
 
     /// Optional live-text callback (confirmed + interim), invoked as partials
     /// arrive. May be called on a background thread — callers marshal to
-    /// main themselves if needed (mirrors `StreamingTranscriber.levelCallback`
-    /// convention of not assuming a queue).
+    /// main themselves if needed (no queue is assumed).
     var onInterim: ((String) -> Void)?
 
     /// Whether this session ever received non-empty stream text.
@@ -1498,8 +1495,8 @@ final class XAIStreamingTranscriber: NSObject, URLSessionWebSocketDelegate {
     /// 16kHz mono PCM16 and returns the raw interleaved bytes. Builds the
     /// converter lazily from the first buffer's format since the tap's
     /// format is not known until capture starts. Runs on the calling
-    /// (audio-tap) thread — cheap enough per the house convention already
-    /// established by `StreamingTranscriber`'s per-buffer RMS computation.
+    /// (audio-tap) thread — cheap enough, like the tap's per-buffer RMS
+    /// computation.
     private func convertToPCM16(_ buffer: AVAudioPCMBuffer) -> Data? {
         let inputFormat = buffer.format
 

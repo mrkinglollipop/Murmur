@@ -49,7 +49,7 @@ struct OnboardingLocalOption: Identifiable, Equatable {
 /// What onboarding offers. One place to change when engines change.
 enum OnboardingEngineCatalog {
     /// Cohere Transcribe 2 first (Large on 16 GB or more, else Nano), then
-    /// the other Cohere size, then Whisper for anyone who prefers it.
+    /// the other Cohere size.
     static func localOptions(forPhysicalMemory physicalMemory: UInt64) -> [OnboardingLocalOption] {
         let large = OnboardingLocalOption(
             model: .cohereTranscribe2,
@@ -63,16 +63,10 @@ enum OnboardingEngineCatalog {
             subtitle: "Cohere Transcribe 2 Nano",
             approximateSize: "about 0.6 GB"
         )
-        let whisper = OnboardingLocalOption(
-            model: .whisperLargeV3Turbo,
-            title: "Whisper",
-            subtitle: LocalModel.whisperLargeV3Turbo.displayName,
-            approximateSize: "about 1.6 GB"
-        )
         var cohere = LocalModel.recommended(physicalMemory: physicalMemory) == .cohereTranscribe2
             ? [large, nano] : [nano, large]
         cohere[0].isRecommended = true
-        return cohere + [whisper]
+        return cohere
     }
 
     static var localOptions: [OnboardingLocalOption] {
@@ -252,8 +246,8 @@ enum OnboardingPermissions {
         inputMonitoringGranted && !hotkeyListening
     }
 
-    /// Cohere keeps its partial files and resumes; Whisper's partial folder
-    /// is removed when Murmur quits, so its download begins again.
+    /// Cohere keeps its partial files and resumes after a restart; any other
+    /// download begins again.
     static func restartNotice(downloadResumes: Bool) -> String {
         "macOS applies Input Monitoring after Murmur restarts. The model download "
             + (downloadResumes ? "carries on after the restart." : "starts over after the restart.")
