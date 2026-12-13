@@ -3,41 +3,16 @@ import XCTest
 @testable import Voice
 
 final class LocalTranscriptionDeadlineTests: XCTestCase {
-    func testWhisperProductionPathPreservesTenMinuteRecordingDecodedInSixMinutes() async throws {
-        let clock = TranscriptionTestClock(completionTime: 360)
-        let engine = makeWhisperEngine(clock: clock)
-        try await assertLongTranscriptSurvives(engine: engine, clock: clock)
-    }
-
     func testAppleProductionPathPreservesTenMinuteRecordingDecodedInSixMinutes() async throws {
         let clock = TranscriptionTestClock(completionTime: 360)
         let engine = makeAppleEngine(clock: clock)
         try await assertLongTranscriptSurvives(engine: engine, clock: clock)
     }
 
-    func testWhisperProductionPathEnforcesDecodeDeadline() async throws {
-        let clock = TranscriptionTestClock(completionTime: 2_401)
-        let engine = makeWhisperEngine(clock: clock)
-        try await assertProductionTimeout(engine: engine, clock: clock)
-    }
-
     func testAppleProductionPathEnforcesDecodeDeadline() async throws {
         let clock = TranscriptionTestClock(completionTime: 2_401)
         let engine = makeAppleEngine(clock: clock)
         try await assertProductionTimeout(engine: engine, clock: clock)
-    }
-
-    private func makeWhisperEngine(clock: TranscriptionTestClock) -> WhisperKitEngine {
-        WhisperKitEngine(
-            modelID: "offline-test", displayName: "Whisper test", localModel: .default,
-            transcribeAudio: { _, language in
-                XCTAssertEqual(language, "en")
-                return try await clock.completeDecode()
-            },
-            deadline: { seconds, name, operation in
-                try await clock.run(seconds: seconds, engineName: name, operation: operation)
-            }
-        )
     }
 
     private func makeAppleEngine(clock: TranscriptionTestClock) -> AppleSpeechEngine {

@@ -8,7 +8,7 @@ import Foundation
 /// The protocol is intentionally minimal — file-based transcription only.
 /// Cloud streaming uses dedicated session types outside this protocol.
 protocol ASREngine {
-    /// Short machine-readable identifier (e.g. "whisperKit", "parakeet").
+    /// Short machine-readable identifier (e.g. "cohere", "parakeet").
     var id: String { get }
 
     /// Human-readable display name for settings UI.

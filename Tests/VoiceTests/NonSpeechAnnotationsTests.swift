@@ -5,18 +5,18 @@ final class NonSpeechAnnotationsTests: XCTestCase {
 
     /// This pure local-ASR cleanup rule must run in the default suite; only
     /// model-backed transcription belongs behind the local-ASR sentinel.
-    func testWhisperSoundAnnotationStrippingLeavesRealSpeechIntact() {
-        XCTAssertEqual(WhisperKitEngine.stripSoundAnnotations("[Music] hello there"), "hello there")
-        XCTAssertEqual(WhisperKitEngine.stripSoundAnnotations("*sighs* fix the parser"), "fix the parser")
-        XCTAssertEqual(WhisperKitEngine.stripSoundAnnotations("no annotations here"), "no annotations here")
+    func testSoundAnnotationStrippingLeavesRealSpeechIntact() {
+        XCTAssertEqual(NonSpeechAnnotations.stripRecognizedTags("[Music] hello there"), "hello there")
+        XCTAssertEqual(NonSpeechAnnotations.stripRecognizedTags("*sighs* fix the parser"), "fix the parser")
+        XCTAssertEqual(NonSpeechAnnotations.stripRecognizedTags("no annotations here"), "no annotations here")
     }
 
-    func testWhisperCaptionCleanupPreservesContentAndCode() {
-        XCTAssertEqual(WhisperKitEngine.stripSoundAnnotations("Keep [chapter three] and *important words* intact."),
+    func testCaptionCleanupPreservesContentAndCode() {
+        XCTAssertEqual(NonSpeechAnnotations.stripRecognizedTags("Keep [chapter three] and *important words* intact."),
                        "Keep [chapter three] and *important words* intact.")
-        XCTAssertEqual(WhisperKitEngine.stripSoundAnnotations("Use `items[coughing]` and `*sighs*` literally."),
+        XCTAssertEqual(NonSpeechAnnotations.stripRecognizedTags("Use `items[coughing]` and `*sighs*` literally."),
                        "Use `items[coughing]` and `*sighs*` literally.")
-        XCTAssertEqual(WhisperKitEngine.stripSoundAnnotations("*sighs* Keep these words [music]."), "Keep these words.")
+        XCTAssertEqual(NonSpeechAnnotations.stripRecognizedTags("*sighs* Keep these words [music]."), "Keep these words.")
     }
 
     func testStripsRecognizedRoundAndSquareCaptions() {

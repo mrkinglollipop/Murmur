@@ -5,31 +5,30 @@ import Foundation
 /// The on-device speech-recognition models the user can select, ordered
 /// best-first (used as the `CaseIterable` / picker order).
 ///
-/// Each case owns both "which engine family" (WhisperKit, the Parakeet MLX
-/// sidecar, or the Cohere MLX worker) and, for WhisperKit cases, the exact model repo identifier passed
-/// to `WhisperKit(model:)`. WhisperKit resolves these against its Hugging
-/// Face model repo (argmaxinc/whisperkit-coreml) and downloads on first use.
+/// Each case owns "which engine family" backs it: Apple's built-in speech
+/// assets, the Parakeet MLX sidecar, or the Cohere MLX worker. Cohere
+/// Transcribe 2 (Large or Nano) is the downloadable local engine.
 ///
-/// WhisperKit model IDs verified against the argmaxinc/WhisperKit README's
-/// documented naming convention (`openai_whisper-<size>`, with `-v3` /
-/// `-v3-turbo` / distil variants published under the same repo). Stored as a
-/// plain `String` (not baked into fixed logic) specifically so a wrong ID is
-/// a one-line fix here rather than a structural change.
+/// Whisper (WhisperKit) was removed in 2026-12. Its stored raw values
+/// (`retiredWhisperRawValues`) no longer decode; `SettingsStore` moves anyone
+/// still holding one to `recommendedForThisMac` on launch.
 enum LocalModel: String, CaseIterable, Identifiable, Codable {
     case appleSpeech          = "appleSpeech"
-    case whisperLargeV3Turbo = "whisperLargeV3Turbo"
     case cohereTranscribe2   = "cohereTranscribe2"
     case cohereTranscribe2Nano = "cohereTranscribe2Nano"
     case parakeetTDT06BV3    = "parakeetTDT06BV3"
-    case whisperLargeV3      = "whisperLargeV3"
-    case distilWhisperLargeV3 = "distilWhisperLargeV3"
-    case whisperBase         = "whisperBase"
 
     var id: String { rawValue }
 
-    /// WhisperKit baseline (integration tests and the engine selector's
-    /// placeholder). The model a new install gets is `recommendedForThisMac`.
-    static let `default`: LocalModel = .whisperLargeV3Turbo
+    /// Raw values of the removed Whisper cases, kept only so the launch
+    /// migration and its tests can name them.
+    static let retiredWhisperRawValues: Set<String> = [
+        "whisperLargeV3Turbo", "whisperLargeV3", "distilWhisperLargeV3", "whisperBase",
+    ]
+
+    /// The engine selector's placeholder before Settings pushes the saved
+    /// choice: the Cohere size recommended for this Mac.
+    static var `default`: LocalModel { recommendedForThisMac }
 
     /// Cohere Transcribe 2 is the default local engine: Large on Macs with
     /// 16 GB of memory or more, Nano below that.
@@ -46,13 +45,9 @@ enum LocalModel: String, CaseIterable, Identifiable, Codable {
     var displayName: String {
         switch self {
         case .appleSpeech:           return "Apple (built in)"
-        case .whisperLargeV3Turbo:  return "Whisper large-v3-turbo"
         case .cohereTranscribe2:    return "Cohere Transcribe 2 (MLX)"
         case .cohereTranscribe2Nano: return "Cohere Transcribe 2 Nano (MLX)"
         case .parakeetTDT06BV3:     return "Parakeet TDT 0.6B v3"
-        case .whisperLargeV3:       return "Whisper large-v3"
-        case .distilWhisperLargeV3: return "distil-whisper large-v3"
-        case .whisperBase:          return "Whisper base (fast/small)"
         }
     }
 
@@ -65,27 +60,6 @@ enum LocalModel: String, CaseIterable, Identifiable, Codable {
             return .parakeet
         case .cohereTranscribe2, .cohereTranscribe2Nano:
             return .cohere
-        default:
-            return .whisperKit
-        }
-    }
-
-    /// WhisperKit model repo identifier (per argmaxinc/WhisperKit's
-    /// documented `openai_whisper-*` / distil naming). `nil` for the
-    /// Parakeet case, which doesn't go through WhisperKit at all.
-    var whisperKitModelID: String? {
-        switch self {
-        // NOTE: turbo uses an underscore before "turbo" in this repo
-        // (`openai_whisper-large-v3_turbo`), unlike the other `-v3` variants.
-        // Using the hyphen form makes WhisperKit's glob miss and fall back to
-        // an ambiguous `*openai*` match, producing a doubled-prefix error.
-        case .whisperLargeV3Turbo:  return "openai_whisper-large-v3_turbo"
-        case .whisperLargeV3:       return "openai_whisper-large-v3"
-        case .distilWhisperLargeV3: return "distil-whisper_distil-large-v3"
-        case .whisperBase:          return "openai_whisper-base"
-        case .parakeetTDT06BV3:     return nil
-        case .appleSpeech:           return nil
-        case .cohereTranscribe2, .cohereTranscribe2Nano: return nil
         }
     }
 

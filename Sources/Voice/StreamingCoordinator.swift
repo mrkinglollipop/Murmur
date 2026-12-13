@@ -3,22 +3,19 @@ import AVFoundation
 import os.log
 #endif
 
-/// Owns xAI / WhisperKit streaming session state and the start/stop decision
+/// Owns cloud streaming session state and the start/stop decision
 /// logic extracted from `AudioRecorder`. File-based capture stays in the
 /// recorder; this type decides whether to open a streaming session and
-/// handles finalize-at-release for both streaming backends.
+/// handles finalize-at-release for the streaming backends.
 ///
 /// iOS compiles this file for the static finalize-recovery helpers only.
-/// Session types (`StreamingTranscriber`, `XAIStreamingTranscriber`,
+/// Session types (`XAIStreamingTranscriber` and the other cloud sessions,
 /// `ASREngineSelector`) are Mac-target sources and must not be referenced
 /// on iOS.
 final class StreamingCoordinator {
 
 #if os(macOS)
     private let logger = Logger(subsystem: "com.matt.voice-dictation", category: "streaming")
-
-    /// Non-nil while a WhisperKit streaming session owns transcription.
-    private(set) var whisperSession: StreamingTranscriber?
 
     /// Guards the four cloud-session references below: the realtime audio-tap
     /// thread reads them per buffer while main sets/clears them (start,
@@ -101,7 +98,7 @@ final class StreamingCoordinator {
     /// Below this much captured audio (inclusive), a hold with no stream text
     /// is discarded as silence instead of entering the batch→local fallback
     /// chain. Evidence (2026-08-10 log): a 0.33 s dead-silent tap cascaded
-    /// through batch "No transcript" into a cold WhisperKit load and a 120 s
+    /// through batch "No transcript" into a cold local-model load and a 120 s
     /// timeout error, while a 1.93 s *quiet* hold (also under the RMS
     /// threshold) was legitimately rescued by the same fallback (14 injected
     /// chars). Duration separates those two; loudness does not — do NOT gate
@@ -109,7 +106,7 @@ final class StreamingCoordinator {
     ///
     /// Inclusive (`<=`): a 0.5 s CAF at exactly the floor (48 kHz × 24_000
     /// frames) previously bypassed silence-cancel (`bufferedSeconds < 0.5`),
-    /// ran empty Gemini finalize → WhisperKit batch, and flashed
+    /// ran empty Gemini finalize → local batch, and flashed
     /// "Transcription failed" beside a later successful Gemini hold
     /// (2026-08-31 history).
     static let silenceCancelMaxBufferedSeconds: TimeInterval = 0.5
@@ -595,39 +592,6 @@ final class StreamingCoordinator {
         return true
     }
 
-    /// Attempts WhisperKit streaming. Returns `true` when a session was
-    /// opened (mic capture is NOT started here — streaming owns the mic).
-    /// On failure, calls `fallbackToFileBased` on main if recording is still wanted.
-    func tryStartWhisperKit(
-        asrSelector: ASREngineSelector,
-        wantsRecording: @escaping () -> Bool,
-        levelCallback: @escaping (Float) -> Void,
-        fallbackToFileBased: @escaping () -> Void
-    ) -> Bool {
-        guard asrSelector.streamingEligible,
-              let wkEngine = asrSelector.makeWhisperKitEngineForStreaming() else {
-            return false
-        }
-
-        let session = StreamingTranscriber()
-        session.levelCallback = levelCallback
-        whisperSession = session
-        vlog("doStart — attempting streaming transcription")
-        Task {
-            do {
-                try await session.start(engine: wkEngine)
-            } catch {
-                vlog("streaming: start failed (\(error.localizedDescription)) — falling back to file-based path")
-                self.whisperSession = nil
-                DispatchQueue.main.async {
-                    guard wantsRecording() else { return }
-                    fallbackToFileBased()
-                }
-            }
-        }
-        return true
-    }
-
     /// Sends a captured buffer to the active xAI session, if any.
     func sendToXAI(_ buffer: AVAudioPCMBuffer) {
         guard let session = xaiSession else { return }
@@ -1009,29 +973,6 @@ final class StreamingCoordinator {
         return true
     }
 
-    // MARK: - Stop (WhisperKit)
-
-    /// Handles WhisperKit streaming stop. Returns `true` when this path consumed the stop.
-    func handleStopWhisperKit(
-        onEmpty: @escaping () -> Void,
-        onSuccess: @escaping (String) -> Void
-    ) -> Bool {
-        guard let session = whisperSession else { return false }
-
-        whisperSession = nil
-        let releaseAt = Date()
-        Task {
-            let text = await session.finalize()
-            vlog("streaming: finalize-at-release total \(String(format: "%.3f", Date().timeIntervalSince(releaseAt)))s")
-            guard !text.isEmpty else {
-                self.logger.warning("Streaming session produced no text.")
-                DispatchQueue.main.async { onEmpty() }
-                return
-            }
-            onSuccess(text)
-        }
-        return true
-    }
 #endif
 
     static func streamResultLooksTruncated(text: String, duration: TimeInterval) -> Bool {

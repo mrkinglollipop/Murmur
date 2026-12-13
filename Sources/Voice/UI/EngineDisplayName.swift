@@ -20,10 +20,6 @@ enum EngineDisplayName {
             return CloudProvider.elevenLabs.displayName
         case "cloud:xai-streaming":
             return "\(CloudProvider.xai.displayName) (streaming)"
-        case "whisperKit:streaming":
-            return "Whisper (streaming)"
-        case "whisperKit:openai_whisper-large-v3_turbo":
-            return LocalModel.whisperLargeV3Turbo.displayName
         default:
             break
         }
@@ -40,12 +36,9 @@ enum EngineDisplayName {
             return "Cohere (\(humanize(name)))"
         }
 
+        // Whisper was removed (2026-12). Entries it wrote stay readable.
         if storedID.hasPrefix("whisperKit:") {
-            let modelID = String(storedID.dropFirst("whisperKit:".count))
-            if let local = LocalModel.allCases.first(where: { $0.whisperKitModelID == modelID }) {
-                return local.displayName
-            }
-            return "Whisper (\(humanize(modelID)))"
+            return legacyWhisperName
         }
 
         if storedID.hasPrefix("cloud:") {
@@ -62,6 +55,10 @@ enum EngineDisplayName {
 
         return "Unknown engine"
     }
+
+    /// Label for History entries written by the removed Whisper engine
+    /// (`whisperKit:<model>` and `whisperKit:streaming`).
+    static let legacyWhisperName = "Whisper (legacy)"
 
     private static func cloudProviderName(for suffix: String) -> String {
         switch suffix {

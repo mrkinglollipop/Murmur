@@ -1,7 +1,6 @@
 import Foundation
 import os.log
 import Speech
-import WhisperKit
 
 /// Narrow system boundary so asset lifecycle tests never contact Apple's service.
 @MainActor
@@ -158,41 +157,12 @@ struct DownloadTicketBook {
 
 // MARK: - Model Manager
 
-/// Owns per-model on-disk storage management for the WhisperKit-backed
-/// `LocalModel` cases: checking whether a model is already downloaded, its
-/// disk footprint, triggering an explicit (progress-reporting) download, and
-/// deleting an individual model's folder.
-///
-/// WHY THIS EXISTS: `WhisperKitEngine` previously called `WhisperKit(model:)`
-/// directly, which silently triggers `WhisperKit.setupModels` → an implicit,
-/// no-progress, no-cancellation multi-GB download on first transcription.
-/// `ModelManager` makes that download explicit, observable, and recoverable
-/// — `WhisperKitEngine` now only loads from an already-downloaded model
-/// folder (see its `modelFolder` support), and model *acquisition* is owned
-/// here, triggered by Settings model selection.
-///
-/// STORAGE LAYOUT (verified against the WhisperKit + swift-transformers
-/// source, `build/SourcePackages/checkouts/{WhisperKit,swift-transformers}/`,
-/// not guessed):
-///   - `WhisperKit.download(variant:downloadBase:...progressCallback:)`
-///     (`Sources/WhisperKit/Core/WhisperKit.swift`) is the explicit,
-///     progress-reporting static download entry point — the same one
-///     `setupModels` calls implicitly. It resolves the HF repo
-///     "argmaxinc/whisperkit-coreml", downloads via `HubApi.snapshot`, and
-///     returns the model's on-disk folder URL.
-///   - `HubApi.init(downloadBase:)` (`swift-transformers/Sources/Hub/HubApi.swift`)
-///     defaults `downloadBase` to `~/Documents/huggingface` when nil, and
-///     `localRepoLocation` resolves to
-///     `downloadBase/models/<repo.id>` — i.e.
-///     `~/Documents/huggingface/models/argmaxinc/whisperkit-coreml/`.
-///     `WhisperKit.download` then appends the resolved variant folder name
-///     (e.g. `openai_whisper-base`) to that snapshot path. Confirmed
-///     empirically on this machine: `openai_whisper-base` already exists
-///     there from a prior implicit download.
-///   - We pass `downloadBase` explicitly (rather than relying on the nil
-///     default) ONLY so `ModelManager` and `WhisperKitEngine` are guaranteed
-///     to agree on the same location without depending on an unstated
-///     Documents-folder default — both read `ModelManager.downloadBase`.
+/// Owns per-model on-disk storage management for the downloadable local
+/// models: checking whether a model is present, its disk footprint,
+/// triggering an explicit (progress-reporting) download, and deleting an
+/// individual model's files. Cohere models download through `CohereRuntime`;
+/// Apple speech assets go through the system installer; Parakeet is managed
+/// by its sidecar's own cache.
 @MainActor
 final class ModelManager: ObservableObject {
 
@@ -216,24 +186,14 @@ final class ModelManager: ObservableObject {
 
     private let logger = Logger(subsystem: "com.matt.voice-dictation", category: "model-manager")
 
-    /// Shared HF download base — same value `WhisperKitEngine` must use so
-    /// both agree on where a given model's files live. Explicit (not nil)
-    /// so this doesn't silently drift if a future WhisperKit version changes
-    /// its nil-default resolution.
-    nonisolated static let downloadBase: URL = VoicePaths.modelsDirectory
-
-    private nonisolated static let repo = "argmaxinc/whisperkit-coreml"
-
-    private nonisolated static let legacyDocumentsHuggingFaceBase = VoicePaths.legacyWhisperKitDirectory
-
-    private nonisolated static let migrationLogger = Logger(
+    private nonisolated static let cleanupLogger = Logger(
         subsystem: "com.matt.voice-dictation",
-        category: "model-manager-migration"
+        category: "model-manager-cleanup"
     )
 
     /// In-flight download tasks, keyed by model, so a second `download(_:)`
     /// call for the same model awaits the existing task instead of racing a
-    /// second HubApi snapshot for the same files.
+    /// second download of the same files.
     private var downloadTasks: [LocalModel: Task<Void, Never>] = [:]
     private var downloadTickets = DownloadTicketBook()
     private var systemAssetRequests: [LocalModel: AssetInstallationRequest] = [:]
@@ -251,8 +211,12 @@ final class ModelManager: ObservableObject {
         self.appleSpeechUsage = appleSpeechUsage
         guard loadDiskState else { return }
         VoicePaths.prepareApplicationSupportVoiceDirectory()
-        Self.migrateWhisperKitModelsFromDocumentsIfNeeded()
         refreshAllStatus()
+        // Whisper was removed (2026-12): delete its old model files in the
+        // background. Settings has already moved the saved choice to Cohere.
+        Task.detached(priority: .background) {
+            Self.removeLegacyWhisperModels(in: VoicePaths.legacyWhisperModelsDirectory)
+        }
         // Check the Cohere runtime once per launch, retire superseded copies and
         // quietly build the pinned one beside an older runtime. Never blocks launch.
         Task(priority: .utility) { [weak self] in
@@ -262,161 +226,81 @@ final class ModelManager: ObservableObject {
         }
     }
 
-    /// Moves `models/argmaxinc/whisperkit-coreml` from the legacy Documents
-    /// huggingface cache into Application Support. Never blocks launch.
-    private nonisolated static func migrateWhisperKitModelsFromDocumentsIfNeeded() {
-        let oldRepo = legacyDocumentsHuggingFaceBase
-            .appendingPathComponent("models", isDirectory: true)
-            .appendingPathComponent("argmaxinc", isDirectory: true)
-            .appendingPathComponent("whisperkit-coreml", isDirectory: true)
-        let newRepo = downloadBase
-            .appendingPathComponent("models", isDirectory: true)
-            .appendingPathComponent("argmaxinc", isDirectory: true)
-            .appendingPathComponent("whisperkit-coreml", isDirectory: true)
-        migrateWhisperKitModelsIfNeeded(from: oldRepo, to: newRepo)
-    }
+    // MARK: - Legacy Whisper cleanup
 
-    /// Testable migration core. Production wraps real Documents → App Support
-    /// paths; unit tests pass temp dirs.
-    ///
-    /// Rules: only-old → move; empty/unusable new + old → remove empty new then
-    /// move; both usable → new wins, leave legacy orphan; sibling vendor dirs
-    /// under `models/` are never touched. Completion lives beside the repo so
-    /// deleting its last variant (or the repo itself) cannot reimport an orphan.
-    nonisolated static func migrateWhisperKitModelsIfNeeded(from oldRepo: URL, to newRepo: URL) {
+    /// Removes the files the removed Whisper engine downloaded under
+    /// `modelsDirectory` (`Application Support/Voice/Models`): exactly the
+    /// `models/argmaxinc/whisperkit-coreml` folder and its migration marker,
+    /// then any of `argmaxinc`, `models` and `Models` left empty. Nothing else
+    /// is touched. A symlink in that chain is never followed: if one is found
+    /// where a folder should be, only the link itself may be removed (when it
+    /// is the `whisperkit-coreml` entry) and the walk stops. Safe to run every
+    /// launch: once the files are gone it only checks that they are absent.
+    /// Logs counts only. Returns the number of items removed.
+    @discardableResult
+    nonisolated static func removeLegacyWhisperModels(in modelsDirectory: URL) -> Int {
         let fm = FileManager.default
-        let completionURL = newRepo.deletingLastPathComponent()
-            .appendingPathComponent(".\(newRepo.lastPathComponent)-migration-complete")
-        guard !fm.fileExists(atPath: completionURL.path) else { return }
-        var oldIsDir: ObjCBool = false
-        var newIsDir: ObjCBool = false
-        let oldExists = fm.fileExists(atPath: oldRepo.path, isDirectory: &oldIsDir) && oldIsDir.boolValue
-        let newExists = fm.fileExists(atPath: newRepo.path, isDirectory: &newIsDir) && newIsDir.boolValue
+        let models = modelsDirectory.appendingPathComponent("models", isDirectory: true)
+        let vendor = models.appendingPathComponent("argmaxinc", isDirectory: true)
+        let repo = vendor.appendingPathComponent("whisperkit-coreml", isDirectory: true)
+        let marker = vendor.appendingPathComponent(".whisperkit-coreml-migration-complete", isDirectory: false)
 
-        if newExists {
-            if whisperKitRepoHasUsableContent(newRepo) {
-                recordWhisperKitMigrationCompletion(at: completionURL)
-                if oldExists {
-                    migrationLogger.info(
-                        "WhisperKit migration: new cache present; leaving legacy orphan at \(oldRepo.path, privacy: .public)"
-                    )
-                }
-                return
+        // Parents must be real folders (not links that lead elsewhere).
+        for parent in [modelsDirectory, models, vendor] {
+            switch entryKind(parent) {
+            case .directory: continue
+            case .missing, .symlink, .other: return 0
             }
-            // Empty / unusable new: prefer migrating old content into place.
-            guard oldExists else { return }
+        }
+
+        var removed = 0
+        switch entryKind(repo) {
+        case .directory, .symlink:
+            // removeItem unlinks a symlink and never descends through links
+            // inside a folder, so nothing outside `repo` can be deleted.
             do {
-                try fm.removeItem(at: newRepo)
+                try fm.removeItem(at: repo)
+                removed += 1
             } catch {
-                migrationLogger.error(
-                    "WhisperKit migration: could not clear empty new cache: \(error.localizedDescription, privacy: .public)"
-                )
-                return
+                cleanupLogger.error("Whisper cleanup: could not remove model folder (\(error.localizedDescription, privacy: .public))")
+                return removed
             }
+        case .missing, .other:
+            break
         }
-
-        guard oldExists else { return }
-
-        let newParent = newRepo.deletingLastPathComponent()
-        do {
-            try fm.createDirectory(at: newParent, withIntermediateDirectories: true)
-            try fm.moveItem(at: oldRepo, to: newRepo)
-            if whisperKitRepoHasUsableContent(newRepo) {
-                recordWhisperKitMigrationCompletion(at: completionURL)
-            }
-            migrationLogger.info("WhisperKit migration: moved models to Application Support")
-        } catch {
-            migrationLogger.error(
-                "WhisperKit migration failed: \(error.localizedDescription, privacy: .public); leaving legacy cache"
-            )
+        if entryKind(marker) == .other, (try? fm.removeItem(at: marker)) != nil {
+            removed += 1
         }
+        for dir in [vendor, models, modelsDirectory] {
+            guard let children = try? fm.contentsOfDirectory(atPath: dir.path), children.isEmpty,
+                  (try? fm.removeItem(at: dir)) != nil else { break }
+            removed += 1
+        }
+        if removed > 0 {
+            cleanupLogger.info("Whisper cleanup: removed \(removed, privacy: .public) item(s)")
+        }
+        return removed
     }
 
-    private nonisolated static func recordWhisperKitMigrationCompletion(at url: URL) {
-        do {
-            try Data("1\n".utf8).write(to: url, options: .atomic)
-        } catch {
-            migrationLogger.error(
-                "WhisperKit migration: could not persist completion: \(error.localizedDescription, privacy: .public)"
-            )
+    private enum EntryKind { case missing, directory, symlink, other }
+
+    /// What sits at `url`, without following a symlink.
+    private nonisolated static func entryKind(_ url: URL) -> EntryKind {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let type = attributes[.type] as? FileAttributeType else { return .missing }
+        switch type {
+        case .typeDirectory: return .directory
+        case .typeSymbolicLink: return .symlink
+        default: return .other
         }
-    }
-
-    /// True when `repoURL` has at least one **variant subdirectory** that
-    /// contains a non-metadata model file. Repo-root `config.json` / empty
-    /// variants / config-only skeletons must return false so migration can
-    /// still move a full legacy cache into place.
-    nonisolated static func whisperKitRepoHasUsableContent(_ repoURL: URL) -> Bool {
-        let fm = FileManager.default
-        guard let children = try? fm.contentsOfDirectory(
-            at: repoURL,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return false
-        }
-
-        for child in children {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: child.path, isDirectory: &isDir), isDir.boolValue else { continue }
-            if variantFolderHasModelPayload(child) { return true }
-        }
-        return false
-    }
-
-    /// Hub skeletons often leave only JSON / README / tokenizer sidecars. A
-    /// real WhisperKit variant has CoreML bundles with files inside, or
-    /// explicit weight binaries — never hub metadata alone.
-    private nonisolated static func variantFolderHasModelPayload(_ variantURL: URL) -> Bool {
-        let fm = FileManager.default
-        guard let enumerator = fm.enumerator(
-            at: variantURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return false
-        }
-        for case let fileURL as URL in enumerator {
-            let name = fileURL.lastPathComponent.lowercased()
-            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
-
-            // Empty CoreML shell dirs must not count; require at least one
-            // regular file under the bundle (checked when enumerator enters).
-            if name.hasSuffix(".mlmodelc") || name.hasSuffix(".mlpackage") {
-                continue
-            }
-
-            guard values?.isRegularFile == true else { continue }
-            if Self.isModelWeightFileName(name) { return true }
-
-            // Files nested inside a .mlmodelc / .mlpackage are payload even
-            // when their leaf names are opaque (e.g. coremldata.bin, model.mil).
-            let pathLower = fileURL.path.lowercased()
-            if pathLower.contains(".mlmodelc/") || pathLower.contains(".mlpackage/") {
-                return true
-            }
-        }
-        return false
-    }
-
-    /// Allowlist of leaf names that count as downloaded WhisperKit weights
-    /// outside a CoreML package. Hub sidecars (`tokenizer.model`, `*.json`,
-    /// README, etc.) are intentionally excluded.
-    private nonisolated static func isModelWeightFileName(_ lowercasedName: String) -> Bool {
-        let weightSuffixes = [".bin", ".safetensors", ".mlmodel", ".pt", ".gguf", ".ggml", ".npz"]
-        for suffix in weightSuffixes where lowercasedName.hasSuffix(suffix) {
-            return true
-        }
-        return false
     }
 
     // MARK: - Status queries
 
-    /// Whether `model`'s files are already present on disk. WhisperKit-backed
-    /// models are considered downloaded if their variant folder has real
-    /// model payload (CoreML package contents or weight binaries) — not hub
-    /// metadata alone. Parakeet is handled best-effort via the HF cache
-    /// (see `parakeetCacheInfo`) — never blocks on it.
+    /// Whether `model`'s files are already present on disk (from the cached
+    /// scan; see `refreshStatus`). Cohere checks its runtime and pinned
+    /// weights; Parakeet is handled best-effort via the HF cache (see
+    /// `parakeetCacheInfo`) — never blocks on it.
     func isDownloaded(_ model: LocalModel) -> Bool {
         downloaded[model] ?? false
     }
@@ -427,9 +311,8 @@ final class ModelManager: ObservableObject {
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
-    /// Re-scans disk for every WhisperKit-backed model (off the main thread
-    /// for the filesystem walk, hopped back to main to publish). Parakeet is
-    /// checked best-effort via the HF cache.
+    /// Re-scans disk for every local model (off the main thread for the
+    /// filesystem walk, hopped back to main to publish).
     func refreshAllStatus() {
         for model in LocalModel.allCases {
             refreshStatus(model)
@@ -478,20 +361,8 @@ final class ModelManager: ObservableObject {
             await CohereRuntime.verifyActiveRuntime()
             return CohereRuntime.isReady(model)
         }
-        guard let folder = modelFolderURL(for: model) else {
-            // Parakeet — not a WhisperKit folder; validate its HF snapshot.
-            return parakeetCacheInfo()
-        }
-
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue else {
-            return (false, nil)
-        }
-
-        let bytes = directorySize(folder)
-        // Align with migration usable-content: hub metadata alone is not "downloaded".
-        let present = variantFolderHasModelPayload(folder)
-        return (present, present ? bytes : nil)
+        // Parakeet: validate its HF snapshot.
+        return parakeetCacheInfo()
     }
 
     /// Sums file sizes recursively under `url`. Off-main, synchronous I/O —
@@ -512,25 +383,6 @@ final class ModelManager: ObservableObject {
             total += Int64(size)
         }
         return total
-    }
-
-    /// The on-disk folder a given WhisperKit-backed model's files live in,
-    /// or nil for Parakeet (not WhisperKit-managed). Matches the resolution
-    /// `WhisperKit.download` performs internally: `downloadBase/models/<repo>/<variant>`.
-    ///
-    /// NOTE: WhisperKit's `download(variant:)` resolves an ambiguous variant
-    /// glob against the actual repo file listing and may prepend "openai_"
-    /// or similar — but every `LocalModel.whisperKitModelID` here is already
-    /// the exact, unambiguous folder name (verified against the live cache:
-    /// "openai_whisper-base" exists at exactly this path on this machine),
-    /// so a direct path join is safe and avoids a network call just to
-    /// check local presence.
-    nonisolated static func modelFolderURL(for model: LocalModel) -> URL? {
-        guard let variant = model.whisperKitModelID else { return nil }
-        return downloadBase
-            .appendingPathComponent("models", isDirectory: true)
-            .appendingPathComponent(repo, isDirectory: true)
-            .appendingPathComponent(variant, isDirectory: true)
     }
 
     /// The sidecar loads mlx-community/parakeet-tdt-0.6b-v3 at revision main.
@@ -574,7 +426,7 @@ final class ModelManager: ObservableObject {
 
     /// System-managed Apple speech assets follow the same published readiness
     /// dictionaries as downloaded models, but never use our filesystem or
-    /// WhisperKit downloader.
+    /// model downloader.
     func isSystemAssetManaged(_ model: LocalModel) -> Bool {
         model == .appleSpeech
     }
@@ -588,8 +440,6 @@ final class ModelManager: ObservableObject {
     }
 
     /// Returns an available model in picker order without downloading anything.
-    /// Settings resolves before ModelManager migrates the legacy cache, so use
-    /// the same repository precedence as migration and retain the variant ID.
     nonisolated static func firstDownloadedModel() -> LocalModel? {
         firstDownloadedModel(skipping: nil)
     }
@@ -601,24 +451,8 @@ final class ModelManager: ObservableObject {
     }
 
     private nonisolated static func firstDownloadedModel(skipping skipped: LocalModel?) -> LocalModel? {
-        let newRepo = downloadBase.appendingPathComponent("models/\(repo)", isDirectory: true)
-        let completion = newRepo.deletingLastPathComponent()
-            .appendingPathComponent(".\(newRepo.lastPathComponent)-migration-complete")
-        let whisperRepo: URL
-        // A usable current cache wins; completed migrations must never revive
-        // a legacy orphan after the user deletes the current model.
-        if !FileManager.default.fileExists(atPath: completion.path),
-           !whisperKitRepoHasUsableContent(newRepo) {
-            whisperRepo = legacyDocumentsHuggingFaceBase
-                .appendingPathComponent("models/\(repo)", isDirectory: true)
-        } else {
-            whisperRepo = newRepo
-        }
-        return LocalModel.allCases.first { model in
+        LocalModel.allCases.first { model in
             guard model != .appleSpeech, model != skipped else { return false }
-            if let variant = model.whisperKitModelID {
-                return variantFolderHasModelPayload(whisperRepo.appendingPathComponent(variant, isDirectory: true))
-            }
             if model.engineID == .cohere { return CohereRuntime.isReady(model).ready }
             return parakeetCacheInfo().0
         }
@@ -760,11 +594,9 @@ final class ModelManager: ObservableObject {
 
     // MARK: - Download
 
-    /// Triggers (or awaits, if already in flight) a download of `model`'s
-    /// WhisperKit files, publishing progress to `downloadProgress[model]`.
+    /// Triggers (or joins, if already in flight) a download of `model`'s
+    /// files, publishing progress to `downloadProgress[model]`.
     /// No-op for Parakeet (sidecar-managed — see `isSidecarManaged`).
-    /// On failure, cleans up any partial folder so a subsequent retry starts
-    /// clean instead of resuming into a corrupt partial snapshot.
     func download(_ model: LocalModel) {
         if model == .appleSpeech {
             requestAppleSpeechAssetIfNeeded()
@@ -773,59 +605,7 @@ final class ModelManager: ObservableObject {
         guard !isSidecarManaged(model) else { return }
         if model.engineID == .cohere {
             downloadCohere(model)
-            return
         }
-        guard let variant = model.whisperKitModelID else { return }
-
-        if downloadTasks[model] != nil { return }  // already downloading
-
-        state[model] = .downloading
-        downloadProgress[model] = 0
-        let ticket = downloadTickets.issue(for: model)
-
-        let task = Task { [weak self] in
-            guard let self else { return }
-            do {
-                _ = try await WhisperKit.download(
-                    variant: variant,
-                    downloadBase: Self.downloadBase,
-                    from: Self.repo,
-                    progressCallback: { progress in
-                        let fraction = progress.fractionCompleted
-                        Task { @MainActor in
-                            guard self.downloadTickets.isCurrent(ticket, for: model) else { return }
-                            self.downloadProgress[model] = fraction
-                        }
-                    }
-                )
-                try Task.checkCancellation()
-                await MainActor.run {
-                    guard self.downloadTickets.retire(ticket, for: model) else { return }
-                    self.state[model] = .idle
-                    self.downloadProgress[model] = 1.0
-                    self.downloadTasks[model] = nil
-                }
-                self.refreshStatus(model)
-                self.logger.info("ModelManager: download complete for \(model.rawValue, privacy: .public)")
-            } catch {
-                let cancelled = Task.isCancelled
-                self.logger.error("ModelManager: download failed for \(model.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                await MainActor.run {
-                    // Cancelled or superseded: `delete` already owns the
-                    // folder and a newer download owns state — touch neither.
-                    guard self.downloadTickets.retire(ticket, for: model) else { return }
-                    // Recovery: remove any partial/corrupt folder so the next
-                    // attempt starts from a clean slate rather than resuming
-                    // into (or being confused by) a truncated snapshot.
-                    Self.cleanupPartialDownload(for: model)
-                    self.state[model] = Self.downloadFailureState(cancelled: cancelled, message: error.localizedDescription)
-                    self.downloadProgress[model] = nil
-                    self.downloadTasks[model] = nil
-                }
-                self.refreshStatus(model)
-            }
-        }
-        downloadTasks[model] = task
     }
 
     /// Share of the progress bar given to the one-time runtime install
@@ -888,14 +668,6 @@ final class ModelManager: ObservableObject {
         downloadTasks[model] = task
     }
 
-    /// Removes a failed/partial download's folder. Safe to call even if
-    /// nothing exists yet. Scoped to exactly this model's folder — never
-    /// touches sibling model folders or the shared repo directory.
-    private nonisolated static func cleanupPartialDownload(for model: LocalModel) {
-        guard let folder = modelFolderURL(for: model) else { return }
-        try? FileManager.default.removeItem(at: folder)
-    }
-
     /// Re-attempts a failed download. Equivalent to calling `download(_:)`
     /// again once the prior failure has been cleaned up.
     func retry(_ model: LocalModel) {
@@ -931,17 +703,15 @@ final class ModelManager: ObservableObject {
         downloadTasks[model]?.isCancelled ?? false
     }
 
-    /// Quit or relaunch mid-download: cancel every in-flight download and
-    /// delete its partial folder now, synchronously. The async cleanup in
-    /// `download`'s catch would never run before the process exits, and a
-    /// partial folder can pass the on-disk payload check next launch.
+    /// Quit or relaunch mid-download: cancel every in-flight download now,
+    /// synchronously. Partial Cohere blobs are kept: Hugging Face resumes
+    /// them next time.
     @discardableResult
     func abandonInFlightDownloads() -> Bool {
         let hadDownloads = !downloadTasks.isEmpty
         for (model, task) in downloadTasks {
             task.cancel()
             downloadTickets.revoke(for: model)
-            Self.cleanupPartialDownload(for: model)
             state[model] = .idle
             downloadProgress[model] = nil
         }
@@ -955,31 +725,14 @@ final class ModelManager: ObservableObject {
 
     // MARK: - Delete
 
-    /// Deletes ONLY `model`'s own folder — never a bulk/all-models wipe.
-    /// No-op for Parakeet (sidecar-managed). Updates `downloaded`/`diskSize`
-    /// afterward so the UI reflects the removal immediately.
+    /// Deletes ONLY `model`'s own files — never a bulk/all-models wipe.
+    /// No-op for Parakeet (sidecar-managed) and Apple speech (system-managed).
+    /// Updates `downloaded`/`diskSize` afterward so the UI reflects the removal.
     func delete(_ model: LocalModel) {
         guard model != .appleSpeech else { return }
         guard !isSidecarManaged(model) else { return }
         if model.engineID == .cohere {
             deleteCohere(model)
-            return
-        }
-        guard let folder = Self.modelFolderURL(for: model) else { return }
-
-        // Don't delete out from under an in-flight download.
-        cancelDownload(model)
-        downloadTasks[model] = nil
-        downloadTickets.revoke(for: model)
-        state[model] = .idle
-        downloadProgress[model] = nil
-
-        Task {
-            await Task.detached {
-                try? FileManager.default.removeItem(at: folder)
-            }.value
-            self.refreshStatus(model)
-            self.logger.info("ModelManager: deleted \(model.rawValue, privacy: .public)")
         }
     }
 

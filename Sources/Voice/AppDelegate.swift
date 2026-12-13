@@ -197,8 +197,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             presentBrokenSignatureAlert()
         }
         setupMenuBar()
-        // ModelManager init runs WhisperKit Documents→App Support migration
-        // before the activation tap starts accepting dictation.
+        // ModelManager init also starts the background cleanup of the
+        // removed Whisper engine's model files.
         modelManager = ModelManager()
         AppRelauncher.prepareForRelaunch = { [weak self] in
             AppRelauncher.droppedDownloads = self?.modelManager?.abandonInFlightDownloads() ?? false
@@ -710,7 +710,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         return current == serverRepairMenuLine ? nil : current
     }
 
-    /// "Downloading Whisper large-v3-turbo · 42%" while any local model is
+    /// "Downloading Cohere Transcribe 2 (MLX) · 42%" while any local model is
     /// downloading, else nil. Whole percents, so the menu rebuilds at most
     /// 100 times per download.
     nonisolated static func modelDownloadMenuTitle(

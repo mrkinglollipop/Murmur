@@ -5,7 +5,7 @@ import XCTest
 /// Silence-cancel predicate + Class A residual recovery for ghost dictation.
 ///
 /// The predicate gained a duration floor on 2026-08-10: a 0.33 s dead-silent
-/// tap cascaded through batch "No transcript" into a cold WhisperKit load and
+/// tap cascaded through batch "No transcript" into a cold local-model load and
 /// a 120 s timeout error, while a 1.93 s quiet hold (also under the RMS
 /// threshold) was legitimately rescued by the same fallback. Duration is the
 /// discriminator; loudness is deliberately NOT consulted.

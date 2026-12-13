@@ -11,13 +11,6 @@ struct Acknowledgement: Identifiable, Equatable {
 enum Acknowledgements {
     static let all: [Acknowledgement] = [
         Acknowledgement(
-            id: "whisperkit",
-            name: "WhisperKit",
-            licenseType: "MIT",
-            url: URL(string: "https://github.com/argmaxinc/argmax-oss-swift")!,
-            licenseResourceName: "WhisperKit-LICENSE"
-        ),
-        Acknowledgement(
             id: "sparkle",
             name: "Sparkle",
             licenseType: "MIT",

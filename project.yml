@@ -9,10 +9,6 @@ options:
   createIntermediateGroups: true
 
 packages:
-  WhisperKit:
-    url: https://github.com/argmaxinc/argmax-oss-swift
-    # MIT — WhisperKit product lives in the argmax-oss-swift monorepo (ex-WhisperKit).
-    exactVersion: "1.1.1"
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
     exactVersion: "2.10.0"
@@ -125,8 +121,6 @@ targets:
         # Hardened runtime + audio
         com.apple.security.cs.allow-jit: false
     dependencies:
-      - package: WhisperKit
-        product: WhisperKit
       - package: Sparkle
         product: Sparkle
       - package: FluidAudio

@@ -778,7 +778,7 @@ final class HeldCaretLifecycleTests: XCTestCase {
         )
     }
 
-    /// WhisperKit stream-start promote then async fallback re-promote with
+    /// A stream-start promote then async fallback re-promote with
     /// nil pending must leave the already-active token intact.
     func testPromotePendingHeldCaretIsIdempotentWhenPendingNil() {
         let first = AudioRecorder.heldCaretTokensAfterPromote(

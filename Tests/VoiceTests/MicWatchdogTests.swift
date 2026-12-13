@@ -156,9 +156,9 @@ final class MicWatchdogTests: XCTestCase {
     // MARK: - Model-load deadline
 
     func testDeadlineReturnsValueWhenOperationFinishesFirst() async throws {
-        let value = try await WhisperKitEngine.withDeadline(
-            5,
-            timeoutError: { WhisperKitEngineError.modelLoadTimedOut("test", 5) },
+        let value = try await AsyncDeadline.run(
+            seconds: 5,
+            timeoutError: { ModelLoadDeadlineError.timedOut("test", 5) },
             operation: { "loaded" }
         )
         XCTAssertEqual(value, "loaded")
@@ -166,9 +166,9 @@ final class MicWatchdogTests: XCTestCase {
 
     func testDeadlineThrowsWhenOperationParksForever() async {
         do {
-            _ = try await WhisperKitEngine.withDeadline(
-                0.1,
-                timeoutError: { WhisperKitEngineError.modelLoadTimedOut("test-model", 0.1) },
+            _ = try await AsyncDeadline.run(
+                seconds: 0.1,
+                timeoutError: { ModelLoadDeadlineError.timedOut("test-model", 0.1) },
                 operation: { () -> String in
                     // Parked await that honors cancellation, standing in for a
                     // model load that never returns.
@@ -177,13 +177,12 @@ final class MicWatchdogTests: XCTestCase {
                 }
             )
             XCTFail("expected modelLoadTimedOut")
-        } catch let error as WhisperKitEngineError {
-            guard case .modelLoadTimedOut(let name, _) = error else {
+        } catch let error as ModelLoadDeadlineError {
+            guard case .timedOut(let name, _) = error else {
                 XCTFail("wrong case: \(error)")
                 return
             }
             XCTAssertEqual(name, "test-model")
-            XCTAssertTrue(error.localizedDescription.contains("retry"), "user-facing message must mention retry")
         } catch {
             XCTFail("unexpected error type: \(error)")
         }
@@ -192,9 +191,9 @@ final class MicWatchdogTests: XCTestCase {
     func testDeadlineReturnsWithoutJoiningAnOperationThatIgnoresCancellation() async {
         let startedAt = Date()
         do {
-            _ = try await WhisperKitEngine.withDeadline(
-                0.05,
-                timeoutError: { WhisperKitEngineError.modelLoadTimedOut("test-model", 0.05) },
+            _ = try await AsyncDeadline.run(
+                seconds: 0.05,
+                timeoutError: { ModelLoadDeadlineError.timedOut("test-model", 0.05) },
                 operation: { () -> String in
                     await withCheckedContinuation { continuation in
                         DispatchQueue.global().asyncAfter(deadline: .now() + 0.75) {
@@ -204,7 +203,7 @@ final class MicWatchdogTests: XCTestCase {
                 }
             )
             XCTFail("expected modelLoadTimedOut")
-        } catch is WhisperKitEngineError {
+        } catch is ModelLoadDeadlineError {
             XCTAssertLessThan(Date().timeIntervalSince(startedAt), 0.4)
         } catch {
             XCTFail("unexpected error type: \(error)")
@@ -857,4 +856,9 @@ final class MicWatchdogTests: XCTestCase {
             )
         )
     }
+}
+
+/// Stand-in timeout error for the deadline tests.
+private enum ModelLoadDeadlineError: Error {
+    case timedOut(String, TimeInterval)
 }

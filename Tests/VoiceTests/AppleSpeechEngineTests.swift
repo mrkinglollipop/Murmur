@@ -9,7 +9,6 @@ final class AppleSpeechEngineTests: XCTestCase {
         XCTAssertEqual(LocalModel.appleSpeech.rawValue, "appleSpeech")
         XCTAssertEqual(LocalModel.appleSpeech.displayName, "Apple (built in)")
         XCTAssertEqual(LocalModel.appleSpeech.engineID, .appleSpeech)
-        XCTAssertNil(LocalModel.appleSpeech.whisperKitModelID)
     }
 
     func testLocalModelCodableRoundTripsEveryStoredCase() throws {
