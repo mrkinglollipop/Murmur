@@ -147,7 +147,7 @@ final class SettingsStore: ObservableObject {
     }
 
     /// Maps a stored language (ISO 639-1 or a Gemini BCP-47 tag) back to the
-    /// ISO codes WhisperKit / xAI / ElevenLabs expect. Empty or unknown → `"en"`.
+    /// ISO codes the local engines / xAI / ElevenLabs expect. Empty or unknown → `"en"`.
     /// Never persist Gemini Auto-detect (`""`) or `en-GB` into this field —
     /// those values desync the Language picker and are invalid for other engines.
     nonisolated static func isoLanguageCode(from stored: String) -> String {
@@ -217,7 +217,7 @@ final class SettingsStore: ObservableObject {
     }
 
     /// Local/Cloud engine toggle. `false` (default) keeps transcription on
-    /// the local WhisperKit/Parakeet path; `true` routes through
+    /// the local engine path; `true` routes through
     /// `selectedCloudModel`'s provider (falling back to local if no API key
     /// is stored for it — see `ASREngineSelector.transcribeAndLog`).
     @Published var useCloudEngine: Bool {
@@ -249,7 +249,7 @@ final class SettingsStore: ObservableObject {
     }
 
     /// Master on/off for the AI cleanup pass (grammar/punctuation/filler-word
-    /// removal). Defaults to OFF (2026-07-03: streaming WhisperKit output is
+    /// removal). Defaults to OFF (2026-07-03: local engine output was
     /// already clean, and cleanup was a serial ~1.6s pass on the fast path —
     /// now opt-in via the Settings toggle rather than on by default).
     @Published var cleanupEnabled: Bool {
@@ -717,12 +717,19 @@ final class SettingsStore: ObservableObject {
             // Existing local selections win without consulting Keychain or the
             // filesystem; this is migration logic, not a reason to touch user
             // state during hydration.
-            selectedLocalModel = Self.initialLocalModel(
+            let resolvedLocalModel = Self.initialLocalModel(
                 storedRawValue: storedLocalModelRawValue,
                 hasStoredCloudSelection: false,
                 hasCloudKey: false,
                 downloadedLocalModel: nil
             )
+            selectedLocalModel = resolvedLocalModel
+            // A removed model (Whisper, 2026-12) no longer decodes and resolved
+            // to the recommended Cohere size: save that once so the old value
+            // is gone for good (didSet does not run during init).
+            if resolvedLocalModel.rawValue != storedLocalModelRawValue {
+                defaults.set(resolvedLocalModel.rawValue, forKey: Keys.selectedLocalModel)
+            }
         } else {
             let hasCloudKey = CloudProvider.allCases.contains { provider in
                 guard let key = apiKeyReader(provider.keychainAccount) else { return false }

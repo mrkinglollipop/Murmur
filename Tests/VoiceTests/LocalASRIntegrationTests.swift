@@ -6,8 +6,8 @@ import XCTest
 /// text — the path shipped to users who never configure a cloud key.
 ///
 /// Skipped unless the sentinel file `/tmp/.murmur-run-local-asr` exists, because
-/// it loads a real multi-gigabyte CoreML model from
-/// `Application Support/Voice/Models` and decodes audio — far too slow for the
+/// it loads a real multi-gigabyte Cohere Transcribe 2 model from
+/// `Application Support/Voice/Cohere` and decodes audio — far too slow for the
 /// normal suite:
 ///
 ///     touch /tmp/.murmur-run-local-asr
@@ -50,76 +50,46 @@ final class LocalASRIntegrationTests: XCTestCase {
         super.tearDown()
     }
 
-    /// The default local model must be present, loadable from Application
-    /// Support, and produce a transcript matching known input.
+    /// The default local model (the Cohere size recommended for this Mac)
+    /// must be installed, loadable, and produce a transcript matching known input.
     func testDefaultLocalModelTranscribesKnownSpeech() async throws {
         let model = LocalModel.default
-        let folder = try XCTUnwrap(
-            ModelManager.modelFolderURL(for: model),
-            "default local model has no WhisperKit folder mapping"
-        )
+        XCTAssertEqual(model.engineID, .cohere)
         try XCTSkipUnless(
-            FileManager.default.fileExists(atPath: folder.path),
+            CohereRuntime.isReady(model).ready,
             "\(model.displayName) is not downloaded — nothing to verify."
         )
+        try await assertTranscribesKnownSpeech(model)
+    }
 
-        let engine = WhisperKitEngine(
-            modelID: try XCTUnwrap(model.whisperKitModelID),
-            displayName: model.displayName,
-            localModel: model,
-            language: "en"
-        )
-
-        let transcript = try await engine.transcribe(audioURL: fixtureURL)
-        let lowered = transcript.lowercased()
-
-        XCTAssertFalse(
-            transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            "local engine returned an empty transcript"
-        )
-        // Loose containment, not equality: Whisper punctuates and capitalises
-        // on its own, and asserting an exact string would make this a flake.
-        for phrase in ["quick brown fox", "lazy dog"] {
-            XCTAssertTrue(
-                lowered.contains(phrase),
-                "expected \(phrase.debugDescription) in local transcript (got \(transcript.count) chars)"
-            )
+    /// The other downloaded Cohere size must also transcribe correctly — users
+    /// pick either in Settings. Models not on disk are skipped.
+    func testOtherDownloadedCohereModelTranscribesKnownSpeech() async throws {
+        let others = LocalModel.allCases.filter {
+            $0 != LocalModel.default && $0.engineID == .cohere && CohereRuntime.isReady($0).ready
+        }
+        try XCTSkipIf(others.isEmpty, "no other Cohere model downloaded — nothing further to verify")
+        for model in others {
+            try await assertTranscribesKnownSpeech(model)
         }
     }
 
-    /// Every *other* downloaded WhisperKit model must also transcribe
-    /// correctly — users pick any of them in Settings, and "local works" has
-    /// to mean the model they chose, not just the default. Models not on disk
-    /// are skipped, so coverage automatically tracks what is downloaded.
-    func testOtherDownloadedWhisperKitModelsTranscribeKnownSpeech() async throws {
-        let others = LocalModel.allCases.filter {
-            $0 != LocalModel.default && $0.whisperKitModelID != nil
-        }
-        var exercised: [String] = []
-        for model in others {
-            guard let folder = ModelManager.modelFolderURL(for: model),
-                  FileManager.default.fileExists(atPath: folder.path) else { continue }
-
-            let engine = WhisperKitEngine(
-                modelID: try XCTUnwrap(model.whisperKitModelID),
-                displayName: model.displayName,
-                localModel: model,
-                language: "en"
-            )
-            let transcript = try await engine.transcribe(audioURL: fixtureURL)
-            let lowered = transcript.lowercased()
-            for phrase in ["quick brown fox", "lazy dog"] {
-                XCTAssertTrue(
-                    lowered.contains(phrase),
-                    "\(model.displayName): expected \(phrase.debugDescription) in transcript (got \(transcript.count) chars)"
-                )
-            }
-            exercised.append(model.displayName)
-        }
-        try XCTSkipIf(
-            exercised.isEmpty,
-            "no non-default WhisperKit models downloaded — nothing further to verify"
+    private func assertTranscribesKnownSpeech(_ model: LocalModel) async throws {
+        let engine = CohereEngine(model: model, language: "en")
+        let transcript = try await engine.transcribe(audioURL: fixtureURL)
+        let lowered = transcript.lowercased()
+        XCTAssertFalse(
+            transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            "\(model.displayName) returned an empty transcript"
         )
+        // Loose containment, not equality: the model punctuates and
+        // capitalises on its own, and an exact string would make this a flake.
+        for phrase in ["quick brown fox", "lazy dog"] {
+            XCTAssertTrue(
+                lowered.contains(phrase),
+                "\(model.displayName): expected \(phrase.debugDescription) in transcript (got \(transcript.count) chars)"
+            )
+        }
     }
 
     // MARK: - Fixture

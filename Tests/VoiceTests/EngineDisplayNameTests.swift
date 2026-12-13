@@ -28,13 +28,18 @@ final class EngineDisplayNameTests: XCTestCase {
             EngineDisplayName.displayName(for: "cloud:xai-streaming"),
             "\(CloudProvider.xai.displayName) (streaming)"
         )
-        XCTAssertEqual(
-            EngineDisplayName.displayName(for: "whisperKit:streaming"),
-            "Whisper (streaming)"
-        )
-        XCTAssertEqual(
-            EngineDisplayName.displayName(for: "whisperKit:openai_whisper-large-v3_turbo"),
-            LocalModel.whisperLargeV3Turbo.displayName
-        )
+    }
+
+    /// Whisper was removed (2026-12); History it wrote must still read sensibly.
+    func testLegacyWhisperHistoryTagsStillRender() {
+        for tag in ["whisperKit:streaming",
+                    "whisperKit:openai_whisper-large-v3_turbo",
+                    "whisperKit:openai_whisper-large-v3",
+                    "whisperKit:distil-whisper_distil-large-v3",
+                    "whisperKit:openai_whisper-base",
+                    "whisperKit:"] {
+            XCTAssertEqual(EngineDisplayName.displayName(for: tag), "Whisper (legacy)", tag)
+        }
+        XCTAssertEqual(EngineDisplayName.legacyWhisperName, "Whisper (legacy)")
     }
 }

@@ -122,14 +122,14 @@ final class SettingsStoreCoverageTests: XCTestCase {
 
     @MainActor
     func testStoredEnumValuesAreHydrated() throws {
-        try withStore(["activationKey": "rightOption", "selectedLocalModel": LocalModel.whisperBase.rawValue,
+        try withStore(["activationKey": "rightOption", "selectedLocalModel": LocalModel.parakeetTDT06BV3.rawValue,
                        "selectedCloudModel": CloudModel.gemini35TranscribeLive.rawValue, "cleanupBackend": "xaiGrok",
                        "elevenLabsCommitStrategy": "vad", "geminiVadMode": "automatic",
                        "geminiStartSensitivity": GeminiStartSensitivity.low.rawValue,
                        "geminiEndSensitivity": GeminiEndSensitivity.low.rawValue,
                        "speakerGatingSensitivity": "high"]) { store, _ in
             XCTAssertEqual(store.activationKeyOption, .rightOption)
-            XCTAssertEqual(store.selectedLocalModel, .whisperBase)
+            XCTAssertEqual(store.selectedLocalModel, .parakeetTDT06BV3)
             XCTAssertEqual(store.selectedCloudModel, .gemini35TranscribeLive)
             XCTAssertEqual(store.cleanupBackend, .xaiGrok)
             XCTAssertEqual(store.elevenLabsCommitStrategy, .vad)

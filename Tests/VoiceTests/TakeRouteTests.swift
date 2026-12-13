@@ -68,7 +68,7 @@ final class TakeRouteTests: XCTestCase {
 
     @MainActor
     func testLocalTakeIsNotUploadedAfterSwitchingToCloud() {
-        let (cloud, local) = run(recorded: .thisMac(.whisperBase), liveCloud: .elevenLabsScribeV2Realtime)
+        let (cloud, local) = run(recorded: .thisMac(.parakeetTDT06BV3), liveCloud: .elevenLabsScribeV2Realtime)
         XCTAssertEqual(cloud, 0, "audio recorded for this Mac went to a cloud provider")
         XCTAssertEqual(local, 1)
     }
@@ -76,7 +76,7 @@ final class TakeRouteTests: XCTestCase {
     @MainActor
     func testCloudTakeStaysOnItsProviderAfterSwitchingToLocal() {
         let recorded = TakeRoute(route: .cloud, cloudModel: .elevenLabsScribeV2Realtime, server: nil,
-                                 fallbackToLocal: true, localModel: .whisperBase)
+                                 fallbackToLocal: true, localModel: .parakeetTDT06BV3)
         let (cloud, local) = run(recorded: recorded, liveCloud: nil)
         XCTAssertEqual(cloud, 1)
         XCTAssertEqual(local, 1, "a failed cloud take recovers on this Mac")
@@ -91,7 +91,7 @@ final class TakeRouteTests: XCTestCase {
     @MainActor
     func testHistoryRetryUsesTheRouteItIsGiven() {
         let (cloud, local) = run(recorded: nil, liveCloud: .elevenLabsScribeV2Realtime,
-                                 explicit: .thisMac(.whisperBase))
+                                 explicit: .thisMac(.parakeetTDT06BV3))
         XCTAssertEqual(cloud, 0)
         XCTAssertEqual(local, 1)
     }
@@ -99,8 +99,8 @@ final class TakeRouteTests: XCTestCase {
     @MainActor
     func testCurrentRouteFollowsTheSelector() {
         let selector = ASREngineSelector()
-        selector.selectedModel = .whisperBase
-        XCTAssertEqual(selector.currentTakeRoute(), .thisMac(.whisperBase))
+        selector.selectedModel = .parakeetTDT06BV3
+        XCTAssertEqual(selector.currentTakeRoute(), .thisMac(.parakeetTDT06BV3))
         let server = SelfHostedConfig.parse(address: "mini.local:8790", token: "t")!
         selector.selfHostedConfig = server
         XCTAssertEqual(selector.currentTakeRoute().route, .myMac)
@@ -114,7 +114,7 @@ final class TakeRouteTests: XCTestCase {
     @MainActor
     func testTakeRouteCacheIsCapped() {
         let pipeline = ASREngineSelector().pipeline
-        for token in UInt64(1)...40 { pipeline.rememberTakeRoute(.thisMac(.whisperBase), for: token) }
+        for token in UInt64(1)...40 { pipeline.rememberTakeRoute(.thisMac(.parakeetTDT06BV3), for: token) }
         XCTAssertLessThanOrEqual(pipeline.test_takeRoutes.count, 16)
         XCTAssertNotNil(pipeline.test_takeRoutes[40])
     }
@@ -124,8 +124,8 @@ final class TakeRouteTests: XCTestCase {
     @MainActor
     func testEndedTakeDropsItsRoute() {
         let pipeline = ASREngineSelector().pipeline
-        pipeline.rememberTakeRoute(.thisMac(.whisperBase), for: 7)
-        pipeline.rememberTakeRoute(.thisMac(.whisperBase), for: 8)
+        pipeline.rememberTakeRoute(.thisMac(.parakeetTDT06BV3), for: 7)
+        pipeline.rememberTakeRoute(.thisMac(.parakeetTDT06BV3), for: 8)
         pipeline.clearHeldCaretSnapshot(matching: 7)
         XCTAssertNil(pipeline.test_takeRoutes[7])
         XCTAssertNotNil(pipeline.test_takeRoutes[8], "other takes keep their routes")
@@ -134,7 +134,7 @@ final class TakeRouteTests: XCTestCase {
     // MARK: History "as before"
 
     private func recorded(_ id: String, server: SelfHostedConfig? = nil, preferred: CloudModel? = nil) -> TakeRoute {
-        TakeRoute.recorded(engineID: id, localModel: .whisperBase, savedServer: { server },
+        TakeRoute.recorded(engineID: id, localModel: .parakeetTDT06BV3, savedServer: { server },
                            fallbackToLocal: true, preferredCloudModel: preferred)
     }
 
@@ -143,20 +143,23 @@ final class TakeRouteTests: XCTestCase {
         XCTAssertEqual(recorded("cloud:xai-streaming").cloudModel, .xaiGrokSTT)
         XCTAssertEqual(recorded("cloud:elevenlabs-streaming").cloudModel, .elevenLabsScribeV2Realtime)
         XCTAssertEqual(recorded("cloud:elevenLabs").route, .cloud)
-        XCTAssertEqual(recorded("cloud:nonsense"), .thisMac(.whisperBase))
+        XCTAssertEqual(recorded("cloud:nonsense"), .thisMac(.parakeetTDT06BV3))
         // A take that fell back to this Mac stored the local id: retry stays here.
-        XCTAssertEqual(recorded("whisperKit-base"), .thisMac(.whisperBase))
-        XCTAssertEqual(recorded("file"), .thisMac(.whisperBase))
+        XCTAssertEqual(recorded("whisperKit-base"), .thisMac(.parakeetTDT06BV3))
+        // Whisper was removed: its old History tags retry on today's local model.
+        XCTAssertEqual(recorded("whisperKit:openai_whisper-large-v3_turbo"), .thisMac(.parakeetTDT06BV3))
+        XCTAssertEqual(recorded("whisperKit:streaming"), .thisMac(.parakeetTDT06BV3))
+        XCTAssertEqual(recorded("file"), .thisMac(.parakeetTDT06BV3))
         // Server takes go back to the saved server, or this Mac without one.
         let server = SelfHostedConfig.parse(address: "mini.local:8790", token: "t")!
         XCTAssertEqual(recorded("server:cohere", server: server).server, server)
-        XCTAssertEqual(recorded("server:cohere"), .thisMac(.whisperBase))
+        XCTAssertEqual(recorded("server:cohere"), .thisMac(.parakeetTDT06BV3))
     }
 
     func testRetryMenuWording() {
-        let local = TakeRoute.thisMac(.whisperBase)
+        let local = TakeRoute.thisMac(.parakeetTDT06BV3)
         XCTAssertEqual(local.retryTitle(asBefore: true, serverName: nil), "Retry on this Mac (as before)")
-        let cloud = TakeRoute(route: .cloud, cloudModel: .xaiGrokSTT, server: nil, fallbackToLocal: true, localModel: .whisperBase)
+        let cloud = TakeRoute(route: .cloud, cloudModel: .xaiGrokSTT, server: nil, fallbackToLocal: true, localModel: .parakeetTDT06BV3)
         XCTAssertEqual(cloud.retryTitle(asBefore: false, serverName: nil), "Retry with xAI · audio leaves this Mac")
         XCTAssertFalse(local.sameDestination(as: cloud))
         XCTAssertTrue(local.sameDestination(as: .thisMac(.cohereTranscribe2)))

@@ -8,9 +8,6 @@ enum ASREngineID: String, CaseIterable {
     /// Apple SpeechAnalyzer — on-device system speech assets.
     case appleSpeech = "appleSpeech"
 
-    /// WhisperKit — on-device CoreML Whisper. Default.
-    case whisperKit = "whisperKit"
-
     /// Parakeet — Python/MLX sidecar via `parakeet-mlx`.
     case parakeet   = "parakeet"
 
@@ -40,7 +37,7 @@ final class ASREngineSelector {
     }
 
     /// Currently active LOCAL model. Change this at runtime to switch models
-    /// (and, implicitly, engines — Parakeet vs. one of the WhisperKit sizes).
+    /// (and, implicitly, engines — Apple, Parakeet or one of the Cohere sizes).
     /// Still consulted as the fallback path when cloud mode is selected but
     /// no API key is available for the chosen provider.
     var selectedModel: LocalModel = .default
@@ -235,14 +232,11 @@ final class ASREngineSelector {
     }
 
     /// Cache of constructed engine instances, keyed by `LocalModel` (NOT just
-    /// engine family) — this is the fix for stale-cache reuse: a WhisperKit
-    /// instance is bound to one model ID for its lifetime (see
-    /// `WhisperKitEngine`), so keying only by `ASREngineID` would silently
-    /// keep serving the FIRST Whisper size ever selected regardless of which
-    /// Whisper size the user picks afterward. Keying by the specific
-    /// `LocalModel` case ensures a distinct engine instance (and distinct
-    /// CoreML load) per model, while still reusing an instance if the user
-    /// switches back to a model already loaded this session.
+    /// engine family): a Cohere engine is bound to one model size for its
+    /// lifetime, so keying only by `ASREngineID` would keep serving the first
+    /// size ever selected. Keying by the specific `LocalModel` case gives each
+    /// model its own instance, while still reusing one if the user switches
+    /// back to a model already loaded this session.
     private var engineCache: [LocalModel: any ASREngine] = [:]
 
     /// Optional dictionary-correction hook, applied to the raw transcript
@@ -340,8 +334,8 @@ final class ASREngineSelector {
 
     /// Returns a concrete engine instance for the current selection, reusing
     /// a cached instance when one already exists for that specific model.
-    /// Refreshes WhisperKit language on cache hit so a Settings language
-    /// change applies without rebuilding the CoreML engine.
+    /// Refreshes the engine's language on cache hit so a Settings language
+    /// change applies without rebuilding the engine.
     func makeEngine() -> any ASREngine {
         makeEngine(for: currentTakeRoute())
     }
@@ -368,9 +362,6 @@ final class ASREngineSelector {
     /// shadows `self.selectedModel` on purpose: a take uses its own model.
     private func localEngine(_ selectedModel: LocalModel) -> any ASREngine {
         if let cached = engineCache[selectedModel] {
-            if let wk = cached as? WhisperKitEngine {
-                wk.language = selectedLanguage
-            }
             if let apple = cached as? AppleSpeechEngine {
                 apple.language = selectedLanguage
             }
@@ -385,41 +376,10 @@ final class ASREngineSelector {
         return engine
     }
 
-    /// Whether streaming transcription is eligible right now: local mode
-    /// (not cloud — cloud providers don't expose a streaming path here) AND
-    /// the selected local model is WhisperKit-backed (Parakeet has no
-    /// streaming API in this codebase). Checked fresh on every recording
-    /// start so a live Settings change (switching models/engines mid-session)
-    /// is always respected.
-    /// Master switch for the streaming path. Currently DISABLED: WhisperKit's
-    /// `AudioStreamTranscriber` only decodes once ≥1s of NEW audio has accrued
-    /// (`guard nextBufferSeconds > 1` in its `transcribeCurrentBuffer`), so it
-    /// drops the final sub-second tail of a short push-to-talk utterance (the
-    /// truncated-tail bug). Making it correct requires a full-buffer re-decode
-    /// at release — the same cost as the file-based path — so for now the
-    /// simpler, correct file-based path (with prewarm killing the cold load and
-    /// cleanup off) is the primary. The streaming code is kept intact for a
-    /// future revisit (e.g. showing live text during speech, where the dropped
-    /// 1s tail matters less than it does for the final injected text).
-    static let streamingEnabled = false
-
-    var streamingEligible: Bool {
-        Self.streamingEnabled && cloudModel == nil && selectedModel.engineID == .whisperKit
-    }
-
-    /// Returns the current selection's engine as a `WhisperKitEngine`, or
-    /// `nil` if streaming isn't eligible (see `streamingEligible`). Reuses
-    /// the same cached instance `makeEngine()`/`transcribeAndLog` use, so the
-    /// model warm state (prewarm, loaded CoreML) is shared — no duplicate load.
-    func makeWhisperKitEngineForStreaming() -> WhisperKitEngine? {
-        guard streamingEligible else { return nil }
-        return makeEngine() as? WhisperKitEngine
-    }
-
     /// Builds an xAI Grok streaming session if — and only if — the streaming
     /// path is enabled AND the selected cloud model is xAI Grok Voice Transcribe AND a
     /// non-empty key is stored for it. Returns `nil` otherwise, in which case
-    /// the caller uses its normal (WhisperKit-streaming or file-based) path,
+    /// the caller uses its normal file-based path,
     /// and xAI (if selected) transcribes via the batch multipart POST. Checked
     /// fresh on every recording start so a live Settings change is respected.
     func makeXAIStreamingSession() -> XAIStreamingTranscriber? {
@@ -490,40 +450,22 @@ final class ASREngineSelector {
     }
 
     /// Eagerly warms the selected LOCAL model in the background so the first
-    /// dictation after launch isn't blocked on a cold CoreML load (~3s for
-    /// large-v3-turbo). No-op in cloud mode (local isn't the active path) or
+    /// dictation after launch isn't blocked on a cold model load. No-op in cloud mode (local isn't the active path) or
     /// for engines that don't need warming. Called once at launch by
     /// `AppDelegate` after settings are applied.
     func prewarmSelectedModelIfLocal() {
         guard cloudModel == nil, selfHostedConfig == nil else { return }
         let engine = makeEngine()
-        if let wk = engine as? WhisperKitEngine {
-            Task.detached(priority: .utility) { await wk.prewarm() }
-        }
         if let cohere = engine as? CohereEngine {
             Task.detached(priority: .utility) { await cohere.prewarm() }
         }
     }
 
-    /// Constructs the concrete engine backing a given `LocalModel`. Every
-    /// WhisperKit-backed case carries a non-nil `whisperKitModelID` (see
-    /// `LocalModel`); the fallback to "openai_whisper-base" only guards
-    /// against that invariant being violated in the future.
+    /// Constructs the concrete engine backing a given `LocalModel`.
     private func buildEngine(for model: LocalModel) -> any ASREngine {
         switch model.engineID {
         case .appleSpeech:
             return AppleSpeechEngine(language: selectedLanguage)
-        case .whisperKit:
-            let modelID = model.whisperKitModelID ?? {
-                logger.error("LocalModel \(model.rawValue) has engineID .whisperKit but no whisperKitModelID — falling back to base model.")
-                return "openai_whisper-base"
-            }()
-            return WhisperKitEngine(
-                modelID: modelID,
-                displayName: model.displayName,
-                localModel: model,
-                language: selectedLanguage
-            )
         case .parakeet:
             return ParakeetEngine()
         case .cohere:

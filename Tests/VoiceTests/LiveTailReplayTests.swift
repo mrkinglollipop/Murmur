@@ -132,17 +132,13 @@ final class LiveTailReplayTests: XCTestCase {
     func testDeepgramBatchTail() async throws { try await batch(DeepgramTranscriptionService(), model: .deepgramNova3) }
     func testAssemblyAIBatchTail() async throws { try await batch(AssemblyAITranscriptionService(), model: .assemblyAIUniversal3) }
 
-    func testWhisperKitTail() async throws {
+    func testCohereTail() async throws {
         let url = try fixture()
-        let model = LocalModel.whisperBase
-        let folder = try XCTUnwrap(ModelManager.modelFolderURL(for: model))
-        guard FileManager.default.fileExists(atPath: folder.path) else {
-            throw XCTSkip("Whisper base is not installed; replay does not download models.")
+        let model = LocalModel.recommendedForThisMac
+        guard CohereRuntime.isReady(model).ready else {
+            throw XCTSkip("\(model.displayName) is not installed; replay does not download models.")
         }
-        let engine = WhisperKitEngine(
-            modelID: try XCTUnwrap(model.whisperKitModelID),
-            displayName: model.displayName, localModel: model
-        )
-        assertTail(try await engine.transcribe(audioURL: url), label: "WhisperKit base")
+        let engine = CohereEngine(model: model, language: "en")
+        assertTail(try await engine.transcribe(audioURL: url), label: model.displayName)
     }
 }

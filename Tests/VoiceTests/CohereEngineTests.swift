@@ -12,8 +12,6 @@ final class CohereEngineTests: XCTestCase {
         XCTAssertEqual(LocalModel.cohereTranscribe2Nano.cohereRepoID, "mlx-community/cohere-transcribe-2.0-nano-8bit")
         XCTAssertEqual(LocalModel.cohereTranscribe2.cohereModelName, "cohere-transcribe-2.0")
         XCTAssertEqual(LocalModel.cohereTranscribe2Nano.cohereModelName, "cohere-transcribe-2.0-nano")
-        XCTAssertNil(LocalModel.cohereTranscribe2.whisperKitModelID)
-        XCTAssertNil(LocalModel.cohereTranscribe2Nano.whisperKitModelID)
     }
 
     func testOnlyCohereModelsHaveCohereRepos() {
@@ -33,8 +31,8 @@ final class CohereEngineTests: XCTestCase {
         }
     }
 
-    func testDefaultModelIsUnchanged() {
-        XCTAssertEqual(LocalModel.default, .whisperLargeV3Turbo)
+    func testDefaultModelIsTheRecommendedCohereSize() {
+        XCTAssertEqual(LocalModel.default, LocalModel.recommendedForThisMac)
     }
 
     // MARK: - Engine identity and options
@@ -637,12 +635,12 @@ final class CohereEngineTests: XCTestCase {
 
         // The lookup receives the deleted model so it can be skipped.
         var asked: LocalModel?
-        XCTAssertEqual(store.replacementIfDeleting(.cohereTranscribe2Nano, lookup: { asked = $0; return .whisperLargeV3Turbo }), .whisperLargeV3Turbo)
+        XCTAssertEqual(store.replacementIfDeleting(.cohereTranscribe2Nano, lookup: { asked = $0; return .parakeetTDT06BV3 }), .parakeetTDT06BV3)
         XCTAssertEqual(asked, .cohereTranscribe2Nano)
 
-        XCTAssertEqual(store.switchAwayFromDeleted(.cohereTranscribe2Nano, lookup: { _ in .whisperLargeV3Turbo }), .whisperLargeV3Turbo)
-        XCTAssertEqual(store.selectedLocalModel, .whisperLargeV3Turbo)
-        XCTAssertEqual(defaults.string(forKey: "voice.settings.selectedLocalModel"), LocalModel.whisperLargeV3Turbo.rawValue)
+        XCTAssertEqual(store.switchAwayFromDeleted(.cohereTranscribe2Nano, lookup: { _ in .parakeetTDT06BV3 }), .parakeetTDT06BV3)
+        XCTAssertEqual(store.selectedLocalModel, .parakeetTDT06BV3)
+        XCTAssertEqual(defaults.string(forKey: "voice.settings.selectedLocalModel"), LocalModel.parakeetTDT06BV3.rawValue)
     }
 
     // MARK: - Fixtures

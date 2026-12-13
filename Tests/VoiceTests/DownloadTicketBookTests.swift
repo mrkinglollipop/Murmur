@@ -5,29 +5,29 @@ final class DownloadTicketBookTests: XCTestCase {
 
     func testCancelledDownloadCannotRetireAReDownloadsTicket() {
         var book = DownloadTicketBook()
-        let first = book.issue(for: .whisperBase)
-        book.revoke(for: .whisperBase)          // delete() cancels
-        let second = book.issue(for: .whisperBase)  // user re-downloads
+        let first = book.issue(for: .cohereTranscribe2)
+        book.revoke(for: .cohereTranscribe2)          // delete() cancels
+        let second = book.issue(for: .cohereTranscribe2)  // user re-downloads
 
         // The first task's late catch/cleanup must be ignored...
-        XCTAssertFalse(book.isCurrent(first, for: .whisperBase))
-        XCTAssertFalse(book.retire(first, for: .whisperBase))
+        XCTAssertFalse(book.isCurrent(first, for: .cohereTranscribe2))
+        XCTAssertFalse(book.retire(first, for: .cohereTranscribe2))
         // ...and must not have disturbed the re-download.
-        XCTAssertTrue(book.isCurrent(second, for: .whisperBase))
-        XCTAssertTrue(book.retire(second, for: .whisperBase))
+        XCTAssertTrue(book.isCurrent(second, for: .cohereTranscribe2))
+        XCTAssertTrue(book.retire(second, for: .cohereTranscribe2))
     }
 
     func testTicketsAreScopedPerModel() {
         var book = DownloadTicketBook()
-        let base = book.issue(for: .whisperBase)
-        book.revoke(for: .whisperLargeV3)
-        XCTAssertTrue(book.isCurrent(base, for: .whisperBase))
+        let base = book.issue(for: .cohereTranscribe2)
+        book.revoke(for: .cohereTranscribe2Nano)
+        XCTAssertTrue(book.isCurrent(base, for: .cohereTranscribe2))
     }
 
     func testRetireIsOneShot() {
         var book = DownloadTicketBook()
-        let id = book.issue(for: .whisperBase)
-        XCTAssertTrue(book.retire(id, for: .whisperBase))
-        XCTAssertFalse(book.retire(id, for: .whisperBase))
+        let id = book.issue(for: .cohereTranscribe2)
+        XCTAssertTrue(book.retire(id, for: .cohereTranscribe2))
+        XCTAssertFalse(book.retire(id, for: .cohereTranscribe2))
     }
 }

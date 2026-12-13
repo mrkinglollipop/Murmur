@@ -11,7 +11,7 @@ the Linux cloud VM. It targets macOS 26.0 and depends on macOS-exclusive
 tooling and frameworks:
 
 - `xcodegen` + `xcodebuild` (Xcode) — not available on Linux
-- AppKit, SwiftUI Liquid Glass, WhisperKit / CoreML, CGEvent HID taps, Keychain,
+- AppKit, SwiftUI Liquid Glass, CGEvent HID taps, Keychain,
   TCC / Accessibility
 - Parakeet sidecar (`Resources/parakeet_transcribe.py`) via `parakeet-mlx`
   (Apple MLX / Metal)

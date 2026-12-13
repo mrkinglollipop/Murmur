@@ -23,7 +23,7 @@ feature — the palette and Liquid Glass surfaces are tuned for a single look.
 - **Push-to-talk** — global activation (fn / Globe or Right Option) via a HID-level event tap
 - **Toggle-lock** — double-tap the activation key for hands-free recording
 - **Live HUD** — waveform feedback while you hold the key
-- **Local or cloud ASR** — Cohere Transcribe 2 on-device by default (Large with 16 GB or more, Nano below), WhisperKit also available; optional BYO cloud keys (xAI, ElevenLabs, Gemini, Meta Muse)
+- **Local or cloud ASR** — Cohere Transcribe 2 on-device by default (Large with 16 GB or more, Nano below); optional BYO cloud keys (xAI, ElevenLabs, Gemini, Meta Muse)
 - **Cleanup** — optional grammar / punctuation cleanup (on-device Apple Intelligence or cloud LLM), plus a separate **Remove filler words** toggle that works with every engine
 - **Voice edit** — select text, hold ⇧ with the dictation key, and speak an instruction
 - **Speaker gating** — optional "Focus on my voice" using an enrolled voice profile (experimental)
@@ -109,14 +109,12 @@ Grant under **System Settings → Privacy & Security**. Quit and relaunch Murmur
 |-------|--------|-------|
 | Cohere Transcribe 2 (MLX) | Python worker (`mlx-audio`) | Default on Macs with 16 GB or more. 2B, 14 languages; ~2.6 GB download |
 | Cohere Transcribe 2 Nano (MLX) | Python worker (`mlx-audio`) | Default below 16 GB. 450M, 14 languages; ~0.6 GB |
-| Whisper large-v3-turbo | WhisperKit (CoreML) | ~1.6 GB |
-| Whisper large-v3 | WhisperKit | |
-| distil-whisper large-v3 | WhisperKit | |
-| Whisper base | WhisperKit | Smaller / faster |
 | Parakeet TDT 0.6B v3 | Python sidecar | Requires `pip install parakeet-mlx` |
 | Apple (built in) | macOS SpeechAnalyzer | System-managed speech assets; nothing to download here |
 
-The first Cohere download also sets up a one-time ~150 MB runtime. Setup offers the default and lets you pick another; manage models in **Settings → Engine → Local Model**. Model files live under `~/Library/Application Support/Voice/Models/`.
+The first Cohere download also sets up a one-time ~150 MB runtime. Setup offers the default and lets you pick another; manage models in **Settings → Engine → Local Model**. Cohere's runtime and model files live under `~/Library/Application Support/Voice/Cohere/`.
+
+Whisper (WhisperKit) was removed: anyone who had a Whisper model selected moves to the recommended Cohere size on their next launch, and the old Whisper files under `~/Library/Application Support/Voice/Models/` are deleted in the background.
 
 ### Cloud (bring your own key)
 
@@ -166,7 +164,6 @@ Configure under **Settings → Text → Cleanup**. **Remove filler words** (um, 
 |----------|----------|
 | `~/Library/Application Support/Voice/` | History (plus `history.usage.json`, the lifetime Insights counters), dictionary, snippets, transforms, style, `voice-profile.json`, `scratchpad.json`, `corrections-log.json`, and `blocklist.json` |
 | `~/Library/Application Support/Voice/Recordings/` | Short retained captures for retry |
-| `~/Library/Application Support/Voice/Models/` | WhisperKit cache |
 | `*.corrupt.<timestamp>` next to a data file | A copy kept when Murmur could not read some or all of that file; Murmur shows a notice when it happens |
 | `~/Library/Application Support/Voice/Cohere/` | Cohere runtime (private Python venv) and model weights |
 | Temporary directory | Ephemeral capture files (removed after success) |
@@ -203,4 +200,4 @@ Questions and ideas: GitHub Issues. Security reports: **Security → Report a vu
 
 ## Acknowledgements
 
-Bundled components include WhisperKit, Sparkle, FluidAudio, Swift Crypto (BoringSSL), and the EB Garamond / Figtree fonts. License texts ship in the app and under [`Resources/Licenses/`](Resources/Licenses/).
+Bundled components include Sparkle, FluidAudio, Swift Crypto (BoringSSL), and the EB Garamond / Figtree fonts. License texts ship in the app and under [`Resources/Licenses/`](Resources/Licenses/).

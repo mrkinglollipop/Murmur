@@ -16,7 +16,7 @@ final class EngineSwitchDownloadTests: XCTestCase {
         let store = SettingsStore(defaults: defaults, profileDirectory: directory, apiKeyLookup: { _ in nil })
         store.modelManager = manager
 
-        let models: [LocalModel] = [.cohereTranscribe2, .whisperBase]
+        let models: [LocalModel] = [.cohereTranscribe2, .cohereTranscribe2Nano]
         let tasks = models.map { _ in Task<Void, Never> { try? await Task.sleep(nanoseconds: 60_000_000_000) } }
         defer { tasks.forEach { $0.cancel() } }
         for (model, task) in zip(models, tasks) {

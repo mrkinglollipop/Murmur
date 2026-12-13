@@ -1498,7 +1498,7 @@ final class AudioRecorder {
 
     /// Loudest raw per-buffer RMS seen during the current recording, updated on
     /// the audio thread inside `publishLevel` (under `levelLock`). Read at stop
-    /// to gate out silent recordings BEFORE they reach the ASR: Whisper-family
+    /// to gate out silent recordings BEFORE they reach the ASR: speech
     /// models were trained on subtitled video and hallucinate stock captions
     /// ("thank you", "thanks for watching") on near-silence, so a hold with no
     /// real speech must inject nothing rather than a dreamed phrase.
@@ -1536,7 +1536,7 @@ final class AudioRecorder {
     /// (`recordingHadSpeech`) so it can be tuned from real data.
     private static let speechRMSThreshold: Float = 0.007
 
-    /// xAI / WhisperKit streaming session state and start/stop decisions.
+    /// Cloud streaming session state and start/stop decisions.
     private let streamingCoordinator: StreamingCoordinator
 
     /// Off-main queue for concatenating buffers, writing CAF, and retention copy.
@@ -1638,9 +1638,9 @@ final class AudioRecorder {
     }
 
     /// Promotes pending → active when mic/stream capture actually begins.
-    /// Idempotent: a second call with nil pending (WhisperKit stream-start
-    /// promote, then async fallback → `startMicCapture`) must not wipe an
-    /// already-active session token.
+    /// Idempotent: a second call with nil pending (a stream-start promote,
+    /// then a fallback → `startMicCapture`) must not wipe an already-active
+    /// session token.
     private func promotePendingHeldCaretToActive() {
         let next = Self.heldCaretTokensAfterPromote(
             active: activeHeldCaretToken,
@@ -1845,7 +1845,7 @@ final class AudioRecorder {
     }
 
     /// Testable seam: promote is a no-op when pending is nil so an already-
-    /// active token survives WhisperKit fallback re-entry.
+    /// active token survives a fallback re-entry.
     internal static func heldCaretTokensAfterPromote(
         active: UInt64?,
         pending: UInt64?
@@ -2233,8 +2233,8 @@ final class AudioRecorder {
     }
 
     /// Testable seam: begin a gate recording session only while the hold is
-    /// still wanted. Mirrors WhisperKit's `guard wantsRecording()` before
-    /// late fallback so a permission/async start that lost the race to
+    /// still wanted (`guard wantsRecording()` before a late fallback), so a
+    /// permission/async start that lost the race to
     /// `stopRecording` cannot re-activate telemetry "listening…".
     /// Does **not** let sticky `isStopping` block a still-wanted re-press.
     @discardableResult
@@ -2303,20 +2303,6 @@ final class AudioRecorder {
             return
         }
 
-        if streamingCoordinator.tryStartWhisperKit(
-            asrSelector: asrSelector,
-            wantsRecording: { [weak self] in self?.wantsRecording ?? false },
-            levelCallback: { [weak self] level in self?.hud.pushLevel(level) },
-            fallbackToFileBased: { [weak self] in self?.startMicCapture() }
-        ) {
-            // WhisperKit owns the mic — still poll secure input mid-hold.
-            // No AVAudioEngine success callback on this path; announce now.
-            announceListeningIfNeeded()
-            promotePendingHeldCaretToActive()
-            startSecureInputPollTimer()
-            return
-        }
-
         vlog("doStart — streaming ineligible, using file-based path")
         startMicCapture()
     }
@@ -2328,7 +2314,7 @@ final class AudioRecorder {
     /// transcribe. One mic engine backs both paths so the live pill animates
     /// identically regardless of which transcription backend is active.
     private func startMicCapture(isWatchdogRetry: Bool = false, excluding failedDeviceID: AudioDeviceID? = nil) {
-        // Defense in depth for WhisperKit fallback / late doStart: do not
+        // Defense in depth for a late fallback / doStart: do not
         // begin a gate session (or start the engine) after the hold ended.
         // Keyed on wantsRecording only — sticky isStopping from a prior
         // doStop must not block a still-wanted re-press.
@@ -3520,32 +3506,6 @@ final class AudioRecorder {
                     sessionHeldSnapshot: sessionHold.snapshot,
                     sessionHeldFrontmostPID: sessionHold.pid
                 )
-            }
-        ) {
-            return
-        }
-
-        if streamingCoordinator.handleStopWhisperKit(
-            onEmpty: { [weak self] in
-                self?.finishDiscardedHold(
-                    reason: "stream-empty",
-                    engineID: "whisperKit:streaming",
-                    sessionHeldToken: sessionHold.token
-                )
-            },
-            onSuccess: { [weak self] text in
-                self?.asrSelector.logStreamedTranscription(
-                    text: text,
-                    engineID: "whisperKit:streaming",
-                    sessionHeldToken: sessionHold.token,
-                    sessionHeldSnapshot: sessionHold.snapshot,
-                    sessionHeldFrontmostPID: sessionHold.pid
-                ) { [weak self] result in
-                    self?.finishHUDAfterPipeline(
-                        result: result,
-                        sessionHeldToken: sessionHold.token
-                    )
-                }
             }
         ) {
             return
