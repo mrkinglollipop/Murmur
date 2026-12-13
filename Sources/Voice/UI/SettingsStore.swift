@@ -227,6 +227,10 @@ final class SettingsStore: ObservableObject {
             // The server is used only while the engine is Local
             // (`EngineRouteStore`), so its config follows this switch.
             applySelfHostedSettings()
+            // Launch skips the local download while Cloud is on, so switching
+            // back to Local fetches the selected model if it is missing (e.g.
+            // a Whisper choice that moved to Cohere and lost its old files).
+            if !useCloudEngine { ensureSelectedModelDownloaded() }
         }
     }
 
