@@ -377,14 +377,15 @@ enum ServerDiagnosis {
         do {
             let info = try await SelfHostedTranscriptionService(config: config, session: session).check()
             readiness = ModelReadiness(checkResponse: info)
-            // The server accepts this Mac again: drop "needs pairing".
-            SelfHostedConnection.clearRefused(defaults)
+            // The server accepts this Mac again: drop "needs pairing". A
+            // superseded run writes nothing (like `set`).
+            if !Task.isCancelled { SelfHostedConnection.clearRefused(defaults) }
             set(3, .passed(""))
         } catch let error as SelfHostedError {
             if error.needsRepair { set(3, .failed(.repairNeeded(serverName))) }
             else if error.unreachable { set(3, .failed(.unreachable(serverName))) }
             else if error.status == 401 {
-                SelfHostedConnection.noteRefused(defaults)
+                if !Task.isCancelled { SelfHostedConnection.noteRefused(defaults) }
                 // A typed token was never a pairing: "the pairing was removed"
                 // would send the person looking for a Remove that never happened.
                 set(3, .failed(config.pairedWithApp ? .notPaired(serverName) : .notAccepted(serverName)))

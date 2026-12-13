@@ -252,6 +252,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         ]
 
         serverFallbackObservers.append(
+            // A dictation (fallback on or off) or Check connection found the
+            // server refusing this Mac, or accepting it again: the engine
+            // line and the re-pairing line follow at once.
+            NotificationCenter.default.addObserver(forName: .murmurServerRefusalChanged, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let title = Self.refusalMenuTitle(current: self.serverFallbackMenuTitle, defaults: VoiceDefaults.shared)
+                    if title != self.serverFallbackMenuTitle {
+                        self.serverFallbackMenuTitle = title
+                        self.rebuildStatusMenu()
+                    }
+                    self.refreshEngineMenuLine()
+                }
+            })
+        serverFallbackObservers.append(
             // The paired server moved (new port or host): use the new address.
             NotificationCenter.default.addObserver(forName: .murmurServerAddressFollowed, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.settingsStore.applySelfHostedSettings() }
@@ -686,6 +701,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
               defaults.string(forKey: SelfHostedConnection.addressKey) != nil,
               SelfHostedConnection.isRefused(defaults) else { return nil }
         return serverRepairMenuLine
+    }
+
+    /// The fallback line after the refusal flag flips: the repair line while
+    /// refused; once accepted again, a repair line goes and any other stays.
+    nonisolated static func refusalMenuTitle(current: String?, defaults: UserDefaults) -> String? {
+        if let refused = launchServerMenuTitle(defaults) { return refused }
+        return current == serverRepairMenuLine ? nil : current
     }
 
     /// "Downloading Whisper large-v3-turbo · 42%" while any local model is

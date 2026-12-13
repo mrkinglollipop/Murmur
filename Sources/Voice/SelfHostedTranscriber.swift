@@ -248,6 +248,9 @@ extension Notification.Name {
     /// Posted when a dictation was transcribed by the server (clears the
     /// menu-bar fallback line).
     static let murmurServerAnswered = Notification.Name("MurmurServerAnswered")
+    /// Posted when `SelfHostedConnection.refusedKey` flips (object: the
+    /// defaults it was written to). May arrive on any thread.
+    static let murmurServerRefusalChanged = Notification.Name("MurmurServerRefusalChanged")
     /// Posted when the user edits the server settings (clears the menu line).
     static let murmurServerSettingsChanged = Notification.Name("MurmurServerSettingsChanged")
     /// Posted when the Local/Cloud switch or the server switch changes where
@@ -274,8 +277,16 @@ enum SelfHostedConnection {
     static let refusedKey = "voice.settings.selfHostedRefused"
 
     static func isRefused(_ defaults: UserDefaults) -> Bool { defaults.bool(forKey: refusedKey) }
-    static func noteRefused(_ defaults: UserDefaults) { defaults.set(true, forKey: refusedKey) }
-    static func clearRefused(_ defaults: UserDefaults) { defaults.removeObject(forKey: refusedKey) }
+    /// Both post `.murmurServerRefusalChanged` when the value actually
+    /// changes, so the menu bar and an open server card follow at once.
+    static func noteRefused(_ defaults: UserDefaults) { setRefused(true, defaults) }
+    static func clearRefused(_ defaults: UserDefaults) { setRefused(false, defaults) }
+
+    private static func setRefused(_ value: Bool, _ defaults: UserDefaults) {
+        guard isRefused(defaults) != value else { return }
+        if value { defaults.set(true, forKey: refusedKey) } else { defaults.removeObject(forKey: refusedKey) }
+        NotificationCenter.default.post(name: .murmurServerRefusalChanged, object: defaults)
+    }
 
     /// Paired with a Murmur app. Builds from before the flag existed only
     /// recorded the paired server's id, which means the same thing.

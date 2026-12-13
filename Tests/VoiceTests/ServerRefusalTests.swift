@@ -169,6 +169,52 @@ final class ServerRefusalTests: XCTestCase {
         XCTAssertNil(AppDelegate.launchServerMenuTitle(defaults), "Cloud is the route: the server isn't used")
     }
 
+    func testRefusalChangePostsOnlyWhenItFlips() {
+        final class Count: @unchecked Sendable { var value = 0 }
+        let posts = Count()
+        let token = NotificationCenter.default.addObserver(
+            forName: .murmurServerRefusalChanged, object: defaults, queue: nil) { _ in posts.value += 1 }
+        defer { NotificationCenter.default.removeObserver(token) }
+        SelfHostedConnection.noteRefused(defaults)
+        SelfHostedConnection.noteRefused(defaults)
+        XCTAssertEqual(posts.value, 1)
+        SelfHostedConnection.clearRefused(defaults)
+        SelfHostedConnection.clearRefused(defaults)
+        XCTAssertEqual(posts.value, 2)
+    }
+
+    func testRefusalWithoutFallbackStillTellsTheMenuAndCard() async {
+        RefusalURLProtocol.script(["v1/audio/transcriptions": 401])
+        let changed = expectation(forNotification: .murmurServerRefusalChanged, object: defaults)
+        _ = try? await engine(fallback: false).transcribe(audioURL: audio)
+        await fulfillment(of: [changed], timeout: 1)
+    }
+
+    func testMenuLineFollowsTheRefusalBothWays() {
+        defaults.set("http://mini.local:8790", forKey: SelfHostedConnection.addressKey)
+        defaults.set(true, forKey: SelfHostedConnection.useKey)
+        SelfHostedConnection.noteRefused(defaults)
+        XCTAssertEqual(AppDelegate.refusalMenuTitle(current: nil, defaults: defaults), AppDelegate.serverRepairMenuLine)
+        SelfHostedConnection.clearRefused(defaults)
+        XCTAssertNil(AppDelegate.refusalMenuTitle(current: AppDelegate.serverRepairMenuLine, defaults: defaults))
+        XCTAssertEqual(AppDelegate.refusalMenuTitle(current: AppDelegate.serverFallbackMenuLine, defaults: defaults),
+                       AppDelegate.serverFallbackMenuLine, "an unreachable line isn't the refusal's to clear")
+    }
+
+    @MainActor
+    func testCancelledCheckWritesNothing() async {
+        RefusalURLProtocol.script(["v1/check": 401])
+        let d = defaults!
+        let config = legacyConfig
+        let run = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await ServerDiagnosis.run(config: config, serverName: "Mini",
+                                      session: RefusalURLProtocol.session(), defaults: d) { _ in }
+        }
+        await run.value
+        XCTAssertFalse(SelfHostedConnection.isRefused(d))
+    }
+
     func testHUDSaysNeedsPairingNotUnreachable() {
         XCTAssertEqual(RecordingHUD.successCaption(correctionCount: 0, usedLocalFallback: true, needsPairing: true),
                        RecordingHUD.pairingFallbackCaption)

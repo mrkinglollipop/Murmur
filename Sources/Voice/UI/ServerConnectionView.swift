@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 /// Settings → My Mac Server, and the onboarding server step.
 ///
@@ -117,11 +118,10 @@ private struct UseAnotherMacView: View {
             serverName = VoiceDefaults.shared.string(forKey: MacShare.pairedServerNameKey)
             settingsStore.applySelfHostedSettings()
         }
-        // A dictation the server turned down (or one it answered) while Settings is open.
-        .onReceive(NotificationCenter.default.publisher(for: .murmurServerFellBack)) { _ in
-            refused = SelfHostedConnection.isRefused(VoiceDefaults.shared)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .murmurServerAnswered)) { _ in
+        // A dictation or check the server turned down (or later accepted)
+        // while Settings is open, with or without the local fallback.
+        .onReceive(NotificationCenter.default.publisher(for: .murmurServerRefusalChanged)
+            .receive(on: DispatchQueue.main)) { _ in
             refused = SelfHostedConnection.isRefused(VoiceDefaults.shared)
         }
         .onChange(of: enabled) { _, _ in persist() }
@@ -257,10 +257,7 @@ private struct UseAnotherMacView: View {
         let config = self.config
         let name = displayName
         diagnosis = Task { @MainActor in
-            await ServerDiagnosis.run(config: config, serverName: name) {
-                steps = $0
-                refused = SelfHostedConnection.isRefused(VoiceDefaults.shared)
-            }
+            await ServerDiagnosis.run(config: config, serverName: name) { steps = $0 }
         }
     }
 
