@@ -230,7 +230,15 @@ final class SettingsStore: ObservableObject {
             // Launch skips the local download while Cloud is on, so switching
             // back to Local fetches the selected model if it is missing (e.g.
             // a Whisper choice that moved to Cohere and lost its old files).
-            if !useCloudEngine { ensureSelectedModelDownloaded() }
+            // Only on a real Cloud -> Local change, and only when this Mac's
+            // model will actually be used: re-asserting "not Cloud"
+            // (onboarding Skip, pairing) must not start a multi-GB download.
+            if Self.shouldFetchLocalModel(
+                wasCloud: oldValue, isCloud: useCloudEngine,
+                route: engineRoute,
+                serverFallback: SelfHostedConnection.fallbackEnabled(defaults)) {
+                ensureSelectedModelDownloaded()
+            }
         }
     }
 
@@ -1353,6 +1361,20 @@ final class SettingsStore: ObservableObject {
         guard let replacement = replacementIfDeleting(model, lookup: lookup) else { return nil }
         selectedLocalModel = replacement
         return replacement
+    }
+
+    /// Whether a Local/Cloud switch change should fetch the selected local
+    /// model: only a true Cloud -> Local change, and only when this Mac's
+    /// model is the route or the server's fallback.
+    nonisolated static func shouldFetchLocalModel(
+        wasCloud: Bool, isCloud: Bool, route: EngineRoute, serverFallback: Bool
+    ) -> Bool {
+        guard wasCloud, !isCloud else { return false }
+        switch route {
+        case .thisMac: return true
+        case .myMac: return serverFallback
+        case .cloud: return false
+        }
     }
 
     private func ensureSelectedModelDownloaded() {

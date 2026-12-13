@@ -128,6 +128,12 @@ final class PairingV2KeysTests: XCTestCase {
     func testDeviceNameIsCappedTheSameOnBothSides() {
         XCTAssertEqual(PairingV2.deviceName(String(repeating: "x", count: 100)).count, 60)
         XCTAssertEqual(PairingV2.deviceName(nil), "Mac")
+        // A space at the cut point must not make the server's second pass
+        // differ from the name the client hashed.
+        let spaced = String(repeating: "a", count: 59) + " tail of a long name"
+        let once = PairingV2.deviceName(spaced)
+        XCTAssertEqual(PairingV2.deviceName(once), once)
+        XCTAssertFalse(once.hasSuffix(" "))
         XCTAssertEqual(PairingV2.deviceName("  "), "Mac")
     }
 }

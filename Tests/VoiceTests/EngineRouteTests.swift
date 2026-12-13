@@ -141,4 +141,16 @@ final class EngineRouteTests: XCTestCase {
         store.removeAPIKey(for: .xai)
         XCTAssertEqual(seen.last, false)
     }
+
+    // Leaving Cloud fetches the local model only on a real change, and only
+    // when this Mac's model will be used. Re-asserting Local (onboarding
+    // Skip, pairing) must not start a download.
+    func testLocalModelFetchOnlyOnRealCloudToLocalChange() {
+        typealias S = SettingsStore
+        XCTAssertTrue(S.shouldFetchLocalModel(wasCloud: true, isCloud: false, route: .thisMac, serverFallback: false))
+        XCTAssertFalse(S.shouldFetchLocalModel(wasCloud: false, isCloud: false, route: .thisMac, serverFallback: true))
+        XCTAssertFalse(S.shouldFetchLocalModel(wasCloud: false, isCloud: true, route: .cloud, serverFallback: true))
+        XCTAssertFalse(S.shouldFetchLocalModel(wasCloud: true, isCloud: false, route: .myMac, serverFallback: false))
+        XCTAssertTrue(S.shouldFetchLocalModel(wasCloud: true, isCloud: false, route: .myMac, serverFallback: true))
+    }
 }
