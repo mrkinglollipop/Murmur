@@ -243,6 +243,7 @@ final class SettingsStore: ObservableObject {
             localModelName: selectedLocalModel.displayName,
             serverName: name,
             serverNeedsRepair: saved?.needsRepair == true,
+            serverRefused: saved != nil && SelfHostedConnection.isRefused(defaults),
             serverFallbackToLocal: SelfHostedConnection.fallbackEnabled(defaults),
             cloudProviderName: selectedCloudModel.provider.shortName,
             cloudKeyPresent: hasAPIKey(for: selectedCloudModel.provider)))

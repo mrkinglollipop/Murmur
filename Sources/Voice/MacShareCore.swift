@@ -474,6 +474,16 @@ struct ServerProblem: Equatable {
             fixes: [.pairAgain])
     }
 
+    /// Not paired (an Advanced or older saved token) and the server turned
+    /// it down. Most often the address now belongs to a Mac running Murmur's
+    /// Share this Mac, which only takes paired Macs.
+    static func notAccepted(_ name: String) -> ServerProblem {
+        ServerProblem(
+            title: "\(name) didn't accept this Mac.",
+            detail: "This Mac has a saved token but isn't paired. If \(name) runs Murmur, press Pair a new Mac there, then press Pair again here and enter the code. If it runs the Terminal server, check the token under Advanced. Until then, dictation uses this Mac if that's turned on.",
+            fixes: [.pairAgain, .useThisMac])
+    }
+
     /// Paired, but this Mac can't read the key that encrypts its dictation.
     static func repairNeeded(_ name: String) -> ServerProblem {
         ServerProblem(

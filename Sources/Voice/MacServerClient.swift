@@ -255,6 +255,7 @@ enum MacServerPairing {
         defaults.set(result.serverID, forKey: MacShare.pairedServerIDKey)
         defaults.set(result.name, forKey: MacShare.pairedServerNameKey)
         defaults.set(true, forKey: SelfHostedConnection.pairedKey)
+        SelfHostedConnection.clearRefused(defaults)
         // Pairing is choosing that Mac: turn the server on and the engine
         // to Local, or Cloud would keep outranking it.
         defaults.set(true, forKey: SelfHostedConnection.useKey)
@@ -269,7 +270,7 @@ enum MacServerPairing {
             vlog("self-hosted: pairing key delete failed; server mode is off")
         }
         for key in [SelfHostedConnection.addressKey, MacShare.pairedServerIDKey, MacShare.pairedServerNameKey,
-                    SelfHostedConnection.pairedKey] {
+                    SelfHostedConnection.pairedKey, SelfHostedConnection.refusedKey] {
             defaults.removeObject(forKey: key)
         }
     }
@@ -328,6 +329,7 @@ enum ServerDiagnosis {
     @MainActor
     static func run(config: SelfHostedConfig?, serverName: String,
                     session: URLSession = HTTPClient.session,
+                    defaults: UserDefaults = VoiceDefaults.shared,
                     update: @escaping @MainActor ([DiagnosisStep]) -> Void) async {
         var steps = initialSteps()
         // A superseded run (re-run, Find it again, card closed) must not
@@ -375,11 +377,18 @@ enum ServerDiagnosis {
         do {
             let info = try await SelfHostedTranscriptionService(config: config, session: session).check()
             readiness = ModelReadiness(checkResponse: info)
+            // The server accepts this Mac again: drop "needs pairing".
+            SelfHostedConnection.clearRefused(defaults)
             set(3, .passed(""))
         } catch let error as SelfHostedError {
             if error.needsRepair { set(3, .failed(.repairNeeded(serverName))) }
             else if error.unreachable { set(3, .failed(.unreachable(serverName))) }
-            else if error.status == 401 { set(3, .failed(.notPaired(serverName))) }
+            else if error.status == 401 {
+                SelfHostedConnection.noteRefused(defaults)
+                // A typed token was never a pairing: "the pairing was removed"
+                // would send the person looking for a Remove that never happened.
+                set(3, .failed(config.pairedWithApp ? .notPaired(serverName) : .notAccepted(serverName)))
+            }
             else { set(3, .failed(.failed(serverName, status: error.status ?? -1))) }
             return
         } catch {

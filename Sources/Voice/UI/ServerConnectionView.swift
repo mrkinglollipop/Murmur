@@ -67,6 +67,8 @@ private struct UseAnotherMacView: View {
     @State private var draftToken = (try? KeychainStore().readKey(for: SelfHostedConnection.tokenAccount)) ?? ""
     /// Paired with a Murmur app (kept apart from the token, see `SelfHostedConnection`).
     @State private var paired = SelfHostedConnection.isPaired(VoiceDefaults.shared)
+    /// The server turned this Mac's last dictation down (see `SelfHostedConnection.refusedKey`).
+    @State private var refused = SelfHostedConnection.isRefused(VoiceDefaults.shared)
     /// A Keychain write or delete that didn't happen.
     @State private var saveError: String?
     @State private var serverName = VoiceDefaults.shared.string(forKey: MacShare.pairedServerNameKey)
@@ -115,11 +117,21 @@ private struct UseAnotherMacView: View {
             serverName = VoiceDefaults.shared.string(forKey: MacShare.pairedServerNameKey)
             settingsStore.applySelfHostedSettings()
         }
+        // A dictation the server turned down (or one it answered) while Settings is open.
+        .onReceive(NotificationCenter.default.publisher(for: .murmurServerFellBack)) { _ in
+            refused = SelfHostedConnection.isRefused(VoiceDefaults.shared)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .murmurServerAnswered)) { _ in
+            refused = SelfHostedConnection.isRefused(VoiceDefaults.shared)
+        }
         .onChange(of: enabled) { _, _ in persist() }
         .onChange(of: fallback) { _, _ in persist() }
     }
 
     // Connected
+
+    /// The pairing key is unusable, or the server turned this Mac down.
+    private var needsPairing: Bool { config?.needsRepair == true || refused }
 
     /// Cloud is the engine, so this server isn't used whatever its switch says.
     private var underCloud: Bool { dimsUnderCloud && settingsStore.useCloudEngine }
@@ -128,8 +140,9 @@ private struct UseAnotherMacView: View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    Circle().fill(enabled && !underCloud ? Theme.successGreen : Theme.textSecondary).frame(width: 7, height: 7)
-                    Text(ServerCardCopy.headline(name: displayName, enabled: enabled, underCloud: underCloud))
+                    Circle().fill(enabled && !underCloud && !needsPairing ? Theme.successGreen : Theme.textSecondary).frame(width: 7, height: 7)
+                    Text(ServerCardCopy.headline(name: displayName, enabled: enabled, underCloud: underCloud,
+                                                 paired: config?.pairedWithApp == true, needsPairing: needsPairing))
                         .font(Theme.body(12.5, weight: .semibold))
                         .foregroundColor(Theme.textPrimary)
                 }
@@ -149,10 +162,12 @@ private struct UseAnotherMacView: View {
                     .background(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).fill(Theme.amberBg))
                     .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadiusCompact).stroke(Theme.amberBorder, lineWidth: 0.5))
             }
-            if config?.needsRepair == true {
+            if needsPairing {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Re-pair needed").font(Theme.body(11.5, weight: .semibold)).foregroundColor(Theme.textPrimary)
-                    Text("This Mac can't read its pairing key for \(displayName), so it isn't sending any audio there. Press Pair a new Mac on \(displayName), then Pair again here.")
+                    Text(config?.needsRepair == true ? "Re-pair needed" : "Pairing needed")
+                        .font(Theme.body(11.5, weight: .semibold)).foregroundColor(Theme.textPrimary)
+                    Text(ServerCardCopy.pairingNeededDetail(name: displayName, keyUnreadable: config?.needsRepair == true,
+                                                            fallback: fallback, paired: config?.pairedWithApp == true))
                         .font(Theme.body(10.5)).foregroundColor(Theme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                     fixButton(.pairAgain)
@@ -242,7 +257,10 @@ private struct UseAnotherMacView: View {
         let config = self.config
         let name = displayName
         diagnosis = Task { @MainActor in
-            await ServerDiagnosis.run(config: config, serverName: name) { steps = $0 }
+            await ServerDiagnosis.run(config: config, serverName: name) {
+                steps = $0
+                refused = SelfHostedConnection.isRefused(VoiceDefaults.shared)
+            }
         }
     }
 
@@ -356,6 +374,7 @@ private struct UseAnotherMacView: View {
                 draftAddress = address
                 draftToken = token
                 paired = true
+                refused = false
                 saveError = nil
                 serverName = result.name
                 enabled = true
@@ -381,6 +400,7 @@ private struct UseAnotherMacView: View {
         draftAddress = ""
         draftToken = ""
         paired = false
+        refused = false
         saveError = nil
         serverName = nil
         enabled = false
@@ -418,6 +438,8 @@ private struct UseAnotherMacView: View {
                         VoiceDefaults.shared.removeObject(forKey: MacShare.pairedServerIDKey)
                         VoiceDefaults.shared.removeObject(forKey: MacShare.pairedServerNameKey)
                         VoiceDefaults.shared.removeObject(forKey: SelfHostedConnection.pairedKey)
+                        SelfHostedConnection.clearRefused(VoiceDefaults.shared)
+                        refused = false
                         paired = false
                         serverName = nil
                         choosingNew = false
@@ -613,9 +635,24 @@ private struct ShareThisMacView: View {
 
 /// Server card wording (option B), pure so it is testable.
 enum ServerCardCopy {
-    static func headline(name: String, enabled: Bool, underCloud: Bool) -> String {
-        guard enabled else { return "\(name) is paired but turned off" }
-        return underCloud ? "\(name) is paired" : "Dictating with \(name)"
+    /// `paired` is false for an Advanced address + token: never call that
+    /// "paired". `needsPairing` wins over "Dictating with": the server is
+    /// turning this Mac down, so it isn't dictating there.
+    static func headline(name: String, enabled: Bool, underCloud: Bool,
+                         paired: Bool = true, needsPairing: Bool = false) -> String {
+        let state = paired ? "is paired" : "is saved"
+        guard enabled else { return "\(name) \(state) but turned off" }
+        if underCloud { return "\(name) \(state)" }
+        return needsPairing ? "\(name) isn't taking this Mac's dictation" : "Dictating with \(name)"
+    }
+
+    static func pairingNeededDetail(name: String, keyUnreadable: Bool, fallback: Bool, paired: Bool = true) -> String {
+        let cause = keyUnreadable
+            ? "This Mac can't read its pairing key for \(name), so it isn't sending any audio there."
+            : "\(name) turned down this Mac's last dictation: this Mac isn't paired with it."
+        let terminal = paired ? "" : " If it runs the Terminal server instead, check the token under Advanced."
+        let meanwhile = fallback ? " Until then, this Mac does the dictation." : " Until then, dictation fails."
+        return cause + " Press Pair a new Mac on \(name), then Pair again here." + terminal + meanwhile
     }
 
     static func cloudNote(name: String) -> String {

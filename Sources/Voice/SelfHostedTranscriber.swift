@@ -42,6 +42,12 @@ struct SelfHostedError: LocalizedError {
     var unreachable = false
     /// Paired, but this Mac can't read its pairing key: nothing was sent.
     var needsRepair = false
+    /// The server answered and turned this Mac down (HTTP 401): its pairing
+    /// was removed, it was never paired with this server, or an Advanced
+    /// token is wrong. Reachable, so "unreachable" would be the wrong word.
+    var refused: Bool { status == 401 && !unreachable }
+    /// This Mac has to pair (again) before the server will take its audio.
+    var needsPairing: Bool { needsRepair || refused }
     var errorDescription: String? { "Murmur server: \(message)" }
 }
 
@@ -175,13 +181,18 @@ final class SelfHostedEngine: ASREngine {
     private let service: SelfHostedTranscriptionService
     /// Local engine to use when the server can't be reached (nil = no fallback).
     private let fallback: (() -> any ASREngine)?
+    /// Where "the server turned this Mac down" is remembered (see
+    /// `SelfHostedConnection.refusedKey`).
+    private let defaults: UserDefaults
 
     init(config: SelfHostedConfig, language: String, removeFillers: Bool,
-         fallback: (() -> any ASREngine)? = nil) {
-        self.service = SelfHostedTranscriptionService(config: config)
+         fallback: (() -> any ASREngine)? = nil,
+         session: URLSession = HTTPClient.session, defaults: UserDefaults = VoiceDefaults.shared) {
+        self.service = SelfHostedTranscriptionService(config: config, session: session)
         self.language = language
         self.removeFillers = removeFillers
         self.fallback = fallback
+        self.defaults = defaults
     }
 
     func transcribe(audioURL: URL) async throws -> String {
@@ -191,17 +202,24 @@ final class SelfHostedEngine: ASREngine {
                 audioURL: audioURL,
                 language: CohereEngine.workerLanguage(for: language),
                 transcriptMode: CohereEngine.transcriptMode(removeFillers: removeFillers))
+            SelfHostedConnection.clearRefused(defaults)
             NotificationCenter.default.post(name: .murmurServerAnswered, object: nil)
             return text
         } catch {
             if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+            // A server that turns this Mac down stays turned down: remember it
+            // so Settings and the menu bar say so between dictations, instead
+            // of the card going on saying "Dictating with <Mac>" while every
+            // take quietly runs here (the 2026-12 MacBook Pro / mini 2 case).
+            let needsPairing = (error as? SelfHostedError)?.needsPairing == true
+            if needsPairing { SelfHostedConnection.noteRefused(defaults) }
             guard let fallback else { throw error }
             vlog("self-hosted server failed (\(error.localizedDescription)) — falling back to local model")
             // Carries when this request began so the HUD can tell which take it belongs to.
             NotificationCenter.default.post(
                 name: .murmurServerFellBack, object: nil,
                 userInfo: [Notification.fellBackRequestStartedKey: requestStarted,
-                           Notification.fellBackNeedsRepairKey: (error as? SelfHostedError)?.needsRepair == true])
+                           Notification.fellBackNeedsRepairKey: needsPairing])
             do {
                 let local = fallback()
                 let text = try await local.transcribe(audioURL: audioURL)
@@ -219,7 +237,8 @@ final class SelfHostedEngine: ASREngine {
 extension Notification {
     /// `systemUptime` at which the failed server request began.
     static let fellBackRequestStartedKey = "requestStarted"
-    /// True when nothing was sent because this Mac must pair again.
+    /// True when this Mac must pair (again): nothing was sent, or the server
+    /// turned it down.
     static let fellBackNeedsRepairKey = "needsRepair"
 }
 
@@ -248,6 +267,15 @@ enum SelfHostedConnection {
     /// Set when a pairing with a Murmur app is saved; cleared by Unpair and by
     /// saving an Advanced address + token.
     static let pairedKey = "voice.settings.selfHostedPaired"
+    /// Set when the saved server turned this Mac down (HTTP 401) or the
+    /// pairing key is unusable; cleared by the server's next answer and by
+    /// pairing, Unpair or saving an Advanced address + token. Lets every
+    /// status line say "needs pairing" between dictations and across launches.
+    static let refusedKey = "voice.settings.selfHostedRefused"
+
+    static func isRefused(_ defaults: UserDefaults) -> Bool { defaults.bool(forKey: refusedKey) }
+    static func noteRefused(_ defaults: UserDefaults) { defaults.set(true, forKey: refusedKey) }
+    static func clearRefused(_ defaults: UserDefaults) { defaults.removeObject(forKey: refusedKey) }
 
     /// Paired with a Murmur app. Builds from before the flag existed only
     /// recorded the paired server's id, which means the same thing.
