@@ -294,7 +294,8 @@ final class MacShareServerPairingV2Tests: XCTestCase {
         let token = try XCTUnwrap(MacShareCrypto.parseToken(try XCTUnwrap(outcome.result).token))
         let stored = try XCTUnwrap(PairedDeviceList.find(deviceID, in: server.devices))
         XCTAssertEqual(stored.symmetricKey.map(keyBytes), keyBytes(token.key))
-        XCTAssertEqual(stored.name.count, 60)
+        // Cut to 60, then the trailing space at the cut is trimmed (59).
+        XCTAssertEqual(stored.name, String(String(repeating: "Long name ", count: 10).prefix(59)))
         XCTAssertNil(server.pairing, "a window pairs one Mac")
         let again = await server.respond(to: PairingHarness.finishRequest(deviceID: deviceID, confirm: "x"))
         XCTAssertEqual(PairingHarness.split(again).status, 410)
