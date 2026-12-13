@@ -219,13 +219,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                 self?.rebuildStatusMenu()
             }
 
+        // A server that turned this Mac down before the last quit still does:
+        // say so from launch, not only after the next dictation.
+        serverFallbackMenuTitle = Self.launchServerMenuTitle(VoiceDefaults.shared)
         serverFallbackObservers = [
             NotificationCenter.default.addObserver(forName: .murmurServerFellBack, object: nil, queue: .main) { [weak self] note in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     let started = note.userInfo?[Notification.fellBackRequestStartedKey] as? TimeInterval
-                    self.activationController?.audioRecorder.hud.noteServerFellBack(requestStarted: started)
                     let needsRepair = note.userInfo?[Notification.fellBackNeedsRepairKey] as? Bool == true
+                    self.activationController?.audioRecorder.hud.noteServerFellBack(requestStarted: started,
+                                                                                    needsPairing: needsRepair)
                     self.serverFallbackMenuTitle = needsRepair ? Self.serverRepairMenuLine : Self.serverFallbackMenuLine
                     self.rebuildStatusMenu()
                     self.lookForMovedServer()
@@ -234,12 +238,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             NotificationCenter.default.addObserver(forName: .murmurServerAnswered, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.clearServerFallbackMenuLine() }
             },
-            // New server settings start fresh (and switching it off hides the line).
+            // New server settings start fresh (and switching it off hides the
+            // line), except that a refusal stands until pairing clears it.
             NotificationCenter.default.addObserver(forName: .murmurServerSettingsChanged, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.clearServerFallbackMenuLine() }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let title = Self.launchServerMenuTitle(VoiceDefaults.shared)
+                    guard title != self.serverFallbackMenuTitle else { return }
+                    self.serverFallbackMenuTitle = title
+                    self.rebuildStatusMenu()
+                }
             },
         ]
 
+        serverFallbackObservers.append(
+            // A dictation (fallback on or off) or Check connection found the
+            // server refusing this Mac, or accepting it again: the engine
+            // line and the re-pairing line follow at once.
+            NotificationCenter.default.addObserver(forName: .murmurServerRefusalChanged, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let title = Self.refusalMenuTitle(current: self.serverFallbackMenuTitle, defaults: VoiceDefaults.shared)
+                    if title != self.serverFallbackMenuTitle {
+                        self.serverFallbackMenuTitle = title
+                        self.rebuildStatusMenu()
+                    }
+                    self.refreshEngineMenuLine()
+                }
+            })
         serverFallbackObservers.append(
             // The paired server moved (new port or host): use the new address.
             NotificationCenter.default.addObserver(forName: .murmurServerAddressFollowed, object: nil, queue: .main) { [weak self] _ in
@@ -667,6 +693,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
 
     nonisolated static let serverFallbackMenuLine = "Mac server unreachable · using this Mac"
     nonisolated static let serverRepairMenuLine = "Mac server needs re-pairing · using this Mac"
+
+    /// The fallback line to show with no dictation yet this run: the repair
+    /// line while the saved server is the route and has turned this Mac down.
+    nonisolated static func launchServerMenuTitle(_ defaults: UserDefaults) -> String? {
+        guard EngineRouteStore.route(defaults) == .myMac,
+              defaults.string(forKey: SelfHostedConnection.addressKey) != nil,
+              SelfHostedConnection.isRefused(defaults) else { return nil }
+        return serverRepairMenuLine
+    }
+
+    /// The fallback line after the refusal flag flips: the repair line while
+    /// refused; once accepted again, a repair line goes and any other stays.
+    nonisolated static func refusalMenuTitle(current: String?, defaults: UserDefaults) -> String? {
+        if let refused = launchServerMenuTitle(defaults) { return refused }
+        return current == serverRepairMenuLine ? nil : current
+    }
 
     /// "Downloading Cohere Transcribe 2 (MLX) · 42%" while any local model is
     /// downloading, else nil. Whole percents, so the menu rebuilds at most

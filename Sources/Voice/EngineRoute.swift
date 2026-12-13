@@ -68,6 +68,9 @@ struct EngineRouteStatus: Equatable {
         var serverName: String?
         /// Paired but the pairing key can't be read: nothing is sent there.
         var serverNeedsRepair = false
+        /// The server turned this Mac's last dictation down (HTTP 401): not
+        /// paired with it, pairing removed there, or a wrong Advanced token.
+        var serverRefused = false
         var serverFallbackToLocal = true
         var cloudProviderName: String
         var cloudKeyPresent: Bool
@@ -98,6 +101,15 @@ struct EngineRouteStatus: Equatable {
                         ? "Nothing is sent there until you do; this Mac takes over."
                         : "Nothing is sent there until you do, so dictation stops.",
                     menuLine: "Engine: \(name) · needs re-pairing")
+            }
+            if inputs.serverRefused {
+                return EngineRouteStatus(
+                    tone: .caution,
+                    lead: "\(name) isn't accepting this Mac.",
+                    detail: inputs.serverFallbackToLocal
+                        ? "Pair again in Settings → My Mac Server; until then this Mac does the dictation with \(local)."
+                        : "Pair again in Settings → My Mac Server; until then dictation fails.",
+                    menuLine: "Engine: this Mac · \(name) needs pairing")
             }
             return EngineRouteStatus(
                 tone: .ok,

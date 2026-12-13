@@ -225,6 +225,7 @@ final class RecordingHUD {
         lastShowUptime = ProcessInfo.processInfo.systemUptime
         pendingCorrectionCount = 0
         pendingLocalFallback = false
+        pendingFallbackNeedsPairing = false
         waveformView.setCorrectionCount(0)
         waveformView.setUsedLocalFallback(false)
         clearInterimText()
@@ -402,33 +403,43 @@ final class RecordingHUD {
     /// This take's Mac server was unreachable and the local model
     /// transcribed it; the success pill says so (neutral, not a warning).
     private var pendingLocalFallback = false
+    /// The server turned this take down (not paired / key unusable), so the
+    /// caption says "needs pairing" instead of "unreachable".
+    private var pendingFallbackNeedsPairing = false
 
     /// `systemUptime` of the latest `show()`: a fallback whose server request
     /// began before it belongs to an earlier take and must not tag this one.
     private var lastShowUptime: TimeInterval = 0
 
-    func noteServerFellBack(requestStarted: TimeInterval? = nil) {
+    func noteServerFellBack(requestStarted: TimeInterval? = nil, needsPairing: Bool = false) {
         if let requestStarted, requestStarted < lastShowUptime { return }
         pendingLocalFallback = true
+        pendingFallbackNeedsPairing = needsPairing
     }
 
     static let localFallbackCaption = "Used this Mac · server unreachable"
     static let localFallbackAnnouncement = "Used this Mac because the server was unreachable."
+    static let pairingFallbackCaption = "Used this Mac · server needs pairing"
+    static let pairingFallbackAnnouncement = "Used this Mac because the server Mac didn't accept this Mac. Pair again in Settings, My Mac Server."
+
+    static func fallbackAnnouncement(needsPairing: Bool) -> String {
+        needsPairing ? pairingFallbackAnnouncement : localFallbackAnnouncement
+    }
 
     /// "Dictation complete", plus the fix count and the fallback when present.
-    static func successAnnouncement(correctionCount: Int, usedLocalFallback: Bool) -> String {
+    static func successAnnouncement(correctionCount: Int, usedLocalFallback: Bool, needsPairing: Bool = false) -> String {
         var parts = ["Dictation complete."]
         if correctionCount > 0 { parts.append("\(correctionCount) corrected.") }
-        if usedLocalFallback { parts.append(localFallbackAnnouncement) }
+        if usedLocalFallback { parts.append(fallbackAnnouncement(needsPairing: needsPairing)) }
         return parts.joined(separator: " ")
     }
 
     /// Caption beside the success check: the fix count and/or the fallback.
-    static func successCaption(correctionCount: Int, usedLocalFallback: Bool) -> String? {
+    static func successCaption(correctionCount: Int, usedLocalFallback: Bool, needsPairing: Bool = false) -> String? {
         switch (correctionCount > 0, usedLocalFallback) {
         case (true, true):   return "\(correctionCount) corrected · used this Mac"
         case (true, false):  return "\(correctionCount) corrected"
-        case (false, true):  return localFallbackCaption
+        case (false, true):  return needsPairing ? pairingFallbackCaption : localFallbackCaption
         case (false, false): return nil
         }
     }
@@ -437,16 +448,18 @@ final class RecordingHUD {
         let generation = beginTransition()
         let count = correctionCount > 0 ? correctionCount : pendingCorrectionCount
         let fellBack = pendingLocalFallback
+        let needsPairing = pendingFallbackNeedsPairing
         pendingCorrectionCount = 0
         pendingLocalFallback = false
+        pendingFallbackNeedsPairing = false
         guard isVisible else {
             hide()
             return
         }
         waveformView.setCorrectionCount(count)
-        waveformView.setUsedLocalFallback(fellBack)
+        waveformView.setUsedLocalFallback(fellBack, needsPairing: needsPairing)
         applyState(.success, announcement: count > 0 || fellBack
-            ? Self.successAnnouncement(correctionCount: count, usedLocalFallback: fellBack) : nil)
+            ? Self.successAnnouncement(correctionCount: count, usedLocalFallback: fellBack, needsPairing: needsPairing) : nil)
         collapseToCompactPill()
         waveformView.startAnimating()
         // Plain success is a quick flash; a fix count or the fallback line is
@@ -462,9 +475,11 @@ final class RecordingHUD {
             return
         }
         let fellBack = pendingLocalFallback
+        let needsPairing = pendingFallbackNeedsPairing
         pendingLocalFallback = false
+        pendingFallbackNeedsPairing = false
         applyState(.clipboardFlash, announcement: fellBack
-            ? "\(State.clipboardFlash.accessibilityAnnouncement). \(Self.localFallbackAnnouncement)" : nil)
+            ? "\(State.clipboardFlash.accessibilityAnnouncement). \(Self.fallbackAnnouncement(needsPairing: needsPairing))" : nil)
         collapseToCompactPill()
         waveformView.startAnimating()
         // "Left on clipboard" means the text did NOT inject — give the cue
@@ -488,6 +503,7 @@ final class RecordingHUD {
         let generation = beginTransition()
         pendingCorrectionCount = 0
         pendingLocalFallback = false
+        pendingFallbackNeedsPairing = false
         panel.ignoresMouseEvents = true
         guard isVisible else {
             waveformView.setInterimText(nil)
@@ -645,9 +661,11 @@ private final class WaveformView: NSView {
     private var providerNotice: ProviderNotice?
     private(set) var correctionCount: Int = 0
     private(set) var usedLocalFallback = false
+    private(set) var fallbackNeedsPairing = false
 
     private var successCaption: String? {
-        RecordingHUD.successCaption(correctionCount: correctionCount, usedLocalFallback: usedLocalFallback)
+        RecordingHUD.successCaption(correctionCount: correctionCount, usedLocalFallback: usedLocalFallback,
+                                    needsPairing: fallbackNeedsPairing)
     }
 
     var onErrorDismiss: (() -> Void)?
@@ -1078,8 +1096,9 @@ private final class WaveformView: NSView {
         refreshCaption()
     }
 
-    func setUsedLocalFallback(_ value: Bool) {
+    func setUsedLocalFallback(_ value: Bool, needsPairing: Bool = false) {
         usedLocalFallback = value
+        fallbackNeedsPairing = value && needsPairing
         refreshCaption()
     }
 
