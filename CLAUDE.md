@@ -1,6 +1,7 @@
 # CLAUDE.md
 
 Agent / maintainer notes for Murmur. Product docs for humans: [`README.md`](README.md).
+Starting cold? Read [`HANDOFF.md`](HANDOFF.md) first (current state, open work, code map, release flow).
 
 ## What this is
 
