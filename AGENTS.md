@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Primary developer docs: [`CLAUDE.md`](CLAUDE.md) (setup, verify, conventions)
+Start with [`HANDOFF.md`](HANDOFF.md) (current state and open work). Primary developer docs: [`CLAUDE.md`](CLAUDE.md) (setup, verify, conventions)
 and [`README.md`](README.md) (product overview). This file adds guidance for
 **Cursor Cloud (Linux)** agents only.
 
