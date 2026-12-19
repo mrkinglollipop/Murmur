@@ -157,10 +157,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         takeWaitCompletions.append(completion)
         guard !isWaitingForTake else { return }
         isWaitingForTake = true
-        let start = Date()
+        let start = ProcessInfo.processInfo.systemUptime
+        var limit = TakeQuitGate.timeout
         func poll() {
             let busy = activationController?.audioRecorder.hasTakeInFlight ?? false
-            if TakeQuitGate.shouldKeepWaiting(takeInFlight: busy, elapsed: Date().timeIntervalSince(start)) {
+            // Preserve room for cleanup and saving after the worker finishes.
+            limit = max(limit, TakeQuitGate.waitLimit(decodeBudget: CohereEngine.pendingDecodes.longest))
+            if TakeQuitGate.shouldKeepWaiting(takeInFlight: busy,
+                    elapsed: ProcessInfo.processInfo.systemUptime - start, limit: limit) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + TakeQuitGate.pollInterval) {
                     MainActor.assumeIsolated { poll() }
                 }
@@ -1048,14 +1052,18 @@ enum QuitRequest {
     }
 }
 
-/// Quit and update wait for the current take, but never forever. The cap is
-/// longer than the longest a Cohere decode may run, so a legitimate decode is
-/// never cut off; only a take that is truly stuck is abandoned.
+/// Keep the ordinary quit timeout unless a local Cohere take needs time
+/// for both a cold model load and its duration-dependent decode.
 enum TakeQuitGate {
     static let timeout: TimeInterval = CohereWorker.transcribeTimeoutSeconds + 30
     static let pollInterval: TimeInterval = 0.25
 
-    static func shouldKeepWaiting(takeInFlight: Bool, elapsed: TimeInterval) -> Bool {
-        takeInFlight && elapsed < timeout
+    static func waitLimit(decodeBudget: TimeInterval?) -> TimeInterval {
+        guard let decodeBudget else { return timeout }
+        return max(timeout, CohereWorker.loadTimeoutSeconds + decodeBudget + 30)
+    }
+
+    static func shouldKeepWaiting(takeInFlight: Bool, elapsed: TimeInterval, limit: TimeInterval = timeout) -> Bool {
+        takeInFlight && elapsed < limit
     }
 }

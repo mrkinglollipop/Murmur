@@ -231,13 +231,14 @@ final class ASREngineSelector {
         set { pipeline.cleanupService = newValue }
     }
 
-    /// Cache of constructed engine instances, keyed by `LocalModel` (NOT just
-    /// engine family): a Cohere engine is bound to one model size for its
-    /// lifetime, so keying only by `ASREngineID` would keep serving the first
-    /// size ever selected. Keying by the specific `LocalModel` case gives each
-    /// model its own instance, while still reusing one if the user switches
-    /// back to a model already loaded this session.
-    private var engineCache: [LocalModel: any ASREngine] = [:]
+    private struct LocalEngineOptions: Equatable {
+        let language: String
+        let removeFillers: Bool
+    }
+
+    /// Main-queue cache of configured engines. A Cohere wrapper is bound to
+    /// one model size, so each concrete local model has its own entry.
+    private var engineCache: [LocalModel: (options: LocalEngineOptions, engine: any ASREngine)] = [:]
 
     /// Optional dictionary-correction hook, applied to the raw transcript
     /// BEFORE injection and BEFORE history logging. Invoked on the main
@@ -332,10 +333,8 @@ final class ASREngineSelector {
                            preferredCloudModel: cloudModel)
     }
 
-    /// Returns a concrete engine instance for the current selection, reusing
-    /// a cached instance when one already exists for that specific model.
-    /// Refreshes the engine's language on cache hit so a Settings language
-    /// change applies without rebuilding the engine.
+    /// Returns an engine for the current selection, reusing the instance for
+    /// its model while its Settings options still match.
     func makeEngine() -> any ASREngine {
         makeEngine(for: currentTakeRoute())
     }
@@ -358,21 +357,18 @@ final class ASREngineSelector {
         return localEngine(take.localModel)
     }
 
-    /// The engine for a LOCAL model (cached per model). The parameter
-    /// shadows `self.selectedModel` on purpose: a take uses its own model.
-    private func localEngine(_ selectedModel: LocalModel) -> any ASREngine {
-        if let cached = engineCache[selectedModel] {
-            if let apple = cached as? AppleSpeechEngine {
-                apple.language = selectedLanguage
-            }
-            if let cohere = cached as? CohereEngine {
-                cohere.language = selectedLanguage
-                cohere.removeFillers = removeFillerWordsEnabled
-            }
-            return cached
+    /// Server fallback and cloud recovery may request a local engine off-main.
+    private func localEngine(_ model: LocalModel) -> any ASREngine {
+        if !Thread.isMainThread {
+            return DispatchQueue.main.sync { self.localEngine(model) }
         }
-        let engine = buildEngine(for: selectedModel)
-        engineCache[selectedModel] = engine
+
+        let options = LocalEngineOptions(language: selectedLanguage, removeFillers: removeFillerWordsEnabled)
+        if let cached = engineCache[model], cached.options == options {
+            return cached.engine
+        }
+        let engine = buildEngine(for: model, options: options)
+        engineCache[model] = (options, engine)
         return engine
     }
 
@@ -462,17 +458,17 @@ final class ASREngineSelector {
     }
 
     /// Constructs the concrete engine backing a given `LocalModel`.
-    private func buildEngine(for model: LocalModel) -> any ASREngine {
+    private func buildEngine(for model: LocalModel, options: LocalEngineOptions) -> any ASREngine {
         switch model.engineID {
         case .appleSpeech:
-            return AppleSpeechEngine(language: selectedLanguage)
+            return AppleSpeechEngine(language: options.language)
         case .parakeet:
             return ParakeetEngine()
         case .cohere:
             return CohereEngine(
                 model: model,
-                language: selectedLanguage,
-                removeFillers: removeFillerWordsEnabled
+                language: options.language,
+                removeFillers: options.removeFillers
             )
         }
     }

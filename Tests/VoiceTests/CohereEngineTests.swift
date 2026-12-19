@@ -65,22 +65,50 @@ final class CohereEngineTests: XCTestCase {
         XCTAssertEqual(CohereEngine.transcriptMode(removeFillers: false), "verbatim")
     }
 
-    func testSelectorBuildsCohereEngineAndRefreshesOptions() {
+    @MainActor
+    func testSelectorCachesCohereEngineUntilOptionsChange() throws {
         let selector = ASREngineSelector()
         selector.selectedModel = .cohereTranscribe2Nano
         selector.selectedLanguage = "de"
         selector.removeFillerWordsEnabled = true
-        let first = selector.makeEngine() as? CohereEngine
-        XCTAssertEqual(first?.model, .cohereTranscribe2Nano)
-        XCTAssertEqual(first?.language, "de")
-        XCTAssertEqual(first?.removeFillers, true)
+        let first = try XCTUnwrap(selector.makeEngine() as? CohereEngine)
+        XCTAssertEqual(first.model, .cohereTranscribe2Nano)
+        XCTAssertTrue(first === (selector.makeEngine() as? CohereEngine))
 
         selector.selectedLanguage = "fr"
         selector.removeFillerWordsEnabled = false
-        let second = selector.makeEngine() as? CohereEngine
-        XCTAssertTrue(first === second, "engine is cached per model")
-        XCTAssertEqual(second?.language, "fr")
-        XCTAssertEqual(second?.removeFillers, false)
+        let second = try XCTUnwrap(selector.makeEngine() as? CohereEngine)
+        XCTAssertEqual(second.language, "fr")
+        XCTAssertFalse(second.removeFillers)
+        XCTAssertTrue(second === (selector.makeEngine() as? CohereEngine))
+        XCTAssertEqual(first.language, "de", "an in-flight take keeps the options it started with")
+        XCTAssertTrue(first.removeFillers)
+    }
+
+    @MainActor
+    func testConcurrentLocalLookupsReuseOneEnginePerCohereModel() async {
+        let selector = ASREngineSelector()
+        let models: [LocalModel] = [.cohereTranscribe2, .cohereTranscribe2Nano]
+        let identities = await withTaskGroup(of: (LocalModel, ObjectIdentifier).self) { group in
+            for model in models {
+                for _ in 0..<16 {
+                    group.addTask {
+                        let engine = selector.makeEngine(for: .thisMac(model))
+                        return (model, ObjectIdentifier(engine as AnyObject))
+                    }
+                }
+            }
+            var byModel: [LocalModel: Set<ObjectIdentifier>] = [:]
+            for await (model, identity) in group {
+                byModel[model, default: []].insert(identity)
+            }
+            return byModel
+        }
+        for model in models {
+            let engine = selector.makeEngine(for: .thisMac(model))
+            XCTAssertEqual(identities[model], Set([ObjectIdentifier(engine as AnyObject)]))
+        }
+        XCTAssertNotEqual(identities[.cohereTranscribe2], identities[.cohereTranscribe2Nano])
     }
 
     func testTranscribeWithoutRuntimeFailsWithActionableError() async throws {
@@ -569,6 +597,34 @@ final class CohereEngineTests: XCTestCase {
                       "downloaded models are never part of a runtime sweep")
     }
 
+    func testConcurrentRuntimeChecksShareOneImport() async {
+        actor Counter {
+            var imports = 0
+            func increment() { imports += 1 }
+        }
+        let counter = Counter()
+        let verifier = CohereRuntime.RuntimeVerifier()
+        let health = CohereRuntime.RuntimeHealth()
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<3 {
+                group.addTask {
+                    await verifier.run {
+                        guard !health.isVerified("/fixture") else { return }
+                        await counter.increment()
+                        try? await Task.sleep(nanoseconds: 20_000_000)
+                        health.markVerified("/fixture")
+                    }
+                    XCTAssertTrue(health.isVerified("/fixture"))
+                }
+            }
+        }
+        let count = await counter.imports
+        XCTAssertEqual(count, 1)
+        await verifier.run { await counter.increment() }
+        let next = await counter.imports
+        XCTAssertEqual(next, 2, "A later installation must be checkable")
+    }
+
     func testRuntimeHealthMarksBrokenRuntimesAndForgetsThemWhenRebuilt() {
         let health = CohereRuntime.RuntimeHealth()
         XCTAssertTrue(health.brokenPaths.isEmpty)
@@ -624,11 +680,6 @@ final class CohereEngineTests: XCTestCase {
         let store = SettingsStore(defaults: defaults, apiKeyLookup: { _ in nil })
         XCTAssertEqual(store.selectedLocalModel, .cohereTranscribe2Nano)
 
-        // Nothing else downloaded: no switch, and the dialog must say so.
-        XCTAssertNil(store.replacementIfDeleting(.cohereTranscribe2Nano, lookup: { _ in nil }))
-        XCTAssertNil(store.switchAwayFromDeleted(.cohereTranscribe2Nano, lookup: { _ in nil }))
-        XCTAssertEqual(store.selectedLocalModel, .cohereTranscribe2Nano)
-
         // Deleting a model that is not the active one never changes the selection.
         XCTAssertNil(store.switchAwayFromDeleted(.cohereTranscribe2, lookup: { _ in .appleSpeech }))
         XCTAssertEqual(store.selectedLocalModel, .cohereTranscribe2Nano)
@@ -641,6 +692,24 @@ final class CohereEngineTests: XCTestCase {
         XCTAssertEqual(store.switchAwayFromDeleted(.cohereTranscribe2Nano, lookup: { _ in .parakeetTDT06BV3 }), .parakeetTDT06BV3)
         XCTAssertEqual(store.selectedLocalModel, .parakeetTDT06BV3)
         XCTAssertEqual(defaults.string(forKey: "voice.settings.selectedLocalModel"), LocalModel.parakeetTDT06BV3.rawValue)
+    }
+
+    @MainActor
+    func testDeletingTheOnlyDownloadedModelPersistsBuiltInAppleSpeech() throws {
+        let suite = "murmur.cohere.delete-last.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = LocalModel.cohereTranscribe2Nano
+        defaults.set(model.rawValue, forKey: "voice.settings.selectedLocalModel")
+        let store = SettingsStore(defaults: defaults, apiKeyLookup: { _ in nil })
+
+        XCTAssertEqual(store.replacementIfDeleting(model, lookup: { _ in nil }), .appleSpeech)
+        XCTAssertEqual(store.switchAwayFromDeleted(model, lookup: { _ in nil }), .appleSpeech)
+        XCTAssertEqual(store.selectedLocalModel, .appleSpeech)
+        XCTAssertFalse(store.useCloudEngine)
+
+        let relaunched = SettingsStore(defaults: defaults, apiKeyLookup: { _ in nil })
+        XCTAssertEqual(relaunched.selectedLocalModel, .appleSpeech)
     }
 
     // MARK: - Fixtures
