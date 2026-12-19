@@ -60,13 +60,14 @@ final class TextInjector {
     /// Accessed only while the global insertion lock is held. Never hops to main.
     private var selectionValidation: (() -> Bool)?
     private var fieldValidation: (() -> Bool?)?
+    private var leavesClipboardOnTargetChange = true
     private var pasteboard: NSPasteboard { hooks?.pasteboard ?? .general }
 
     init(hooks: Hooks? = nil) {
         self.hooks = hooks
     }
 
-    private enum InjectionAbort: Error {
+    private enum InjectionAbort: Error, Equatable {
         case secureInput
         case appSwitch
         case selectionChanged
@@ -784,7 +785,7 @@ final class TextInjector {
     @discardableResult
     func insert(_ text: String, expectedTargetPID: pid_t? = nil,
                 validateSelection: (() -> Bool)? = nil, validateField: (() -> Bool?)? = nil,
-                preserveBoundaryWhitespace: Bool = false) -> InsertResult {
+                preserveBoundaryWhitespace: Bool = false, leaveClipboardOnTargetChange: Bool = true) -> InsertResult {
         let trimmed = preserveBoundaryWhitespace ? text : Self.trimmingTrailingWhitespaceAndNewlines(text)
         guard !trimmed.isEmpty,
               trimmed.contains(where: { !$0.isWhitespace && !$0.isNewline }) else { return .failed }
@@ -798,7 +799,7 @@ final class TextInjector {
         // Keep the captured destination anchored across the pipeline-to-inject gap.
         if let expectedTargetPID, target.pid != expectedTargetPID {
             Self.log("abort check=app-switch-at-insert pid=\(expectedTargetPID)→\(Self.describe(target.pid)) bundle=\(target.bundleIdentifier ?? "nil")")
-            leaveOnClipboard(trimmed)
+            if leaveClipboardOnTargetChange { leaveOnClipboard(trimmed) }
             return .failed
         }
 
@@ -807,9 +808,11 @@ final class TextInjector {
         Self.dedupeLock.lock()
         selectionValidation = validateSelection
         fieldValidation = validateField
+        leavesClipboardOnTargetChange = leaveClipboardOnTargetChange
         defer {
             selectionValidation = nil
             fieldValidation = nil
+            leavesClipboardOnTargetChange = true
             Self.dedupeLock.unlock()
         }
 
@@ -834,7 +837,7 @@ final class TextInjector {
             } catch {
                 switch error {
                 case InjectionAbort.appSwitch, InjectionAbort.selectionChanged:
-                    leaveOnClipboard(trimmed)
+                    if leaveClipboardOnTargetChange { leaveOnClipboard(trimmed) }
                     Self.log("inject aborted — destination or selection changed")
                     result = .failed
                 default:
@@ -955,7 +958,7 @@ final class TextInjector {
             // promised nothing, so the user's own clipboard goes back.
             let savedPasteboard = Self.pasteboardBaselineSnapshot(from: pasteboard)
             pasteChordPostedThisLane = false
-            _ = try restoringPasteboardOnSecureAbort(trimmed, savedPasteboard: savedPasteboard) {
+            _ = try restoringPasteboardOnAbort(trimmed, savedPasteboard: savedPasteboard) {
                 try insertViaPasteBlind(trimmed, targetPID: target.pid)
             }
             return .failed
@@ -970,7 +973,7 @@ final class TextInjector {
 
         if lanes == [.pasteOnce] {
             let savedPasteboard = Self.pasteboardBaselineSnapshot(from: pasteboard)
-            let pasteSucceeded = try tryPasteLaneRestoringOnSecureAbort(
+            let pasteSucceeded = try tryPasteLaneRestoringOnAbort(
                 trimmed, observer: observer, retryOnAmbiguous: false, targetPID: target.pid, savedPasteboard: savedPasteboard
             )
             if pasteSucceeded {
@@ -1040,7 +1043,7 @@ final class TextInjector {
         // Paste fallback (Wispr-style). Touches the pasteboard; restore prior
         // after pasteboardRestoreDelay so Electron/Cursor can still consume.
         let savedPasteboard = Self.pasteboardBaselineSnapshot(from: pasteboard)
-        let pasteSucceeded = try tryPasteLaneRestoringOnSecureAbort(
+        let pasteSucceeded = try tryPasteLaneRestoringOnAbort(
             trimmed, observer: observer, retryOnAmbiguous: true, targetPID: target.pid, savedPasteboard: savedPasteboard
         )
         if pasteSucceeded {
@@ -1116,43 +1119,43 @@ final class TextInjector {
     }
 
     /// `tryPasteLane` writes the transcript to the pasteboard before it can
-    /// throw. A secure-input abort never posted a chord and never leaves the
-    /// transcript on the clipboard on purpose, so put the user's clipboard
-    /// back (only while our transcript is still what's there) and rethrow.
-    private func tryPasteLaneRestoringOnSecureAbort(
+    /// throw. Restore the user's clipboard when delivery aborts before posting
+    /// and the caller expects the clipboard to be preserved.
+    private func tryPasteLaneRestoringOnAbort(
         _ text: String,
         observer: TextInjectionObserver,
         retryOnAmbiguous: Bool,
         targetPID: pid_t?,
         savedPasteboard: PasteboardSnapshot
     ) throws -> Bool {
-        try restoringPasteboardOnSecureAbort(text, savedPasteboard: savedPasteboard) {
+        try restoringPasteboardOnAbort(text, savedPasteboard: savedPasteboard) {
             try tryPasteLane(text, observer: observer, retryOnAmbiguous: retryOnAmbiguous, targetPID: targetPID)
         }
     }
 
     /// Shared by the paste lane and the blind paste: both write the transcript
-    /// to the pasteboard before a Secure Input check can throw.
-    private func restoringPasteboardOnSecureAbort(
+    /// to the pasteboard before a delivery check can throw.
+    private func restoringPasteboardOnAbort(
         _ text: String,
         savedPasteboard: PasteboardSnapshot,
         _ body: () throws -> Bool
     ) throws -> Bool {
         do {
             return try body()
-        } catch InjectionAbort.secureInput {
+        } catch let abort as InjectionAbort {
             // Once a chord was posted the target may still be reading the
             // transcript; rewriting the clipboard now could race it.
-            if !pasteChordPostedThisLane,
+            if (abort == .secureInput || !leavesClipboardOnTargetChange),
+               !pasteChordPostedThisLane,
                Self.shouldRestoreSavedPasteboard(injectedText: text, on: pasteboard),
                Self.restorePasteboardSnapshot(
                    savedPasteboard,
                    on: pasteboard,
                    ifChangeCountIs: preparedPasteboardChangeCount ?? pasteboard.changeCount
                ) {
-                Self.log("secure-input abort — restored prior pasteboard")
+                Self.log("delivery aborted — restored prior pasteboard")
             }
-            throw InjectionAbort.secureInput
+            throw abort
         }
     }
 

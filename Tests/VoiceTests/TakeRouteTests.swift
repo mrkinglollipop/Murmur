@@ -89,6 +89,33 @@ final class TakeRouteTests: XCTestCase {
     }
 
     @MainActor
+    func testHistoryMenuReadsSavedCredentialsOnlyOnRetryAndRejectsChangedDestinations() throws {
+        let suite = "HistoryRetryChoice.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("first.local:8790", forKey: SelfHostedConnection.addressKey)
+        let selector = ASREngineSelector()
+        let reads = Counter()
+        var address = "first.local:8790"
+        selector.savedSelfHostedConfig = {
+            reads.increment()
+            return SelfHostedConfig.parse(address: address, token: "fixture")
+        }
+        let engineID = "server:fixture"
+        let choices = HistoryRetryChoice.options(engineID: engineID, selector: selector, defaults: defaults)
+        XCTAssertEqual(choices.count, 2)
+        let first = try XCTUnwrap(choices.first)
+        XCTAssertTrue(first.title(serverName: "Studio").contains("Studio"))
+        XCTAssertEqual(reads.count, 0)
+        XCTAssertEqual(first.resolve(engineID: engineID, selector: selector)?.server?.token, "fixture")
+        XCTAssertEqual(reads.count, 1)
+        address = "other.local:8790"
+        XCTAssertNil(first.resolve(engineID: engineID, selector: selector))
+        selector.cloudModel = .xaiGrokSTT
+        XCTAssertNil(choices.last?.resolve(engineID: engineID, selector: selector))
+    }
+
+    @MainActor
     func testHistoryRetryUsesTheRouteItIsGiven() {
         let (cloud, local) = run(recorded: nil, liveCloud: .elevenLabsScribeV2Realtime,
                                  explicit: .thisMac(.parakeetTDT06BV3))

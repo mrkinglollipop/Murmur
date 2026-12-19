@@ -421,6 +421,24 @@ prepare_public_dmg() {
   fi
 }
 
+dmg_sha256() {
+  local digest
+  if ! digest="$(shasum -a 256 "$1" | awk '{print $1}')" || [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "error: could not fingerprint DMG: $1" >&2
+    return 1
+  fi
+  printf '%s\n' "$digest"
+}
+
+assert_dmg_fingerprint() {
+  local digest
+  digest="$(dmg_sha256 "$1")" || return 1
+  if [[ "$digest" != "$DMG_SHA256" ]]; then
+    echo "error: DMG bytes differ from the notarization and app validation input: $1" >&2
+    return 1
+  fi
+}
+
 validate_dmg_payload() {
   # DerivedData can point at a different app than make-dmg.sh packages.
   # All identity, version and signature checks must use the uploaded payload.
@@ -583,6 +601,8 @@ xcodegen generate
 # --- 2) Notarized DMG ---
 prepare_public_dmg || exit 1
 
+# Bind the mounted app, notarization check, and Sparkle signature to one file.
+DMG_SHA256="$(dmg_sha256 "$DMG")" || exit 1
 validate_dmg_payload || exit 1
 
 # Signing (sign_update below and --verify) uses the SPARKLE_PRIVATE_KEY FILE, so
@@ -602,12 +622,14 @@ else
 fi
 
 # --- 3) sign_update ---
+assert_dmg_fingerprint "$DMG" || exit 1
 echo "==> sign_update"
 if [[ -n "${SPARKLE_PRIVATE_KEY:-}" && -f "${SPARKLE_PRIVATE_KEY}" ]]; then
   SIGN_OUT="$("$SIGN_UPDATE" --ed-key-file "$SPARKLE_PRIVATE_KEY" "$DMG")"
 else
   SIGN_OUT="$("$SIGN_UPDATE" --account "$SPARKLE_ACCOUNT" "$DMG")"
 fi
+assert_dmg_fingerprint "$DMG" || exit 1
 echo "  $SIGN_OUT"
 # Expected: sparkle:edSignature="…" length="…"
 ED_SIG="$(echo "$SIGN_OUT" | sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p')"
@@ -832,6 +854,7 @@ else:
             print(f"- {item}")
 PY
 )"
+assert_dmg_fingerprint "$DMG" || exit 1
 upload_versioned_dmg || exit 1
 
 # --- 6b) Verify the bytes users will actually download, BEFORE the appcast ---
@@ -844,6 +867,7 @@ if ! curl_fresh "enclosure DMG" "$ENCLOSURE_URL" "$VERIFY_DMG"; then
   echo "error: published DMG not downloadable; appcast NOT updated (feed unchanged)." >&2
   exit 1
 fi
+assert_dmg_fingerprint "$VERIFY_DMG" || exit 1
 DL_LENGTH="$(wc -c < "$VERIFY_DMG" | tr -d '[:space:]')"
 if [[ "$DL_LENGTH" != "$LENGTH" ]]; then
   echo "error: downloaded DMG is $DL_LENGTH bytes, staged appcast says length=$LENGTH; appcast NOT updated (feed unchanged)." >&2
@@ -928,6 +952,7 @@ fi
 STABLE_DMG="$ROOT/build/Murmur.dmg"
 STABLE_DMG_URL="https://github.com/${UPDATES_REPO}/releases/download/appcast/Murmur.dmg"
 cp "$DMG" "$STABLE_DMG"
+assert_dmg_fingerprint "$STABLE_DMG" || exit 1
 echo "==> Uploading stable Murmur.dmg alias (--clobber)"
 gh release upload appcast "$STABLE_DMG" --repo "$UPDATES_REPO" --clobber
 

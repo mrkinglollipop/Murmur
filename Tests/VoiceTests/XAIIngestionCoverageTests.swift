@@ -117,7 +117,7 @@ final class XAIIngestionCoverageTests: XCTestCase {
     }
 
     func testWhitespaceOnlyFinalsTakeSameTinyHoldSilencePathAsNoTranscript() async throws {
-        for seconds in [0.0, 0.33, StreamingCoordinator.silenceCancelMaxBufferedSeconds] {
+        for seconds in [0.0, 0.33, StreamingCoordinator.silenceCancelMaxHeldSeconds] {
             for whitespace in [false, true] {
                 let session = whitespace ? try whitespaceSession() : XAIStreamingTranscriber(apiKey: "unused")
                 session.handleServerEvent(#"{"type":"transcript.done"}"#)

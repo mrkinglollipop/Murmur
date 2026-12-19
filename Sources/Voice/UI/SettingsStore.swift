@@ -1332,27 +1332,19 @@ final class SettingsStore: ObservableObject {
         apiKeyPresence[provider.keychainAccount] == true
     }
 
-    /// Kicks off a download for the currently-selected local model if it
-    /// isn't present on disk yet — this is the selection→download wiring:
-    /// picking a model in Settings (or launching with one already selected)
-    /// triggers acquisition through `ModelManager` (progress + failure
-    /// recovery), rather than the old behavior of silently downloading on
-    /// first transcription. No-op for the Parakeet sidecar model and for
-    /// models already downloaded.
-    /// The model dictation would switch to if the selected local model were
-    /// deleted now, or nil when no other local model is downloaded.
+    /// The replacement for a selected model being deleted. Prefer another
+    /// downloaded model, then fall back to Apple's built-in engine.
     func replacementIfDeleting(
         _ model: LocalModel,
         lookup: (LocalModel) -> LocalModel? = ModelManager.firstDownloadedModelOtherThan
     ) -> LocalModel? {
         guard selectedLocalModel == model else { return nil }
-        return lookup(model)
+        return lookup(model) ?? .appleSpeech
     }
 
     /// Call right after deleting `model`: when it was the selected local model,
-    /// moves the selection to another downloaded one so dictation keeps working.
-    /// Returns the model switched to, or nil when nothing needed (or was
-    /// possible) to switch.
+    /// persists a replacement so launch uses it instead of fetching the removed model.
+    /// Returns nil when deleting a model that was already unselected.
     @discardableResult
     func switchAwayFromDeleted(
         _ model: LocalModel,
@@ -1377,6 +1369,7 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    /// Starts acquisition through ModelManager when the selected model is missing.
     private func ensureSelectedModelDownloaded() {
         guard let modelManager else { return }
         modelManager.downloadIfNeeded(selectedLocalModel)

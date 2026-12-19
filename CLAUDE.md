@@ -57,9 +57,9 @@ After those files change: `install-local.sh`, one fn-hold, then:
 
 ```bash
 bash scripts/oracle-dictation-start.sh
-# 0 = engine started this window
+# 0 = engine started and delivered audio frames this window
 # 1 = crash or mic start failed
-# 2 = no hold in the window — not a pass; do not Sparkle
+# 2 = no complete hold in the window — not a pass; do not Sparkle
 ```
 
 Offline encode check (Linux-safe):

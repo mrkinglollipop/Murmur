@@ -48,7 +48,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Murmur finds and connects to your own Macs on your network when you use or share a Mac with My Mac Server.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Murmur uses the microphone to capture audio while you hold the push-to-talk key.</string>
+	<string>Murmur records while you dictate, including a short interval after release to capture your last words.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>SUEnableAutomaticChecks</key>

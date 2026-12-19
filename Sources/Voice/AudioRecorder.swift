@@ -208,7 +208,7 @@ final class AudioRecorder {
         isStopping = false
         engineStartInFlight = inFlight
         micCaptureBeganThisHold = inFlight || active
-        startTime = Date()
+        startTime = micHealthNow
     }
 
     func test_failMicStart() { failMicStart(reason: "injected bind failure") }
@@ -1230,8 +1230,8 @@ final class AudioRecorder {
     /// the discard path can tell a dead mic from an accidental tap.
     private var lastHoldDuration: TimeInterval = 0
 
-    /// A press→release shorter than this with no stream text is an accidental
-    /// tap. Measured before the post-release capture grace, which would
+    /// A press→release shorter than this with no speech or stream text is an
+    /// accidental tap. Measured before the post-release capture grace, which would
     /// otherwise inflate buffered audio past the silence guard's floor.
     static let accidentalTapMaxHoldSeconds: TimeInterval = 0.3
 
@@ -1278,10 +1278,11 @@ final class AudioRecorder {
     /// failure paths.
     static func shouldDiscardAccidentalTap(
         holdDuration: TimeInterval?,
-        streamTextEver: Bool
+        streamTextEver: Bool,
+        hadSpeech: Bool = false
     ) -> Bool {
         guard let holdDuration else { return false }
-        return holdDuration < accidentalTapMaxHoldSeconds && !streamTextEver
+        return holdDuration < accidentalTapMaxHoldSeconds && !streamTextEver && !hadSpeech
     }
 
     /// Slack past the recording's own length before the processing HUD is
@@ -2080,7 +2081,7 @@ final class AudioRecorder {
     /// take reaches History instead of dying with the process. The pipeline
     /// counts its takes explicitly; the HUD covers the gap before hand-off.
     var hasTakeInFlight: Bool {
-        wantsRecording || hud.isProcessing || pendingStopCount > 0
+        wantsRecording || stopGrace.isPending || hud.isProcessing || pendingStopCount > 0
             || asrSelector.pipeline.takeActivity.isBusy
     }
 
@@ -2095,6 +2096,7 @@ final class AudioRecorder {
         maxHoldWork = nil
         stopGeneration &+= 1
         let generation = stopGeneration
+        let releasedAt = micHealthNow
         // Release is the targeting gesture: read frontmost here, not in the
         // queued doStop. Off-main callers skip the sample (doStop reads live).
         if Thread.isMainThread {
@@ -2105,31 +2107,27 @@ final class AudioRecorder {
             releaseSample = nil
             releaseFocusSample = nil
         }
-        // The Secure Input guard stays armed: capture continues through the
-        // post-release grace, and `finishStop` ends both together.
-        endVoiceGateRecordingSession()
         // Counted only from main (the quit and update paths); an off-main
         // caller cannot race the counter.
         let counted = Thread.isMainThread
         if counted {
             pendingStopCount += 1
-            queuedStopGeneration = generation
+            queuedStop = (generation, releasedAt)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if counted {
                 self.pendingStopCount = max(0, self.pendingStopCount - 1)
                 // Already run inline by a re-press, or superseded by a newer stop.
-                guard Self.shouldRunQueuedStop(queued: self.queuedStopGeneration, captured: generation) else { return }
-                self.queuedStopGeneration = nil
+                guard Self.shouldRunQueuedStop(queued: self.queuedStop?.generation, captured: generation) else { return }
+                self.queuedStop = nil
             }
-            self.doStop(capturedGeneration: generation)
+            self.doStop(capturedGeneration: generation, releasedAt: releasedAt)
         }
     }
 
-    /// Generation of the main-thread stop queued by `stopRecording()` whose
-    /// `doStop` has not run yet; nil once it ran (queued or inline).
-    private var queuedStopGeneration: UInt64?
+    /// The main-thread stop waiting to run, with the time its key was released.
+    private var queuedStop: (generation: UInt64, releasedAt: Date)?
 
     /// The queued block runs its stop only while it is still the one queued.
     static func shouldRunQueuedStop(queued: UInt64?, captured: UInt64) -> Bool {
@@ -2143,10 +2141,10 @@ final class AudioRecorder {
     }
 
     private func settleQueuedStopBeforeStart() {
-        guard Self.shouldSettleQueuedStopAtStart(queued: queuedStopGeneration, current: stopGeneration) else { return }
-        let generation = stopGeneration
-        queuedStopGeneration = nil
-        doStop(capturedGeneration: generation)
+        guard let queuedStop,
+              Self.shouldSettleQueuedStopAtStart(queued: queuedStop.generation, current: stopGeneration) else { return }
+        self.queuedStop = nil
+        doStop(capturedGeneration: queuedStop.generation, releasedAt: queuedStop.releasedAt)
     }
 
     /// Pushes live speaker-gating settings from `SettingsStore`. Active only
@@ -2274,7 +2272,7 @@ final class AudioRecorder {
         isStopping = false
         streamingCoordinator.resetStreamTextLatch()
         didAnnounceListeningThisTake = false
-        startTime = Date()
+        startTime = micHealthNow
         loggedUnavailablePreferredUID = nil
         beginMicHealthHold()
         startMicHealthMonitoring()
@@ -2876,14 +2874,16 @@ final class AudioRecorder {
         teardownMicEngine()
         endVoiceGateRecordingSession()
         streamingCoordinator.cancelAll()
-        let hasCapturedAudio = pcmBuffersLock.withLock {
-            micCaptureBeganThisHold && !pcmBuffers.isEmpty
+        let capturedBuffers = pcmBuffersLock.withLock {
+            micCaptureBeganThisHold ? pcmBuffers : []
         }
-        if let recoveredToken = sessionHold.token, hasCapturedAudio {
+        if let recoveredToken = sessionHold.token, !capturedBuffers.isEmpty {
             // A terminal microphone error ends delivery for this hold.
             // Retain its earlier audio for History without late injection.
             asrSelector.pipeline.markHoldAbandoned(recoveredToken)
             stopFileBasedCapture(
+                capturedBuffers: capturedBuffers,
+                captureWasSetUp: false,
                 sessionHeldToken: sessionHold.token,
                 sessionHeldSnapshot: sessionHold.snapshot,
                 sessionHeldFrontmostPID: sessionHold.pid
@@ -3002,8 +3002,8 @@ final class AudioRecorder {
         isStopping = true
         logger.info("Secure input active mid-hold — aborting capture.")
         vlog("abortForSecureInput — tearing down mic + streaming")
-        endVoiceGateRecordingSession()
         teardownMicEngine()
+        endVoiceGateRecordingSession()
         pcmBuffersLock.lock()
         pcmBuffers.removeAll(keepingCapacity: false)
         pcmBuffersLock.unlock()
@@ -3024,7 +3024,7 @@ final class AudioRecorder {
         }
     }
 
-    private func doStop(capturedGeneration: UInt64) {
+    private func doStop(capturedGeneration: UInt64, releasedAt: Date) {
         // Re-press may have re-armed wantsRecording (or a newer stop bumped
         // stopGeneration) before this queued stop drains — do not tear down
         // the newer session's mic/stream/hold/cache.
@@ -3069,24 +3069,9 @@ final class AudioRecorder {
             return
         }
         isStopping = true
-        // Keep the Secure Input guard through the capture grace below.
-        // Belt-and-suspenders: a late doStart/startMicCapture that lost the
-        // race to stopRecording may have re-begun the session after the
-        // synchronous end in stopRecording. Re-end only when still active so
-        // we do not double-publish when stopRecording already cleared it.
-        if voiceGateRecordingSession.snapshot().isSessionActive {
-            endVoiceGateRecordingSession()
-        }
-
+        // The listening HUD, Secure Input guard and speaker gate all stay
+        // active until finishStop ends the capture.
         hud.claimHold(activeHeldCaretToken)
-        playFeedbackSound(named: "Pop")
-        hud.clearInterimText()
-        // Flip to processing immediately at fn-release so the pill shows
-        // "working on it" while ASR runs, rather than vanishing abruptly.
-        // For the streaming path this is normally near-instant (the ASR
-        // already ran during the hold) — still set for visual consistency
-        // and to cover the brief finalize step.
-        hud.setProcessing()
 
         // Capture hold before streaming finalize / file-IO Tasks so a rapid
         // re-press cannot poison inject with a newer will-start snapshot.
@@ -3096,13 +3081,10 @@ final class AudioRecorder {
         // roaming, press-while-switching). Same app or unknown release
         // identity keeps the start-time hold unchanged. Sampled immediately,
         // NOT after the capture grace below — the release is the targeting
-        // gesture and must not drift to whatever app is frontmost 250ms
-        // later.
+        // gesture and must not drift during the capture grace.
         let sessionHold = retargetedSessionHoldAtRelease(sampleActiveSessionHold(), generation: capturedGeneration)
         markSessionHoldUnboundIfNoEditableTarget(sessionHold, generation: capturedGeneration)
-        let holdDuration = startTime.map { Date().timeIntervalSince($0) }
-
-        armProcessingWatchdog(sessionToken: sessionHold.token, audioDuration: holdDuration ?? 0)
+        let holdDuration = startTime.map { max(0, releasedAt.timeIntervalSince($0)) }
         scheduleStopGrace(sessionHold: sessionHold, holdDuration: holdDuration)
     }
 
@@ -3253,26 +3235,20 @@ final class AudioRecorder {
             abortForSecureInput()
             return
         }
-        // Capture ends in this synchronous main-thread pass (stream teardown
-        // below, or the file path's teardown), so no poll can fire between
-        // ending the guard and stopping the tap.
+        let captureWasSetUp = isSetUp
+        teardownMicEngine()
         invalidateSecureInputPollTimer()
-        let elapsed = startTime.map { Date().timeIntervalSince($0) } ?? 0
-        lastHoldDuration = elapsed
-
-        if streamingCoordinator.xaiSession != nil
-            || streamingCoordinator.elevenLabsSession != nil
-            || streamingCoordinator.geminiSession != nil
-            || streamingCoordinator.museSession != nil {
-            teardownMicEngine()
-        }
+        lastHoldDuration = holdDuration ?? 0
 
         // Stop/remove the tap before taking the recovery snapshot. A callback
         // holds captureDeliveryLock from its copy through its streaming send,
         // so every snapshotted buffer has already been handed to the session
         // that finalize will measure against this recording.
         let snapshot = snapshotBufferedAudioForStop()
+        endVoiceGateRecordingSession()
         let bufferedAudio = snapshot.buffers
+        let capturedDuration = StreamingCoordinator.bufferedSeconds(bufferedAudio)
+        let hadSpeech = recordingHadSpeech()
         if snapshot.timedOut {
             // A tap callback is still inside conversion/send, so the session
             // may be missing a buffer the snapshot contains. Never accept the
@@ -3289,20 +3265,41 @@ final class AudioRecorder {
 
         if Self.shouldDiscardAccidentalTap(
             holdDuration: holdDuration,
-            streamTextEver: streamTextEver
-        ) {
+            streamTextEver: streamTextEver,
+            hadSpeech: hadSpeech
+        ) || (capturedDuration > 0 && StreamingCoordinator.shouldTakeSilenceCancel(
+            everHadStreamText: streamTextEver,
+            heldSeconds: holdDuration,
+            bufferedSeconds: capturedDuration,
+            hadSpeech: hadSpeech
+        )) {
             finishAccidentalTap(sessionHeldToken: sessionHold.token)
             return
         }
 
-        let xaiContext = StreamingCoordinator.XAIStopContext(
-            duration: elapsed,
-            hadSpeech: recordingHadSpeech(),
+        // Persist a content-free capture result for the installed-app check.
+        // An engine can start successfully without delivering any PCM frames.
+        if captureWasSetUp && capturedDuration > 0 {
+            logger.notice("Dictation hold finished with audio frames")
+        } else {
+            logger.warning("Dictation hold ended without confirmed audio frames")
+        }
+
+        // The tap is gone, so the release cue cannot leak into its audio.
+        playFeedbackSound(named: "Pop")
+        hud.clearInterimText()
+        hud.setProcessing()
+        armProcessingWatchdog(sessionToken: sessionHold.token, audioDuration: capturedDuration)
+
+        let cloudContext = StreamingCoordinator.CloudStopContext(
+            duration: capturedDuration,
+            heldDuration: holdDuration,
+            hadSpeech: hadSpeech,
             bufferedAudio: bufferedAudio,
             streamTextEver: streamTextEver
         )
         if streamingCoordinator.handleStopXAI(
-            context: xaiContext,
+            context: cloudContext,
             onSilence: { [weak self] in
                 self?.finishDiscardedHold(
                     reason: "silence-guard",
@@ -3349,14 +3346,8 @@ final class AudioRecorder {
             return
         }
 
-        let elevenLabsContext = StreamingCoordinator.ElevenLabsStopContext(
-            duration: elapsed,
-            hadSpeech: recordingHadSpeech(),
-            bufferedAudio: bufferedAudio,
-            streamTextEver: streamTextEver
-        )
         if streamingCoordinator.handleStopElevenLabs(
-            context: elevenLabsContext,
+            context: cloudContext,
             onSilence: { [weak self] in
                 self?.finishDiscardedHold(
                     reason: "silence-guard",
@@ -3403,14 +3394,8 @@ final class AudioRecorder {
             return
         }
 
-        let geminiContext = StreamingCoordinator.GeminiStopContext(
-            duration: elapsed,
-            hadSpeech: recordingHadSpeech(),
-            bufferedAudio: bufferedAudio,
-            streamTextEver: streamTextEver
-        )
         if streamingCoordinator.handleStopGemini(
-            context: geminiContext,
+            context: cloudContext,
             onSilence: { [weak self] in
                 self?.finishDiscardedHold(
                     reason: "silence-guard",
@@ -3457,14 +3442,8 @@ final class AudioRecorder {
             return
         }
 
-        let museContext = StreamingCoordinator.MuseStopContext(
-            duration: elapsed,
-            hadSpeech: recordingHadSpeech(),
-            bufferedAudio: bufferedAudio,
-            streamTextEver: streamTextEver
-        )
         if streamingCoordinator.handleStopMuse(
-            context: museContext,
+            context: cloudContext,
             onSilence: { [weak self] in
                 self?.finishDiscardedHold(
                     reason: "silence-guard",
@@ -3512,31 +3491,26 @@ final class AudioRecorder {
         }
 
         stopFileBasedCapture(
+            capturedBuffers: bufferedAudio,
+            captureWasSetUp: captureWasSetUp,
             sessionHeldToken: sessionHold.token,
             sessionHeldSnapshot: sessionHold.snapshot,
-            sessionHeldFrontmostPID: sessionHold.pid,
-            everHadStreamText: streamTextEver
-                || streamingCoordinator.coordinatorEverHadStreamText
+            sessionHeldFrontmostPID: sessionHold.pid
         )
     }
 
-    /// Teardown for the file-based (tap+buffer) path — only touches the
-    /// `AVAudioEngine`/tap state if `startFileBasedCapture` actually set it
-    /// up, so calling this when a streaming session was active instead is
-    /// always safe.
+    /// Passes completed microphone audio to the file-backed pipeline.
     private func stopFileBasedCapture(
+        capturedBuffers: [AVAudioPCMBuffer],
+        captureWasSetUp: Bool,
         sessionHeldToken: UInt64?,
         sessionHeldSnapshot: CaretContext.Snapshot?,
-        sessionHeldFrontmostPID: pid_t?,
-        everHadStreamText: Bool = false
+        sessionHeldFrontmostPID: pid_t?
     ) {
-        pcmBuffersLock.lock()
-        let bufferCountAtStop = pcmBuffers.count
-        let captureBegan = micCaptureBeganThisHold
-        pcmBuffersLock.unlock()
+        let captureBegan = pcmBuffersLock.withLock { micCaptureBeganThisHold }
         guard !Self.shouldDiscardAsMicNotSetup(
-            isSetUp: isSetUp,
-            bufferCount: bufferCountAtStop,
+            isSetUp: captureWasSetUp,
+            bufferCount: capturedBuffers.count,
             micCaptureBeganThisHold: captureBegan
         ) else {
             finishDiscardedHold(
@@ -3547,14 +3521,7 @@ final class AudioRecorder {
             return
         }
 
-        teardownMicEngine()
-
-        pcmBuffersLock.lock()
-        let capturedBuffers = pcmBuffers
-        pcmBuffersLock.unlock()
-
-        let elapsed = startTime.map { Date().timeIntervalSince($0) } ?? 0
-        lastHoldDuration = elapsed
+        let elapsed = StreamingCoordinator.bufferedSeconds(capturedBuffers)
         logger.info("Recording stopped — duration \(String(format: "%.2f", elapsed))s, \(capturedBuffers.count) buffers")
 
         guard !capturedBuffers.isEmpty else {
@@ -3566,15 +3533,6 @@ final class AudioRecorder {
                 sessionHeldToken: sessionHeldToken
             )
             return
-        }
-
-        // Non-empty pcmBuffers always proceed to writeToFile — RMS silence
-        // cancel only applies when buffers are empty (handled above). Logs
-        // quiet-mic bypass for VOICE_DEBUG correlation.
-        if !recordingHadSpeech() {
-            vlog(
-                "file path: silence bypass — buffers=\(capturedBuffers.count) everHadStream=\(everHadStreamText) maxRMS below threshold"
-            )
         }
 
         writeToFile(
@@ -3590,7 +3548,7 @@ final class AudioRecorder {
     /// row (a tombstone per stray fn tap would only clutter History). Tears
     /// down the mic and any open stream so nothing keeps running.
     private func finishAccidentalTap(sessionHeldToken: UInt64?) {
-        vlog("accidental tap — hold under \(Self.accidentalTapMaxHoldSeconds)s with no stream text, discarding")
+        vlog("short silent hold — discarding")
         streamingCoordinator.cancelAll()
         teardownMicEngine()
         clearHeldCaretSnapshotMatchingSession(sessionHeldToken)
@@ -3646,9 +3604,8 @@ final class AudioRecorder {
         }
     }
 
-    /// Stops the engine and removes the mic tap. Shared by the file path's
-    /// teardown and the xAI-streaming stop (which needs the tap gone before it
-    /// finalizes the socket). Safe to call when no tap is installed.
+    /// Stops the engine and removes the mic tap before capture finalization.
+    /// Safe to call when no tap is installed.
     private func teardownMicEngine() {
         engineStartToken &+= 1
         engineStartInFlight = false
@@ -4098,22 +4055,24 @@ final class AudioRecorder {
                 .appendingPathComponent("voice-\(UUID().uuidString).caf")
 
             do {
-                let file = try AVAudioFile(
-                    forWriting: tmpURL,
-                    settings: format.settings,
-                    commonFormat: .pcmFormatFloat32,
-                    interleaved: false
-                )
-                try file.write(from: combined)
+                // Finalize the CAF header before copying or reading the capture.
+                do {
+                    let file = try AVAudioFile(
+                        forWriting: tmpURL,
+                        settings: format.settings,
+                        commonFormat: .pcmFormatFloat32,
+                        interleaved: false
+                    )
+                    try file.write(from: combined)
+                }
                 self.logger.info("Audio written: \(tmpURL.path) (\(String(format: "%.2f", duration))s)")
                 vlog("Audio file: \(tmpURL.path)  duration: \(String(format: "%.2f", duration))s")
 
-                let keepPaths = self.protectedAudioPathsProvider?() ?? []
                 let maxBytes = self.recordingBudgetBytesProvider?()
                     ?? Int64(RecordingRetention.defaultBudgetMB) * 1024 * 1024
                 RecordingRetention.handoffForTranscription(
                     from: tmpURL,
-                    keepPaths: keepPaths,
+                    keepPaths: self.protectedAudioPathsProvider?() ?? [],
                     maxBytes: maxBytes
                 ) { audioURL, retainedURL, cleanup in
                     DispatchQueue.main.async {
@@ -4121,7 +4080,8 @@ final class AudioRecorder {
                         var releasedHUD = false
                         self.asrSelector.pipeline.transcribeAndLog(
                             audioURL: audioURL,
-                            audioIsTemporary: retainedURL == nil,
+                            audioIsTemporary: true,
+                            retainedAudioURL: retainedURL,
                             sessionHeldToken: sessionHeldToken,
                             sessionHeldSnapshot: sessionHeldSnapshot,
                             sessionHeldFrontmostPID: sessionHeldFrontmostPID,
@@ -4150,6 +4110,7 @@ final class AudioRecorder {
                     }
                 }
             } catch {
+                try? FileManager.default.removeItem(at: tmpURL)
                 self.logger.error("Failed to write audio file: \(error.localizedDescription)")
                 DispatchQueue.main.async {
                     self.clearHeldCaretSnapshotMatchingSession(sessionHeldToken)

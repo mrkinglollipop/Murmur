@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Product oracle: did a recent dictation hold actually start the mic engine?
+# Product oracle: did the latest installed-app hold start and deliver audio?
 #
 # VoiceTests green is NOT this check. 2026-08-17 the suite passed while
 # every hold SIGABRT'd (prepare() before CurrentDevice), then passed again
@@ -17,9 +17,8 @@
 #   ORACLE_DICTATION_SKIP_IPS=1
 #
 # Exit:
-#   0  PASS — last installed-process audio event since launch and in the window
-#             is "AVAudioEngine started — recording"
-#             and no Murmur IPS mtime in the window
+#   0  PASS — installed-process engine start followed by captured audio frames
+#             since launch, and no Murmur IPS mtime in the window
 #   1  FAIL — last event is mic-start failure / NSException bind, or a fresh IPS
 #   2  NO HOLD — no qualifying installed-process event (not a pass; do not Sparkle)
 set -euo pipefail
@@ -77,9 +76,13 @@ try:
 except (ValueError, TypeError) as error:
     print(f"FAIL: invalid oracle metadata/log JSON: {error}", file=sys.stderr)
     sys.exit(1)
-pass_needle = "AVAudioEngine started — recording"
+start_needle = "AVAudioEngine started — recording"
+frames_needle = "Dictation hold finished with audio frames"
 fail_needles = (
     "mic start failed",
+    "AVAudioEngine start failed",
+    "Dictation hold ended without confirmed audio frames",
+    "No audio captured.",
     "AVAudioEngine start timed out",
     "bindInputNode: NSException",
     "NSException",
@@ -102,11 +105,13 @@ for event in events:
     message = event.get("eventMessage", "")
     if not isinstance(message, str):
         continue
-    if pass_needle in message:
+    if start_needle in message:
+        last = "started"
+    elif frames_needle in message and last == "started":
         last = "pass"
     elif any(n in message for n in fail_needles):
         last = "fail"
-if last is None:
+if last in (None, "started"):
     sys.exit(2)
 sys.exit(0 if last == "pass" else 1)
 ' "$PROCESS_PID" "$PROCESS_LAUNCH" "$INSTALLED_IMAGE"
@@ -183,16 +188,16 @@ fi
 
 case "$CLASSIFY_RC" in
   0)
-    echo "PASS: AVAudioEngine started — recording (installed Murmur PID $PROCESS_PID, since launch, last audio event in ${WINDOW})"
+    echo "PASS: engine started and delivered audio frames (installed Murmur PID $PROCESS_PID, since launch, last audio event in ${WINDOW})"
     exit 0
     ;;
   1)
-    echo "FAIL: last installed Murmur audio event since launch in ${WINDOW} is mic-start failure / NSException (not a later start)" >&2
+    echo "FAIL: microphone startup or audio capture failed in the latest installed-app hold" >&2
     echo "$LOG_TEXT" | tail -n 40 >&2
     exit 1
     ;;
   2)
-    echo "NO HOLD: no installed Murmur audio events since launch in last ${WINDOW} — not a pass. Hold fn, then re-run." >&2
+    echo "NO COMPLETE HOLD: no confirmed capture in ${WINDOW} — not a pass. Hold fn, speak, release, then re-run." >&2
     exit 2
     ;;
   *)

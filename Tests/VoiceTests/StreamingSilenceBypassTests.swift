@@ -2,85 +2,45 @@ import AVFoundation
 import XCTest
 @testable import Voice
 
-/// Silence-cancel predicate + Class A residual recovery for ghost dictation.
-///
-/// The predicate gained a duration floor on 2026-08-10: a 0.33 s dead-silent
-/// tap cascaded through batch "No transcript" into a cold local-model load and
-/// a 120 s timeout error, while a 1.93 s quiet hold (also under the RMS
-/// threshold) was legitimately rescued by the same fallback. Duration is the
-/// discriminator; loudness is deliberately NOT consulted.
+/// Short silent gestures, and recovery from live versus finalized text.
 final class StreamingSilenceBypassTests: XCTestCase {
 
-    private let floor = StreamingCoordinator.silenceCancelMaxBufferedSeconds
+    private let floor = StreamingCoordinator.silenceCancelMaxHeldSeconds
+
+    private func shouldCancel(
+        held: TimeInterval?,
+        captured: TimeInterval,
+        speech: Bool = false,
+        streamText: Bool = false
+    ) -> Bool {
+        StreamingCoordinator.shouldTakeSilenceCancel(
+            everHadStreamText: streamText,
+            heldSeconds: held,
+            bufferedSeconds: captured,
+            hadSpeech: speech
+        )
+    }
 
     func testSilenceCancelWhenNoStreamTextAndNoAudio() {
-        XCTAssertTrue(
-            StreamingCoordinator.shouldTakeSilenceCancel(
-                everHadStreamText: false,
-                bufferedSeconds: 0
-            )
-        )
-        XCTAssertFalse(
-            StreamingCoordinator.shouldTakeSilenceCancel(
-                everHadStreamText: true,
-                bufferedSeconds: 0
-            ),
-            "Class A: interim words must bypass silence cancel"
-        )
+        XCTAssertTrue(shouldCancel(held: 1.93, captured: 0))
+        XCTAssertFalse(shouldCancel(held: 1.93, captured: 0, streamText: true))
     }
 
-    func testTinyHoldBelowFloorIsDiscarded() {
-        // The live 2026-08-10 cascade: 0.33 s of dead air must not summon
-        // the batch→local fallback chain.
-        XCTAssertTrue(
-            StreamingCoordinator.shouldTakeSilenceCancel(
-                everHadStreamText: false,
-                bufferedSeconds: 0.33
-            )
-        )
+    func testTinySilentHoldIsDiscardedEvenWhenReleaseTailCrossesFloor() {
+        XCTAssertTrue(shouldCancel(held: 0.15, captured: 0.55))
+        XCTAssertTrue(shouldCancel(held: 0.33, captured: 0.73))
     }
 
-    func testQuietButRealHoldAboveFloorIsRescued() {
-        // The live counter-case: 1.93 s under the RMS threshold produced 14
-        // injected chars via batch fallback. Must keep bypassing.
-        XCTAssertFalse(
-            StreamingCoordinator.shouldTakeSilenceCancel(
-                everHadStreamText: false,
-                bufferedSeconds: 1.93
-            )
-        )
-    }
-
-    func testStreamTextAlwaysBypassesEvenWhenTiny() {
-        XCTAssertFalse(
-            StreamingCoordinator.shouldTakeSilenceCancel(
-                everHadStreamText: true,
-                bufferedSeconds: 0.1
-            )
-        )
+    func testQuietLongerHoldAndSpeechAtReleaseBothBypassSilenceCancel() {
+        XCTAssertFalse(shouldCancel(held: 1.93, captured: 2.33))
+        XCTAssertFalse(shouldCancel(held: 0.15, captured: 0.55, speech: true))
+        XCTAssertFalse(shouldCancel(held: 0.15, captured: 0.55, streamText: true))
     }
 
     func testFloorBoundary() {
-        XCTAssertTrue(
-            StreamingCoordinator.shouldTakeSilenceCancel(
-                everHadStreamText: false,
-                bufferedSeconds: floor - 0.01
-            )
-        )
-        XCTAssertTrue(
-            StreamingCoordinator.shouldTakeSilenceCancel(
-                everHadStreamText: false,
-                bufferedSeconds: floor
-            ),
-            "exactly at the floor is silence — inclusive <= (0.5 s CAF ghost fail 2026-08-31)"
-        )
-        XCTAssertFalse(
-            StreamingCoordinator.shouldTakeSilenceCancel(
-                everHadStreamText: false,
-                bufferedSeconds: floor + 0.01
-            ),
-            "just above the floor still proceeds to batch rescue"
-        )
+        XCTAssertTrue(shouldCancel(held: floor - 0.01, captured: floor + 0.39))
+        XCTAssertTrue(shouldCancel(held: floor, captured: floor + 0.4))
+        XCTAssertFalse(shouldCancel(held: floor + 0.01, captured: floor + 0.41))
     }
 
     func testBufferedSecondsSumsFrames() {
@@ -103,6 +63,72 @@ final class StreamingSilenceBypassTests: XCTestCase {
             1.5,
             accuracy: 0.0001
         )
+    }
+
+    @MainActor
+    func testGeminiStopKeepsFinalAndDraftSeparate() async throws {
+        let fixtures: [(draft: String, final: String, expected: String?)] = [
+            (
+                "Please book Thursday's meeting and send the agenda to the whole team.",
+                "Please cancel Thursday's meeting.",
+                nil
+            ),
+            (
+                "Please cancel Thursday's meeting. I'll follow up tomorrow.",
+                "Please cancel Thursday's meeting.",
+                "Please cancel Thursday's meeting. I'll follow up tomorrow."
+            ),
+            (
+                "Uh, uh, please cancel Thursday's meeting",
+                "Please cancel Thursday's meeting.",
+                "Please cancel Thursday's meeting."
+            )
+        ]
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 144_000))
+        buffer.frameLength = 144_000
+
+        for fixture in fixtures {
+            let endFrame = expectation(description: "terminal frame for \(fixture.draft)")
+            let result = expectation(description: "stop result for \(fixture.draft)")
+            let session = GeminiLiveTranscriber(apiKey: "fixture", messageSender: { message in
+                if case .string(let json) = message,
+                   json.contains("audioStreamEnd") || json.contains("activityEnd") {
+                    endFrame.fulfill()
+                }
+            })
+            try await session.start(beforeReadiness: {
+                session.handleServerEvent(#"{"setupComplete":{}}"#)
+            })
+            session.handleServerEvent(try geminiTranscriptEvent(key: "interimInputTranscription", text: fixture.draft))
+            let coordinator = StreamingCoordinator(geminiSession: session)
+            XCTAssertTrue(coordinator.handleStopGemini(
+                context: .init(duration: 9, heldDuration: 8.6, hadSpeech: true, bufferedAudio: [buffer], streamTextEver: true),
+                onSilence: {
+                    XCTFail("speech must bypass silence cancellation")
+                    result.fulfill()
+                },
+                onStreamSuccess: { text in
+                    XCTAssertEqual(text, fixture.expected)
+                    result.fulfill()
+                },
+                onBatchFallback: { buffers, duration in
+                    XCTAssertNil(fixture.expected)
+                    XCTAssertTrue(buffers.first === buffer)
+                    XCTAssertEqual(duration, 9)
+                    result.fulfill()
+                }
+            ))
+            await fulfillment(of: [endFrame], timeout: 2)
+            session.handleServerEvent(try geminiTranscriptEvent(key: "inputTranscription", text: fixture.final))
+            session.handleServerEvent(#"{"serverContent":{"turnComplete":true}}"#)
+            await fulfillment(of: [result], timeout: 3)
+        }
+    }
+
+    private func geminiTranscriptEvent(key: String, text: String) throws -> String {
+        let event = ["serverContent": [key: ["text": text]]]
+        return String(decoding: try JSONSerialization.data(withJSONObject: event), as: UTF8.self)
     }
 
     func testEmptyFinalizeRecoversPreFinalizeSnapshot() {

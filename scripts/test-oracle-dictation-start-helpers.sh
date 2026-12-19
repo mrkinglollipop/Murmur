@@ -77,28 +77,35 @@ PY
 }
 
 run_fix empty 2 ""
-run_fix started 0 "AVAudioEngine started — recording"
+complete=$'AVAudioEngine started — recording\nDictation hold finished with audio frames'
+run_fix started_only 2 "AVAudioEngine started — recording"
+run_fix frames_only 2 "Dictation hold finished with audio frames"
+run_fix started_and_captured 0 "$complete"
+run_fix no_frames 1 $'AVAudioEngine started — recording\nDictation hold ended without confirmed audio frames'
+run_fix new_start_without_frames 2 "$complete"$'\nAVAudioEngine started — recording'
+run_fix stale_frames_after_failure 1 $'AVAudioEngine started — recording\nmic start failed\nDictation hold finished with audio frames'
+run_fix zero_audio 1 "$complete"$'\nNo audio captured.'
 run_fix failed 1 "mic start failed: input format 0 ch"
 run_fix timeout 1 "AVAudioEngine start timed out after 2.0s"
 run_fix nsexc 1 "bindInputNode: NSException AVAudioEngineGraph::Initialize"
-run_fix fail_then_start 0 $'mic start failed\nAVAudioEngine started — recording'
+run_fix fail_then_start 0 $'mic start failed\n'"$complete"
 run_fix start_then_fail 1 $'AVAudioEngine started — recording\nmic start failed'
-run_fix test_host_only 2 'AVAudioEngine started — recording' \
+run_fix test_host_only 2 "$complete" \
   '/tmp/DerivedData/Build/Products/Debug/Murmur.app/Contents/MacOS/Murmur' \
   '2026-10-11 07:41:00.000000-0400' 5678
-run_fix test_host_after_launch 2 'AVAudioEngine started — recording' \
+run_fix test_host_after_launch 2 "$complete" \
   '/tmp/DerivedData/Build/Products/Debug/Murmur.app/Contents/MacOS/Murmur'
-run_fix installed_before_launch 2 'AVAudioEngine started — recording' \
+run_fix installed_before_launch 2 "$complete" \
   '/Applications/Murmur.app/Contents/MacOS/Murmur' '2026-10-11 07:41:00.000000-0400'
-run_fix installed_other_pid 2 'AVAudioEngine started — recording' \
+run_fix installed_other_pid 2 "$complete" \
   '/Applications/Murmur.app/Contents/MacOS/Murmur' '2026-10-11 07:44:00.000000-0400' 5678
-run_fix missing_identity 2 'AVAudioEngine started — recording' '' ''
+run_fix missing_identity 2 "$complete" '' ''
 # Shapes `log --style json` emits that Python 3.9's fromisoformat() rejects.
-run_fix ts_short_fraction 0 'AVAudioEngine started — recording' \
+run_fix ts_short_fraction 0 "$complete" \
   '/Applications/Murmur.app/Contents/MacOS/Murmur' '2026-10-11 07:44:00.5-0400'
-run_fix ts_zulu 0 'AVAudioEngine started — recording' \
+run_fix ts_zulu 0 "$complete" \
   '/Applications/Murmur.app/Contents/MacOS/Murmur' '2026-10-11T11:44:00.000Z'
-run_fix invalid_timestamp 2 'AVAudioEngine started — recording' \
+run_fix invalid_timestamp 2 "$complete" \
   '/Applications/Murmur.app/Contents/MacOS/Murmur' 'not-a-timestamp'
 
 echo ""

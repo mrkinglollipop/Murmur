@@ -81,6 +81,8 @@ struct SettingsView: View {
     @State private var showCleanupKeyRemoveConfirmation = false
 
     @State private var exportStatus: String?
+    @State private var includeUnlinkedAudio = false
+    @State private var exporting = false
     @State private var selectedSection: SettingsSection = SettingsSectionSession.selected
     @State private var permissionRefreshTick = 0
     @State private var permissionPollTimer: Timer?
@@ -155,6 +157,7 @@ struct SettingsView: View {
                         Text("Cloud").tag(true)
                     }
                     .pickerStyle(.segmented)
+                    .tint(Color(red: 0.65, green: 0.24, blue: 0.11))
                     .labelsHidden()
                 }
 
@@ -177,13 +180,18 @@ struct SettingsView: View {
                         .pickerStyle(.radioGroup)
                         .labelsHidden()
 
-                        Toggle("Toggle-lock recording (double-tap \(settingsStore.activationKeyOption.shortKeyName))", isOn: $settingsStore.useToggleLock)
+                        let usesFn = settingsStore.activationKeyOption == .fnGlobe
+                        Toggle("Hands-free recording", isOn: usesFn ? $settingsStore.useToggleLock : .constant(false))
                             .toggleStyle(.switch)
+                            .disabled(!usesFn)
+                            .opacity(usesFn ? 1 : 0.6)
                             .font(Theme.body(12))
                             .foregroundColor(Theme.textPrimary)
 
-                        Text("Double-tap \(settingsStore.activationKeyOption.shortKeyName) quickly to start hands-free recording that continues after release. Tap \(settingsStore.activationKeyOption.shortKeyName) again to stop.")
-                            .font(Theme.body(10))
+                        Text(usesFn
+                             ? "Double-tap fn within 400 ms to record hands-free. Tap fn again to stop."
+                             : "Hands-free recording requires fn / Globe. Hold Right Option to dictate.")
+                            .font(Theme.body(12))
                             .foregroundColor(Theme.textSecondary)
                     }
                 }
@@ -701,8 +709,6 @@ struct SettingsView: View {
             onConfirm: {
                 if let model = pendingModelDelete {
                     modelManager.delete(model)
-                    // The deleted model may be the active one: move dictation to
-                    // another downloaded model now, as the confirmation promised.
                     settingsStore.switchAwayFromDeleted(model)
                 }
                 pendingModelDelete = nil
@@ -774,7 +780,7 @@ struct SettingsView: View {
         return VStack(alignment: .leading, spacing: 0) {
             permissionRow(
                 title: "Microphone",
-                detail: "Records while you hold the key.",
+                detail: "Records during dictation and briefly after release.",
                 missingDetail: "Not granted. Murmur cannot record your voice.",
                 granted: snapshot.microphone,
                 settingsURL: PermissionDestination.microphone.url
@@ -900,10 +906,18 @@ struct SettingsView: View {
 
             Divider().overlay(Theme.hairline)
 
+            Toggle("Include recordings without a history entry", isOn: $includeUnlinkedAudio)
+                .font(Theme.body(12))
+                .disabled(exporting)
+            Text("This can include audio from deleted transcriptions.")
+                .font(Theme.body(12))
+                .foregroundColor(Theme.textSecondary)
+
             GlassEffectContainer(spacing: 10) {
-                Button("Export recordings + transcripts…") {
+                Button(exporting ? "Exporting…" : "Export recordings + transcripts…") {
                     exportRecordingsAndTranscripts()
                 }
+                .disabled(exporting)
                 .buttonStyle(.glassProminent)
                 .foregroundColor(Theme.ctaText)
                 .tint(Theme.lavender)
@@ -940,26 +954,35 @@ struct SettingsView: View {
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             let entries = settingsStore.historyStore?.entries ?? []
+            let includeOrphans = includeUnlinkedAudio
+            exporting = true
+            exportStatus = nil
             // Zip + file copies off main; hop back only for status UI.
             Task.detached(priority: .userInitiated) {
                 do {
-                    let count = try RecordingRetention.exportZip(
+                    let result = try RecordingRetention.exportZip(
                         to: url,
-                        historyEntries: entries
+                        historyEntries: entries,
+                        includeOrphanRecordings: includeOrphans
                     )
                     await MainActor.run {
-                        exportStatus = count == 0
-                            ? "Exported transcripts (no audio files on disk)."
-                            : "Exported \(count) recording(s) + transcripts."
+                        exporting = false
+                        includeUnlinkedAudio = false
+                        let summary = "Exported \(result.audioCount) recordings and \(result.transcriptCount) transcripts."
+                        exportStatus = result.omittedFiles.isEmpty
+                            ? summary
+                            : summary + " Could not include \(result.omittedFiles.count) files."
                         settingsStore.refreshRecordingUsage()
                         NSWorkspace.shared.activateFileViewerSelecting([url])
                     }
                 } catch RecordingRetention.ExportError.nothingToExport {
                     await MainActor.run {
-                        exportStatus = "Nothing to export yet — dictate something first."
+                        exporting = false
+                        exportStatus = "No matching recordings or transcripts to export."
                     }
                 } catch {
                     await MainActor.run {
+                        exporting = false
                         exportStatus = "Export failed: \(error.localizedDescription)"
                     }
                 }
@@ -1143,11 +1166,12 @@ struct SettingsView: View {
         guard let model = pendingModelDelete else {
             return "The model will need to be downloaded again."
         }
-        if settingsStore.selectedLocalModel == model {
-            if let replacement = settingsStore.replacementIfDeleting(model) {
-                return "The model will need to be downloaded again. Dictation will switch to \(replacement.displayName)."
+        if let replacement = settingsStore.replacementIfDeleting(model) {
+            let message = "The model will need to be downloaded again. Your local model will switch to \(replacement.displayName)."
+            if replacement == .appleSpeech {
+                return message + " Apple speech needs an installed asset for a supported dictation language."
             }
-            return "The model will need to be downloaded again. No other local model is downloaded, so local dictation will not work until you download one."
+            return message
         }
         return "The model will need to be downloaded again."
     }
