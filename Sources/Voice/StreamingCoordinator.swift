@@ -95,31 +95,20 @@ final class StreamingCoordinator {
     /// Minimum extension beyond finalize before treating snapshot as real tail.
     static let snapshotTailRecoveryMinChars: Int = 3
 
-    /// Below this much captured audio (inclusive), a hold with no stream text
-    /// is discarded as silence instead of entering the batch→local fallback
-    /// chain. Evidence (2026-08-10 log): a 0.33 s dead-silent tap cascaded
-    /// through batch "No transcript" into a cold local-model load and a 120 s
-    /// timeout error, while a 1.93 s *quiet* hold (also under the RMS
-    /// threshold) was legitimately rescued by the same fallback (14 injected
-    /// chars). Duration separates those two; loudness does not — do NOT gate
-    /// this on `hadSpeech`.
-    ///
-    /// Inclusive (`<=`): a 0.5 s CAF at exactly the floor (48 kHz × 24_000
-    /// frames) previously bypassed silence-cancel (`bufferedSeconds < 0.5`),
-    /// ran empty Gemini finalize → local batch, and flashed
-    /// "Transcription failed" beside a later successful Gemini hold
-    /// (2026-08-31 history).
-    static let silenceCancelMaxBufferedSeconds: TimeInterval = 0.5
+    /// A short silent gesture can accumulate more than this much audio
+    /// during the release tail. Use held time, and keep real speech crossing
+    /// release or quiet longer holds eligible for recovery.
+    static let silenceCancelMaxHeldSeconds: TimeInterval = 0.5
 
-    /// Silence cancel only when there was never stream text and the captured
-    /// audio is absent or at most `silenceCancelMaxBufferedSeconds`.
-    /// Longer buffers bypass local RMS `hadSpeech` — quiet real speech below
-    /// the RMS threshold has been rescued by the batch fallback in the field.
     static func shouldTakeSilenceCancel(
         everHadStreamText: Bool,
-        bufferedSeconds: TimeInterval
+        heldSeconds: TimeInterval?,
+        bufferedSeconds: TimeInterval,
+        hadSpeech: Bool
     ) -> Bool {
-        !everHadStreamText && bufferedSeconds <= silenceCancelMaxBufferedSeconds
+        guard !everHadStreamText else { return false }
+        return bufferedSeconds == 0
+            || (!hadSpeech && (heldSeconds ?? bufferedSeconds) <= silenceCancelMaxHeldSeconds)
     }
 
     /// Total captured seconds across PCM buffers (frames ÷ sample rate).
@@ -248,9 +237,17 @@ final class StreamingCoordinator {
         if snapshotHasCompetingLongerTail(finalize: finalTrim, snapshot: snapTrim) {
             return true
         }
-        guard duration >= lengthMismatchBatchMinDuration else { return false }
-        guard snapTrim.count > finalTrim.count + lengthMismatchMinCharGap else { return false }
-        return !snapshotExtendsFinalize(finalize: finalTrim, snapshot: snapTrim)
+        guard duration >= lengthMismatchBatchMinDuration,
+              !snapshotExtendsFinalize(finalize: finalTrim, snapshot: snapTrim),
+              !snapshotExtendsFinalize(finalize: snapTrim, snapshot: finalTrim) else { return false }
+
+        if snapTrim.count > finalTrim.count + lengthMismatchMinCharGap { return true }
+        let finalWords = Set(tokenizeForPrefix(finalTrim))
+        let snapshotWords = Set(tokenizeForPrefix(snapTrim))
+        // A long recording can yield differently worded drafts of comparable
+        // length. Re-decode when the two have little vocabulary in common.
+        return min(finalWords.count, snapshotWords.count) >= 3
+            && finalWords.intersection(snapshotWords).count * 2 < max(finalWords.count, snapshotWords.count)
     }
 
     /// A speculative snapshot and authoritative final share a substantial
@@ -289,6 +286,17 @@ final class StreamingCoordinator {
     ) -> String? {
         let finalTrim = finalizeText.trimmingCharacters(in: .whitespacesAndNewlines)
         let snapTrim = preFinalizeSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        #if os(macOS)
+        // Recognize a cleaned-up final without reintroducing its removed
+        // hesitations as a recovered head or tail.
+        if !finalTrim.isEmpty, !snapTrim.isEmpty,
+           tokenizeForPrefix(finalTrim) == tokenizeForPrefix(
+               HesitationNormalizer.normalize(snapTrim, codeAware: false, enabled: true)
+           ) {
+            return truncated ? nil : finalizeText
+        }
+        #endif
 
         if truncated {
             if snapTrim.count > finalTrim.count,
@@ -658,17 +666,32 @@ final class StreamingCoordinator {
 
     // MARK: - Stop (xAI)
 
-    struct XAIStopContext {
+    struct CloudStopContext {
         let duration: TimeInterval
+        let heldDuration: TimeInterval?
         let hadSpeech: Bool
         let bufferedAudio: [AVAudioPCMBuffer]
         /// Optional pre-sampled latch from the recorder; OR'd with session/coordinator.
         let streamTextEver: Bool
+
+        init(
+            duration: TimeInterval,
+            heldDuration: TimeInterval? = nil,
+            hadSpeech: Bool,
+            bufferedAudio: [AVAudioPCMBuffer],
+            streamTextEver: Bool
+        ) {
+            self.duration = duration
+            self.heldDuration = heldDuration
+            self.hadSpeech = hadSpeech
+            self.bufferedAudio = bufferedAudio
+            self.streamTextEver = streamTextEver
+        }
     }
 
     /// Handles xAI streaming stop. Returns `true` when this path consumed the stop.
     func handleStopXAI(
-        context: XAIStopContext,
+        context: CloudStopContext,
         onSilence: @escaping () -> Void,
         onStreamSuccess: @escaping (String) -> Void,
         onBatchFallback: @escaping ([AVAudioPCMBuffer], TimeInterval) -> Void
@@ -683,7 +706,12 @@ final class StreamingCoordinator {
         let preFinalizeSnapshot = session.joinedTranscriptSnapshot()
         xaiSession = nil
 
-        if Self.shouldTakeSilenceCancel(everHadStreamText: everHad, bufferedSeconds: bufferedSecs) {
+        if Self.shouldTakeSilenceCancel(
+            everHadStreamText: everHad,
+            heldSeconds: context.heldDuration,
+            bufferedSeconds: bufferedSecs,
+            hadSpeech: context.hadSpeech
+        ) {
             vlog("xai streaming: no speech — skipping (silence guard) everHad=\(everHad) buffers=\(context.bufferedAudio.count) bufferedSecs=\(String(format: "%.2f", bufferedSecs)) hadSpeech=\(context.hadSpeech)")
             session.cancel()
             onSilence()
@@ -737,17 +765,10 @@ final class StreamingCoordinator {
 
     // MARK: - Stop (ElevenLabs)
 
-    struct ElevenLabsStopContext {
-        let duration: TimeInterval
-        let hadSpeech: Bool
-        let bufferedAudio: [AVAudioPCMBuffer]
-        let streamTextEver: Bool
-    }
-
     /// Handles ElevenLabs Scribe RT streaming stop. Returns `true` when this
     /// path consumed the stop. Mirrors `handleStopXAI`.
     func handleStopElevenLabs(
-        context: ElevenLabsStopContext,
+        context: CloudStopContext,
         onSilence: @escaping () -> Void,
         onStreamSuccess: @escaping (String) -> Void,
         onBatchFallback: @escaping ([AVAudioPCMBuffer], TimeInterval) -> Void
@@ -761,7 +782,12 @@ final class StreamingCoordinator {
         let preFinalizeSnapshot = session.joinedTranscriptSnapshot()
         elevenLabsSession = nil
 
-        if Self.shouldTakeSilenceCancel(everHadStreamText: everHad, bufferedSeconds: bufferedSecs) {
+        if Self.shouldTakeSilenceCancel(
+            everHadStreamText: everHad,
+            heldSeconds: context.heldDuration,
+            bufferedSeconds: bufferedSecs,
+            hadSpeech: context.hadSpeech
+        ) {
             vlog("elevenlabs streaming: no speech — skipping (silence guard) everHad=\(everHad) buffers=\(context.bufferedAudio.count) bufferedSecs=\(String(format: "%.2f", bufferedSecs)) hadSpeech=\(context.hadSpeech)")
             session.cancel()
             onSilence()
@@ -819,17 +845,10 @@ final class StreamingCoordinator {
 
     // MARK: - Stop (Gemini)
 
-    struct GeminiStopContext {
-        let duration: TimeInterval
-        let hadSpeech: Bool
-        let bufferedAudio: [AVAudioPCMBuffer]
-        let streamTextEver: Bool
-    }
-
     /// Handles Gemini Live streaming stop. Returns `true` when this path
     /// consumed the stop. Mirrors `handleStopElevenLabs`.
     func handleStopGemini(
-        context: GeminiStopContext,
+        context: CloudStopContext,
         onSilence: @escaping () -> Void,
         onStreamSuccess: @escaping (String) -> Void,
         onBatchFallback: @escaping ([AVAudioPCMBuffer], TimeInterval) -> Void
@@ -843,7 +862,12 @@ final class StreamingCoordinator {
         let preFinalizeSnapshot = session.joinedTranscriptSnapshot()
         geminiSession = nil
 
-        if Self.shouldTakeSilenceCancel(everHadStreamText: everHad, bufferedSeconds: bufferedSecs) {
+        if Self.shouldTakeSilenceCancel(
+            everHadStreamText: everHad,
+            heldSeconds: context.heldDuration,
+            bufferedSeconds: bufferedSecs,
+            hadSpeech: context.hadSpeech
+        ) {
             vlog("gemini streaming: no speech — skipping (silence guard) everHad=\(everHad) buffers=\(context.bufferedAudio.count) bufferedSecs=\(String(format: "%.2f", bufferedSecs)) hadSpeech=\(context.hadSpeech)")
             session.cancel()
             onSilence()
@@ -897,17 +921,10 @@ final class StreamingCoordinator {
 
     // MARK: - Stop (Muse)
 
-    struct MuseStopContext {
-        let duration: TimeInterval
-        let hadSpeech: Bool
-        let bufferedAudio: [AVAudioPCMBuffer]
-        let streamTextEver: Bool
-    }
-
     /// Handles Meta Muse streaming stop. Returns `true` when this path
     /// consumed the stop. Mirrors `handleStopGemini`.
     func handleStopMuse(
-        context: MuseStopContext,
+        context: CloudStopContext,
         onSilence: @escaping () -> Void,
         onStreamSuccess: @escaping (String) -> Void,
         onBatchFallback: @escaping ([AVAudioPCMBuffer], TimeInterval) -> Void
@@ -921,7 +938,12 @@ final class StreamingCoordinator {
         let preFinalizeSnapshot = session.joinedTranscriptSnapshot()
         museSession = nil
 
-        if Self.shouldTakeSilenceCancel(everHadStreamText: everHad, bufferedSeconds: bufferedSecs) {
+        if Self.shouldTakeSilenceCancel(
+            everHadStreamText: everHad,
+            heldSeconds: context.heldDuration,
+            bufferedSeconds: bufferedSecs,
+            hadSpeech: context.hadSpeech
+        ) {
             vlog("muse streaming: no speech — skipping (silence guard) everHad=\(everHad) buffers=\(context.bufferedAudio.count) bufferedSecs=\(String(format: "%.2f", bufferedSecs)) hadSpeech=\(context.hadSpeech)")
             session.cancel()
             onSilence()

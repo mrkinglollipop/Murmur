@@ -841,13 +841,15 @@ final class MicHealthTests: XCTestCase {
                                                   commonFormat: .pcmFormatFloat32, interleaved: false)
         try XCTUnwrap(writer).write(from: buffer)
         XCTAssertEqual(writer?.length, 32_000)
-        // Exercise the same open-writer handoff used by AudioRecorder.
-        var retained: URL?
-        RecordingRetention.handoffForTranscription(from: source) { url, retainedURL, _ in
-            retained = retainedURL
-            XCTAssertEqual(try? AVAudioFile(forReading: url).length, 32_000)
-        }
+        // Exercise the finalized capture handoff used by AudioRecorder.
         writer = nil
+        var retained: URL?
+        RecordingRetention.handoffForTranscription(from: source) { url, retainedURL, cleanup in
+            retained = retainedURL
+            XCTAssertEqual(url, source)
+            XCTAssertEqual(try? AVAudioFile(forReading: url).length, 32_000)
+            cleanup()
+        }
         let retainedFile = try AVAudioFile(forReading: XCTUnwrap(retained))
         XCTAssertEqual(retainedFile.length, 32_000)
         let samples = try Self.readAllSamples(from: retainedFile)

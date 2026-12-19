@@ -44,13 +44,15 @@ final class MuseLiveTests: XCTestCase {
     }
 
     func testStalledSetupSendTimesOutWithinReadinessWindow() async {
+        // The independent sender ignores its caller's cancellation. Give it
+        // a finite lifetime and release it when the timeout check finishes.
+        let stall = Task.detached { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+        defer { stall.cancel() }
         let transcriber = MuseLiveTranscriber(
             apiKey: "test-key",
             readinessTimeoutSeconds: 0.3,
             messageSender: { _ in
-                // Never returns and ignores cancellation — a stalled connect. The
-                // injected sender replaces the socket, so start() stays off the network.
-                await withCheckedContinuation { (_: CheckedContinuation<Void, Never>) in }
+                _ = await stall.value
             }
         )
         let started = Date()

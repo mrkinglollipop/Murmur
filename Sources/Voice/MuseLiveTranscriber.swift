@@ -74,7 +74,7 @@ final class MuseLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
     private var doneContinuation: CheckedContinuation<String, Never>?
     private var doneResolved = false
 
-    private var finalizeRequested = false
+    private var finalizeEndSignalStarted = false
     private var finalizeBoundaryArmed = false
     private var finalizeSpeechCompleteSeen = false
     private var tornDown = false
@@ -268,7 +268,7 @@ final class MuseLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
             return text
         }
         tornDown = true
-        finalizeRequested = true
+        finalizeEndSignalStarted = false
         finalizeBoundaryArmed = false
         finalizeSpeechCompleteSeen = false
         stateLock.unlock()
@@ -326,15 +326,15 @@ final class MuseLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
             return accumulatedSoFar
         }
 
-        stateLock.lock()
-        finalizeSpeechCompleteSeen = false
-        stateLock.unlock()
         if task != nil || injectedMessageSender != nil {
             do {
                 try await AsyncDeadline.run(
                     seconds: max(0, finalizeDeadline.timeIntervalSinceNow),
                     timeoutError: { CloudTranscriptionError(provider: .meta, message: "Finalize deadline exceeded while ending audio") },
-                    operation: { [self] in try await sendMessage(.string(Self.makeEndStreamJSON())) }
+                    operation: { [self] in
+                        stateLock.withLock { finalizeEndSignalStarted = true }
+                        try await sendMessage(.string(Self.makeEndStreamJSON()))
+                    }
                 )
             } catch {
                 markStreamIntegrityFailed()
@@ -347,10 +347,11 @@ final class MuseLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
             }
         }
         stateLock.lock()
+        finalizeEndSignalStarted = true
         finalizeBoundaryArmed = true
         let shouldResolveDone = finalizeSpeechCompleteSeen && !doneResolved
         let earlyContinuation = shouldResolveDone ? doneContinuation : nil
-        let earlyText = Self.joinedTranscript(segments: committedSegments, partial: latestPartial)
+        let earlyText = committedSegments.joined(separator: " ")
         if shouldResolveDone {
             doneResolved = true
             doneContinuation = nil
@@ -367,10 +368,7 @@ final class MuseLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
                 return await withCheckedContinuation { (continuation: CheckedContinuation<String, Never>) in
                     self.stateLock.lock()
                     if self.doneResolved {
-                        let text = Self.joinedTranscript(
-                            segments: self.committedSegments,
-                            partial: self.latestPartial
-                        )
+                        let text = self.committedSegments.joined(separator: " ")
                         self.stateLock.unlock()
                         continuation.resume(returning: text)
                         return
@@ -458,7 +456,7 @@ final class MuseLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
         committedSegments = []
         latestPartial = ""
         everHadNonEmptyStreamText = false
-        finalizeRequested = false
+        finalizeEndSignalStarted = false
         finalizeBoundaryArmed = false
         finalizeSpeechCompleteSeen = false
     }
@@ -649,8 +647,12 @@ final class MuseLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
             everHadNonEmptyStreamText = true
         }
         let running = Self.joinedTranscript(segments: committedSegments, partial: latestPartial)
-        if finalizeRequested { finalizeSpeechCompleteSeen = true }
-        let shouldResolveDone = finalizeRequested && finalizeBoundaryArmed && !doneResolved
+        let committed = committedSegments.joined(separator: " ")
+        if finalizeEndSignalStarted {
+            finalizeSpeechCompleteSeen = true
+            if running != committed { lastFinalizeRequiresBufferedAudioRecovery = true }
+        }
+        let shouldResolveDone = finalizeEndSignalStarted && finalizeBoundaryArmed && !doneResolved
         let continuation = shouldResolveDone ? doneContinuation : nil
         if shouldResolveDone {
             doneResolved = true
@@ -658,7 +660,7 @@ final class MuseLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
         }
         stateLock.unlock()
 
-        continuation?.resume(returning: running)
+        continuation?.resume(returning: committed)
         onInterim?(running)
         vlog("muse-stream: speechComplete (\(trimmed.count) chars)")
     }

@@ -73,7 +73,7 @@ final class GeminiLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
     private var doneContinuation: CheckedContinuation<String, Never>?
     private var doneResolved = false
 
-    private var finalizeRequested = false
+    private var finalizeEndSignalStarted = false
     private var finalizeBoundaryArmed = false
     private var finalizeCommittedEventSeen = false
     private var finalizeTurnCompleteSeen = false
@@ -303,7 +303,7 @@ final class GeminiLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
             return text
         }
         tornDown = true
-        finalizeRequested = true
+        finalizeEndSignalStarted = false
         finalizeBoundaryArmed = false
         finalizeCommittedEventSeen = false
         finalizeTurnCompleteSeen = false
@@ -374,10 +374,6 @@ final class GeminiLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
             return accumulatedSoFar
         }
 
-        stateLock.lock()
-        finalizeCommittedEventSeen = false
-        finalizeTurnCompleteSeen = false
-        stateLock.unlock()
         if task != nil || injectedMessageSender != nil {
             let endFrame: String
             switch liveOptions.vadMode {
@@ -392,7 +388,12 @@ final class GeminiLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
                 try await AsyncDeadline.run(
                     seconds: max(0, finalizeDeadline.timeIntervalSinceNow),
                     timeoutError: { CloudTranscriptionError(provider: .gemini, message: "Finalize deadline exceeded while ending audio") },
-                    operation: { [self] in try await sendMessage(.string(endFrame)) }
+                    operation: { [self] in
+                        // Drain-time events cannot answer an end frame that
+                        // has not been handed to the transport yet.
+                        stateLock.withLock { finalizeEndSignalStarted = true }
+                        try await sendMessage(.string(endFrame))
+                    }
                 )
             } catch {
                 markStreamIntegrityFailed()
@@ -405,18 +406,12 @@ final class GeminiLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
             }
         }
         stateLock.lock()
+        // Direct event-driven tests without a socket use this same boundary.
+        finalizeEndSignalStarted = true
         finalizeBoundaryArmed = true
-        let shouldResolveDone = finalizeCommittedEventSeen
-            && finalizeTurnCompleteSeen
-            && !doneResolved
-        let earlyContinuation = shouldResolveDone ? doneContinuation : nil
-        let earlyText = Self.joinedTranscript(segments: committedSegments, partial: latestPartial)
-        if shouldResolveDone {
-            doneResolved = true
-            doneContinuation = nil
-        }
+        let completion = completedTranscriptLocked().map { ($0, takeDoneContinuationLocked()) }
         stateLock.unlock()
-        earlyContinuation?.resume(returning: earlyText)
+        if let (text, continuation) = completion { continuation?.resume(returning: text) }
 
         let remainingWait = max(0, finalizeDeadline.timeIntervalSinceNow)
         let waitNs = UInt64(remainingWait * 1_000_000_000)
@@ -427,7 +422,7 @@ final class GeminiLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
                 return await withCheckedContinuation { (continuation: CheckedContinuation<String, Never>) in
                     self.stateLock.lock()
                     if self.doneResolved {
-                        let text = Self.joinedTranscript(segments: self.committedSegments, partial: self.latestPartial)
+                        let text = self.committedSegments.joined(separator: " ")
                         self.stateLock.unlock()
                         continuation.resume(returning: text)
                         return
@@ -512,7 +507,7 @@ final class GeminiLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
         committedSegments = []
         latestPartial = ""
         everHadNonEmptyStreamText = false
-        finalizeRequested = false
+        finalizeEndSignalStarted = false
         finalizeBoundaryArmed = false
         finalizeCommittedEventSeen = false
         finalizeTurnCompleteSeen = false
@@ -734,39 +729,38 @@ final class GeminiLiveTranscriber: NSObject, URLSessionWebSocketDelegate {
             latestPartial = ""
         }
         let running = Self.joinedTranscript(segments: committedSegments, partial: latestPartial)
-        if finalizeRequested { finalizeCommittedEventSeen = true }
-        let shouldResolveDone = finalizeRequested
-            && finalizeBoundaryArmed
-            && finalizeCommittedEventSeen
-            && finalizeTurnCompleteSeen
-            && !doneResolved
-        let continuation = shouldResolveDone ? doneContinuation : nil
-        if shouldResolveDone {
-            doneResolved = true
-            doneContinuation = nil
-        }
+        let endSignalStarted = finalizeEndSignalStarted
+        if endSignalStarted { finalizeCommittedEventSeen = true }
+        let completion = completedTranscriptLocked().map { ($0, takeDoneContinuationLocked()) }
         stateLock.unlock()
-        continuation?.resume(returning: running)
+        if let (text, continuation) = completion { continuation?.resume(returning: text) }
         onInterim?(running)
-        vlog("gemini-stream: inputTranscription (\(trimmed.count) chars) finalizeRequested=\(finalizeRequested)")
+        vlog("gemini-stream: inputTranscription (\(trimmed.count) chars) endSignalStarted=\(endSignalStarted)")
     }
 
     private func noteTurnComplete() {
         stateLock.lock()
-        if finalizeRequested { finalizeTurnCompleteSeen = true }
-        let shouldResolveDone = finalizeRequested
-            && finalizeBoundaryArmed
-            && finalizeCommittedEventSeen
-            && finalizeTurnCompleteSeen
-            && !doneResolved
-        let continuation = shouldResolveDone ? doneContinuation : nil
-        let running = Self.joinedTranscript(segments: committedSegments, partial: latestPartial)
-        if shouldResolveDone {
-            doneResolved = true
-            doneContinuation = nil
-        }
+        if finalizeEndSignalStarted { finalizeTurnCompleteSeen = true }
+        let completion = completedTranscriptLocked().map { ($0, takeDoneContinuationLocked()) }
         stateLock.unlock()
-        continuation?.resume(returning: running)
+        if let (text, continuation) = completion { continuation?.resume(returning: text) }
+    }
+
+    /// An uncovered hypothesis at turn completion needs either a later
+    /// commit or buffered-audio recovery. Keep it out of the provider final.
+    private func completedTranscriptLocked() -> String? {
+        guard finalizeBoundaryArmed, finalizeCommittedEventSeen,
+              finalizeTurnCompleteSeen, !doneResolved else { return nil }
+        let committed = committedSegments.joined(separator: " ")
+        let live = Self.joinedTranscript(segments: committedSegments, partial: latestPartial)
+        return committed == live ? committed : nil
+    }
+
+    private func takeDoneContinuationLocked() -> CheckedContinuation<String, Never>? {
+        doneResolved = true
+        let continuation = doneContinuation
+        doneContinuation = nil
+        return continuation
     }
 
     private func sendMessage(_ message: URLSessionWebSocketTask.Message) async throws {

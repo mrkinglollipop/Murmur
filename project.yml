@@ -94,7 +94,7 @@ targets:
         # Normal Dock app (NOT LSUIElement): the app shows in the Dock while
         # running and quits with Cmd-Q / Dock → Quit, like Wispr. It still
         # installs a menu-bar status item and the floating HUD pill.
-        NSMicrophoneUsageDescription: "Murmur uses the microphone to capture audio while you hold the push-to-talk key."
+        NSMicrophoneUsageDescription: "Murmur records while you dictate, including a short interval after release to capture your last words."
         NSLocalNetworkUsageDescription: "Murmur finds and connects to your own Macs on your network when you use or share a Mac with My Mac Server."
         # Bonjour type for My Mac Server (MacShare.serviceType).
         NSBonjourServices:
