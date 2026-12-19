@@ -211,6 +211,42 @@ final class StorePersistenceTests: XCTestCase {
         XCTAssertTrue(entry.savedWithoutInsertion)
     }
 
+    func testFailedRetryStatusBelongsOnlyToItsRowUntilRetried() {
+        let first = UUID(), second = UUID()
+        var state = HistoryRetryState()
+        XCTAssertTrue(state.begin(first))
+        XCTAssertTrue(state.begin(second))
+        state.finish(first, succeeded: false)
+        XCTAssertTrue(state.failed(first))
+        XCTAssertFalse(state.contains(first))
+        XCTAssertTrue(state.contains(second))
+        XCTAssertFalse(state.failed(second))
+        XCTAssertTrue(state.begin(first))
+        XCTAssertFalse(state.failed(first))
+        state.finish(first, succeeded: true)
+        XCTAssertFalse(state.failed(first))
+    }
+
+    @MainActor
+    func testHistoryRetryFailuresReachHistoryWithoutTakingOverRecordingHUD() async {
+        let pipeline = TranscriptionPipeline()
+        let id = UUID()
+        let finished = expectation(description: "Both retry failures reached History")
+        finished.expectedFulfillmentCount = 2
+        pipeline.onFailure = { _ in XCTFail("Retry should not change the dictation HUD") }
+        let completion: (TranscriptionPipeline.InjectPipelineResult) -> Void = { result in
+            XCTAssertEqual(result, .failed)
+            finished.fulfill()
+        }
+        pipeline.reportTranscriptionFailure(engineID: "test", audioPath: nil,
+            replaceHistoryEntryID: id, sessionHeldToken: 0, completion: completion)
+        pipeline.finishTranscription(text: "", hadExplicitTrailingNewline: false,
+            engineID: "test", audioPath: nil, replaceHistoryEntryID: id,
+            sessionHeldToken: 0, sessionHeldSnapshot: nil, sessionHeldFrontmostPID: nil,
+            completion: completion)
+        await fulfillment(of: [finished], timeout: 2)
+    }
+
     @MainActor
     func testHistoryRetryCompletionSavesWithoutInsertionOrHeldContext() async {
         let pipeline = TranscriptionPipeline()
@@ -403,6 +439,9 @@ final class StorePersistenceTests: XCTestCase {
             .appendingPathComponent("murmur-history-cap-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         tempURLs.append(directory)
+        let previousRecordings = RecordingRetention.recordingsDirectoryOverride
+        RecordingRetention.recordingsDirectoryOverride = directory
+        defer { RecordingRetention.recordingsDirectoryOverride = previousRecordings }
         let droppedAudio = directory.appendingPathComponent("dropped.caf")
         let sharedAudio = directory.appendingPathComponent("shared.caf")
         let newestAudio = directory.appendingPathComponent("newest.caf")
@@ -428,11 +467,23 @@ final class StorePersistenceTests: XCTestCase {
         XCTAssertEqual(HistoryStore(fileURL: file).entries.count, 1000)
     }
 
+    func testLastSuccessfulTranscriptSkipsEditsAndFailedRows() {
+        let store = HistoryStore(fileURL: tempFile("last-successful-transcript"))
+        store.append(text: "actual dictation", engine: "test", injected: true)
+        store.append(text: "edited selection", engine: "test", injected: true, kind: .edit)
+        store.append(text: "", engine: "test", injected: false, failed: true)
+        store.append(text: HistoryEntry.failedPlaceholderText, engine: "test", injected: false)
+        XCTAssertEqual(store.lastSuccessfulTranscript?.text, "actual dictation")
+    }
+
     func testHistoryDeleteRemovesRetainedAudioFile() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("murmur-test-audio-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         tempURLs.append(dir)
+        let previousRecordings = RecordingRetention.recordingsDirectoryOverride
+        RecordingRetention.recordingsDirectoryOverride = dir
+        defer { RecordingRetention.recordingsDirectoryOverride = previousRecordings }
         let audio = dir.appendingPathComponent("clip.wav")
         let other = dir.appendingPathComponent("other.wav")
         try Data([0]).write(to: audio)

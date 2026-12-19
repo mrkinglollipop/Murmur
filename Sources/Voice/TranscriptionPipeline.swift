@@ -525,12 +525,13 @@ final class TranscriptionPipeline {
     /// - Parameters sessionHeldToken/Snapshot/FrontmostPID: when `sessionHeldToken`
     ///   is non-nil, use that triple (sampled at recording-stop) instead of
     ///   reading `heldCaret*` at entry — avoids poisoning across async IO/ASR
-    ///   gaps. History-retry leaves them nil and keeps entry-sample behavior.
+    ///   gaps. History retry skips the live hold context.
     /// `onHoldAbandoned` releases live HUD ownership on main without completing
     /// transcription. `completion` remains terminal so temporary audio stays alive.
     func transcribeAndLog(
         audioURL: URL,
         audioIsTemporary: Bool = false,
+        retainedAudioURL: URL? = nil,
         replaceHistoryEntryID: UUID? = nil,
         sessionHeldToken providedToken: UInt64? = nil,
         sessionHeldSnapshot providedSnapshot: CaretContext.Snapshot? = nil,
@@ -549,13 +550,14 @@ final class TranscriptionPipeline {
             return
         }
 
-        let audioPath = Self.historyAudioPath(audioURL: audioURL, audioIsTemporary: audioIsTemporary)
+        let audioPath = retainedAudioURL?.path
+            ?? Self.historyAudioPath(audioURL: audioURL, audioIsTemporary: audioIsTemporary)
         let replaceID = replaceHistoryEntryID
-        // Prefer stop-sampled hold when provided; otherwise sample at entry
-        // (history-retry / legacy callers). Entry sample still races a newer
-        // hold — live dictation must pass the stop-time triple.
-        let (sessionHeldToken, sessionHeldSnapshot, sessionHeldFrontmostPID) =
-            sampleSessionHold(
+        // Live dictation uses the stop-time hold. History retry has no hold.
+        let (sessionHeldToken, sessionHeldSnapshot, sessionHeldFrontmostPID):
+            (UInt64, CaretContext.Snapshot?, pid_t?) = replaceID != nil
+            ? (0, nil, nil)
+            : sampleSessionHold(
                 providedToken: providedToken,
                 providedSnapshot: providedSnapshot,
                 providedPID: providedPID
@@ -839,8 +841,8 @@ final class TranscriptionPipeline {
             if replaceHistoryEntryID == nil {
                 self.clearHeldCaretSnapshot(matching: sessionHeldToken)
             }
-            // The user already saw this hold dismissed; no late error pill.
-            if !abandoned, self.shouldNotifyFailure(for: sessionHeldToken) {
+            // History reports retries inline. The HUD belongs to active dictation.
+            if replaceHistoryEntryID == nil, !abandoned, self.shouldNotifyFailure(for: sessionHeldToken) {
                 let failure: DictationFailure
                 if let appleError = error as? AppleSpeechEngineError,
                    case .assetNotInstalled = appleError {
@@ -1226,7 +1228,7 @@ final class TranscriptionPipeline {
                 if replaceHistoryEntryID == nil {
                     self.clearHeldCaretSnapshot(matching: sessionHeldToken)
                 }
-                if !abandoned, self.shouldNotifyFailure(for: sessionHeldToken) {
+                if replaceHistoryEntryID == nil, !abandoned, self.shouldNotifyFailure(for: sessionHeldToken) {
                     self.onFailure?(voiceEditInstruction == nil ? .transcriptionFailed : .voiceEditFailed)
                 }
                 if voiceEditInstruction == nil, audioPath != nil || saveWithoutInsertion {

@@ -317,7 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             return self.transformsStore.transforms.first
         }
         hotkeyController?.lastDictationProvider = { [weak self] in
-            self?.historyStore.entries.first?.text
+            self?.historyStore.lastSuccessfulTranscript?.text
         }
         hotkeyController?.transformCredentialsProvider = { [weak self] in
             self?.settingsStore.transformCredentials() ?? .unavailable

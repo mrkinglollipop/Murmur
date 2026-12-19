@@ -30,6 +30,13 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     /// engine heard, so it must never seed dictionary learning.
     static let failedPlaceholderText = "Transcription failed"
 
+    /// Earlier versions let users replace a failure placeholder by hand.
+    /// Keep those edits visible and exportable without treating them as speech.
+    var hasDisplayableText: Bool {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !value.isEmpty && !(failed && value == Self.failedPlaceholderText)
+    }
+
     /// Whether `text` is real recognizer output a user edit can teach the
     /// dictionary from.
     var isLearnableEditSource: Bool {
@@ -97,6 +104,13 @@ final class HistoryStore: ObservableObject {
     }
     private let protectedPathsLock = NSLock()
     private var protectedPaths: [String] = []
+
+    var lastSuccessfulTranscript: HistoryEntry? {
+        entries.first {
+            $0.kind == .dictation && $0.isLearnableEditSource
+                && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
 
     /// Lifetime counters for Insights. Unlike `entries` these are not capped
     /// and do not shrink when rows are deleted or roll off.
@@ -234,14 +248,18 @@ final class HistoryStore: ObservableObject {
 
     private func save() {
         guard !savesBlocked else { return }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
         do {
-            let data = try encoder.encode(entries)
-            try data.write(to: fileURL, options: .atomic)
+            try persist(entries)
         } catch {
             reportSaveFailure()
         }
+    }
+
+    private func persist(_ entries: [HistoryEntry]) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(entries)
+        try data.write(to: fileURL, options: .atomic)
     }
 
     private func scheduleSave() {
@@ -318,18 +336,23 @@ final class HistoryStore: ObservableObject {
                         index -= 1
                         continue
                     }
-                    if let path = candidate.audioPath { droppedPaths.insert(path) }
+                    if let path = candidate.audioPath, !path.isEmpty {
+                        droppedPaths.insert(RecordingRetention.normalizedPath(path))
+                    }
                     self.entries.remove(at: index)
                     overflow -= 1
                     index -= 1
                 }
                 if overflow > 0 {
-                    droppedPaths.formUnion(self.entries.suffix(overflow).compactMap(\.audioPath))
+                    let overflowPaths = self.entries.suffix(overflow).compactMap(\.audioPath)
+                        .filter { !$0.isEmpty }.map(RecordingRetention.normalizedPath)
+                    droppedPaths.formUnion(overflowPaths)
                     self.entries.removeLast(overflow)
                 }
-                let remainingPaths = Set(self.entries.compactMap(\.audioPath))
-                for path in droppedPaths.subtracting(remainingPaths) where !path.isEmpty {
-                    try? FileManager.default.removeItem(atPath: path)
+                let remainingPaths = Set(self.entries.compactMap(\.audioPath)
+                    .filter { !$0.isEmpty }.map(RecordingRetention.normalizedPath))
+                for path in droppedPaths.subtracting(remainingPaths) where RecordingRetention.isRetainedPath(path) {
+                    try? RecordingRetention.removeRecording(at: path)
                 }
             }
             self.save()
@@ -349,19 +372,24 @@ final class HistoryStore: ObservableObject {
     /// `route` nil retries where the take went before (`TakeRoute.recorded`),
     /// so a retry never sends audio somewhere new unless the person picked it.
     func retryTranscription(id: UUID, asrSelector: ASREngineSelector, route: TakeRoute? = nil,
-                            completion: (() -> Void)? = nil) {
+                            completion: ((Bool) -> Void)? = nil) {
         func start() {
             guard let entry = self.entries.first(where: { $0.id == id }),
-                  let path = entry.audioPath,
-                  FileManager.default.fileExists(atPath: path) else {
-                completion?()
+                  let path = entry.audioPath, !path.isEmpty else {
+                completion?(false)
                 return
             }
 
             let url = URL(fileURLWithPath: path)
+            guard RecordingRetention.beginUsing(url) else {
+                self.clearMissingAudioPathsSync()
+                completion?(false)
+                return
+            }
             let take = route ?? asrSelector.recordedTakeRoute(engineID: entry.engine)
-            asrSelector.transcribeAndLog(audioURL: url, replaceHistoryEntryID: id, route: take) { _ in
-                completion?()
+            asrSelector.transcribeAndLog(audioURL: url, replaceHistoryEntryID: id, route: take) { result in
+                RecordingRetention.endUsing(url)
+                completion?(result == .savedToHistory)
             }
         }
 
@@ -462,19 +490,55 @@ final class HistoryStore: ObservableObject {
         }
     }
 
-    /// Removes the entry with the given `id` and its retained audio file. No
-    /// undo — the view gates this behind a confirmation dialog.
-    func delete(id: UUID) {
+    func hasLinkedAudio(for entry: HistoryEntry) -> Bool {
+        guard let path = entry.audioPath, !path.isEmpty else { return false }
+        var directory = ObjCBool(false)
+        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && !directory.boolValue
+    }
+
+    func canDeleteLinkedAudio(for entry: HistoryEntry) -> Bool {
+        guard let path = entry.audioPath, hasLinkedAudio(for: entry),
+              RecordingRetention.isRetainedPath(path) else { return false }
+        let normalized = RecordingRetention.normalizedPath(path)
+        return !entries.contains { other in
+            guard other.id != entry.id, let otherPath = other.audioPath, !otherPath.isEmpty else { return false }
+            return RecordingRetention.normalizedPath(otherPath) == normalized
+        }
+    }
+
+    /// Persists deletion immediately. Only Murmur's own unshared recordings can be removed.
+    func delete(id: UUID, deleteAudio: Bool = true) {
         func mutate() {
-            let audioPaths = self.entries
-                .filter { $0.id == id }
-                .compactMap(\.audioPath)
-                .filter { !$0.isEmpty }
-            self.entries.removeAll { $0.id == id }
-            for path in audioPaths {
-                try? FileManager.default.removeItem(atPath: path)
+            guard let entry = self.entries.first(where: { $0.id == id }) else { return }
+            guard !self.savesBlocked else {
+                self.reportSaveFailure()
+                return
             }
-            self.scheduleSave()
+            let previous = self.entries
+            let remaining = previous.filter { $0.id != id }
+            do {
+                try self.persist(remaining)
+            } catch {
+                self.reportSaveFailure()
+                return
+            }
+            if deleteAudio, let path = entry.audioPath, self.canDeleteLinkedAudio(for: entry) {
+                do {
+                    try RecordingRetention.removeRecording(at: path)
+                } catch {
+                    let removalError = error
+                    do {
+                        try self.persist(previous)
+                        self.saveFailure.report("History could not delete the recording. \(removalError.localizedDescription)")
+                        return
+                    } catch {
+                        self.saveFailure.report("The transcription was deleted. Murmur could not remove the recording. \(removalError.localizedDescription)")
+                    }
+                }
+            }
+            self.saveWorkItem?.cancel()
+            self.saveWorkItem = nil
+            self.entries = remaining
         }
         if Thread.isMainThread {
             mutate()

@@ -215,12 +215,36 @@ final class RecordingRetentionTests: XCTestCase {
     func testRetainedHandoffPreservesHistoryAudioAfterTempCleanup() throws {
         let source = writeTempSource(named: "retained.caf", bytes: 128)
         RecordingRetention.handoffForTranscription(from: source, maxBytes: 1024) { audioURL, retainedURL, cleanup in
-            XCTAssertEqual(audioURL, retainedURL)
-            XCTAssertNotEqual(audioURL, source)
-            XCTAssertEqual(TranscriptionPipeline.historyAudioPath(audioURL: audioURL, audioIsTemporary: false), audioURL.path)
+            XCTAssertEqual(audioURL, source)
+            guard let retainedURL else {
+                cleanup()
+                return XCTFail("Expected retained audio")
+            }
+            XCTAssertNotEqual(retainedURL, source)
+            RecordingRetention.pruneNow(maxCount: 0, maxBytes: 1)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: retainedURL.path))
             cleanup()
             XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
-            XCTAssertTrue(FileManager.default.fileExists(atPath: audioURL.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: retainedURL.path))
+        }
+    }
+
+    func testConcurrentCapturesStayReadableUntilTheirOwnJobsFinish() throws {
+        let firstSource = writeTempSource(named: "first.caf", bytes: 128)
+        let secondSource = writeTempSource(named: "second.caf", bytes: 256)
+        RecordingRetention.handoffForTranscription(from: firstSource, maxBytes: 1024) { first, firstRetained, finishFirst in
+            RecordingRetention.handoffForTranscription(from: secondSource, maxBytes: 1024) { second, secondRetained, finishSecond in
+                XCTAssertNotEqual(first, second)
+                XCTAssertNotEqual(firstRetained, secondRetained)
+                RecordingRetention.pruneNow(maxCount: 0, maxBytes: 1)
+                XCTAssertEqual(try? Data(contentsOf: first).count, 128)
+                XCTAssertEqual(try? Data(contentsOf: second).count, 256)
+                finishFirst()
+                XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+                XCTAssertEqual(try? Data(contentsOf: second).count, 256)
+                finishSecond()
+                XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
+            }
         }
     }
 
@@ -248,6 +272,28 @@ final class RecordingRetentionTests: XCTestCase {
         TranscriptionPipeline.discardUnloggedAudio(audioPath: nil, shouldLog: false)
     }
 
+    func testEditedFailureRemainsVisibleAndExportableAfterUpgrade() throws {
+        let historyURL = tempRoot.appendingPathComponent("legacy.json")
+        let store = HistoryStore(fileURL: historyURL)
+        store.append(text: "", engine: "test", injected: false, failed: true)
+        let failed = try XCTUnwrap(store.entries.first)
+        XCTAssertFalse(failed.hasDisplayableText)
+        store.updateText(id: failed.id, newText: "My saved correction")
+        store.flush()
+        let updated = try XCTUnwrap(HistoryStore(fileURL: historyURL).entries.first)
+        XCTAssertTrue(updated.failed)
+        XCTAssertTrue(updated.hasDisplayableText)
+        XCTAssertFalse(updated.isLearnableEditSource)
+
+        let archive = tempRoot.appendingPathComponent("edited.zip")
+        let result = try RecordingRetention.exportZip(
+            to: archive, historyEntries: [updated], includeOrphanRecordings: false
+        )
+        XCTAssertEqual(result.transcriptCount, 1)
+        let name = try XCTUnwrap(try manifestRows(in: archive).first?["transcriptFile"] as? String)
+        XCTAssertEqual(try archiveOutput(["-p", archive.path, "transcripts/\(name)"]), "My saved correction")
+    }
+
     func testExportZipPackagesAudioAndTranscripts() throws {
         let src = writeTempSource(named: "export-me.caf", bytes: 512)
         guard let retained = RecordingRetention.retain(
@@ -267,15 +313,21 @@ final class RecordingRetentionTests: XCTestCase {
             failed: false
         )
         let dest = tempRoot.appendingPathComponent("out.zip")
-        let count = try RecordingRetention.exportZip(to: dest, historyEntries: [entry])
-        XCTAssertEqual(count, 1)
+        let result = try RecordingRetention.exportZip(
+            to: dest, historyEntries: [entry], includeOrphanRecordings: false
+        )
+        XCTAssertEqual(result.audioCount, 1)
+        XCTAssertEqual(result.transcriptCount, 1)
+        XCTAssertTrue(result.omittedFiles.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: dest.path))
         XCTAssertGreaterThan((try FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.intValue ?? 0, 0)
     }
 
     func testExportNothingThrows() {
         XCTAssertThrowsError(
-            try RecordingRetention.exportZip(to: tempRoot.appendingPathComponent("empty.zip"), historyEntries: [])
+            try RecordingRetention.exportZip(
+                to: tempRoot.appendingPathComponent("empty.zip"), historyEntries: [], includeOrphanRecordings: false
+            )
         ) { error in
             XCTAssertEqual(error as? RecordingRetention.ExportError, .nothingToExport)
         }
@@ -287,10 +339,136 @@ final class RecordingRetentionTests: XCTestCase {
         try previous.write(to: destination)
         let entry = HistoryEntry(text: "Keep this transcript.", engine: "test", injected: true)
         XCTAssertThrowsError(try RecordingRetention.exportZip(
-            to: destination, historyEntries: [entry],
+            to: destination, historyEntries: [entry], includeOrphanRecordings: false,
             zipExecutableURL: URL(fileURLWithPath: "/usr/bin/false")
         ))
         XCTAssertEqual(try Data(contentsOf: destination), previous)
+    }
+
+    func testInvalidZipCannotReplaceExistingDestination() throws {
+        let destination = tempRoot.appendingPathComponent("previous.zip")
+        let previous = Data("previous export".utf8)
+        try previous.write(to: destination)
+        let fakeZip = tempRoot.appendingPathComponent("fake-zip")
+        try """
+        #!/bin/sh
+        printf 'not a zip' > "$2"
+        """.write(to: fakeZip, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeZip.path)
+        let entry = HistoryEntry(text: "Keep this transcript.", engine: "test", injected: true)
+
+        XCTAssertThrowsError(try RecordingRetention.exportZip(
+            to: destination, historyEntries: [entry], includeOrphanRecordings: false, zipExecutableURL: fakeZip
+        ))
+        XCTAssertEqual(try Data(contentsOf: destination), previous)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: tempRoot.path)
+            .contains { $0.hasPrefix(".murmur-export-") })
+    }
+
+    func testPartialExportCannotReplaceAnExistingArchiveOrPublishAnEmptyOne() throws {
+        let audio = recordingsDir.appendingPathComponent("bad.caf")
+        try Data(count: 16).write(to: audio)
+        let previous = tempRoot.appendingPathComponent("previous.zip")
+        let sentinel = Data("previous export".utf8)
+        try sentinel.write(to: previous)
+        let entry = HistoryEntry(text: "example", engine: "test", injected: true, audioPath: audio.path)
+        XCTAssertThrowsError(try RecordingRetention.exportZip(
+            to: previous, historyEntries: [entry], includeOrphanRecordings: false, fileManager: FailingCopyManager()
+        ))
+        XCTAssertEqual(try Data(contentsOf: previous), sentinel)
+        let empty = tempRoot.appendingPathComponent("empty.zip")
+        XCTAssertThrowsError(try RecordingRetention.exportZip(
+            to: empty, historyEntries: [], includeOrphanRecordings: true, fileManager: FailingCopyManager()
+        ))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: empty.path))
+    }
+
+    func testFailedAudioCopyDoesNotLeaveDanglingManifestReferences() throws {
+        let good = try XCTUnwrap(RecordingRetention.retain(from: writeTempSource(named: "good.caf", bytes: 8)))
+        let bad = recordingsDir.appendingPathComponent("bad.caf")
+        try Data(count: 16).write(to: bad)
+        let entries = [
+            HistoryEntry(text: "first", engine: "test", injected: true, audioPath: good.path),
+            HistoryEntry(text: "second", engine: "test", injected: true, audioPath: bad.path)
+        ]
+        let archive = tempRoot.appendingPathComponent("partial.zip")
+        let result = try RecordingRetention.exportZip(
+            to: archive, historyEntries: entries, includeOrphanRecordings: true, fileManager: FailingCopyManager()
+        )
+
+        XCTAssertEqual(result.audioCount, 1)
+        XCTAssertEqual(result.transcriptCount, 2)
+        XCTAssertEqual(result.omittedFiles, ["recordings/bad.caf"])
+        let contents = try archiveOutput(["-Z1", archive.path])
+        let manifest = try manifestRows(in: archive)
+        XCTAssertEqual(manifest.count, 2)
+        XCTAssertFalse(contents.contains("recordings/bad.caf"))
+        for row in manifest {
+            if let audio = row["audioFile"] as? String {
+                XCTAssertTrue(contents.contains("recordings/\(audio)"))
+            }
+            if let transcript = row["transcriptFile"] as? String {
+                XCTAssertTrue(contents.contains("transcripts/\(transcript)"))
+            }
+        }
+    }
+
+    func testDeletingTranscriptionLeavesAudioForOptInExportAndPreservesSharedFiles() throws {
+        let audio = recordingsDir.appendingPathComponent("shared.caf")
+        try Data([0]).write(to: audio)
+        let store = HistoryStore(fileURL: tempRoot.appendingPathComponent("history.json"))
+        store.append(text: "first", engine: "test", injected: true, audioPath: audio.path)
+        store.append(text: "second", engine: "test", injected: true, audioPath: audio.path)
+        store.append(text: "third", engine: "test", injected: true)
+
+        store.delete(id: store.entries[1].id, deleteAudio: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+        store.delete(id: store.entries[1].id, deleteAudio: false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+
+        let linkedOnly = tempRoot.appendingPathComponent("linked-only.zip")
+        let withOrphans = tempRoot.appendingPathComponent("with-orphans.zip")
+        XCTAssertEqual(try RecordingRetention.exportZip(
+            to: linkedOnly, historyEntries: store.entries, includeOrphanRecordings: false
+        ).audioCount, 0)
+        XCTAssertEqual(try RecordingRetention.exportZip(
+            to: withOrphans, historyEntries: store.entries, includeOrphanRecordings: true
+        ).audioCount, 1)
+        XCTAssertFalse(try archiveOutput(["-Z1", linkedOnly.path]).contains("shared.caf"))
+        XCTAssertTrue(try manifestRows(in: withOrphans).contains { $0["id"] as? String == "orphan-shared.caf" })
+
+        store.append(text: "relinked", engine: "test", injected: true, audioPath: audio.path)
+        store.delete(id: store.entries[0].id, deleteAudio: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
+        XCTAssertEqual(HistoryStore(fileURL: tempRoot.appendingPathComponent("history.json")).entries.count, 1)
+    }
+
+    private func manifestRows(in archive: URL) throws -> [[String: Any]] {
+        let manifest = try archiveOutput(["-p", archive.path, "manifest.json"])
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(manifest.utf8)) as? [[String: Any]])
+    }
+
+    private func archiveOutput(_ arguments: [String]) throws -> String {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        process.arguments = arguments
+        process.standardOutput = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private final class FailingCopyManager: FileManager, @unchecked Sendable {
+        override func copyItem(at srcURL: URL, to dstURL: URL) throws {
+            if srcURL.lastPathComponent == "bad.caf" {
+                try Data([0]).write(to: dstURL)
+                throw CocoaError(.fileReadNoPermission)
+            }
+            try super.copyItem(at: srcURL, to: dstURL)
+        }
     }
 }
 
@@ -307,11 +485,15 @@ final class RetentionInFlightAndPunctuationTests: XCTestCase {
         try Data(count: 100).write(to: newer)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: older.path)
 
-        RecordingRetention.markInFlight(older)
+        XCTAssertTrue(RecordingRetention.beginUsing(older))
+        XCTAssertTrue(RecordingRetention.beginUsing(older))
         RecordingRetention.prune(maxCount: 1, maxBytes: 0, keepPaths: [], in: dir)
         XCTAssertTrue(FileManager.default.fileExists(atPath: older.path), "in-flight take must not be pruned")
-        RecordingRetention.clearInFlight(older)
-        RecordingRetention.prune(maxCount: 1, maxBytes: 0, keepPaths: [], in: dir)
+        RecordingRetention.endUsing(older)
+        RecordingRetention.prune(maxCount: 1, maxBytes: 1, keepPaths: [], in: dir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: older.path), "a second retry still needs the file")
+        RecordingRetention.endUsing(older)
+        RecordingRetention.prune(maxCount: 0, maxBytes: 1, keepPaths: [], in: dir)
         XCTAssertFalse(FileManager.default.fileExists(atPath: older.path))
     }
 
