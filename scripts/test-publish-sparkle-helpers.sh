@@ -778,10 +778,19 @@ case "${0##*/}" in
     case "$*" in
       *--verify*verify-download*) event verify-download ;;
       *--verify*) event verify-local ;;
-      *) event sign; echo 'sparkle:edSignature="fixture-signature" length="3"' ;;
+      *)
+        event sign
+        if [ "${ORDER_SCENARIO:-}" = changed-during-sign ]; then
+          printf BAD > "$ORDER_ROOT/build/Murmur-1.0.dmg"
+        fi
+        echo 'sparkle:edSignature="fixture-signature" length="3"' ;;
     esac
     exit 0 ;;
-  generate_keys) exit 0 ;;
+  generate_keys)
+    if [ "${ORDER_SCENARIO:-}" = changed-before-sign ]; then
+      printf BAD > "$ORDER_ROOT/build/Murmur-1.0.dmg"
+    fi
+    exit 0 ;;
   gh)
     case "$1 $2" in
       'release view') exit 0 ;;
@@ -814,7 +823,13 @@ case "${0##*/}" in
     if [ "$code" = 1 ]; then echo 200; exit 0; fi
     case "${out##*/}" in
       appcast.prev.xml) event fetch; cp "$ORDER_ROOT/prior.xml" "$out" ;;
-      verify-download-*) event download; printf DMG > "$out" ;;
+      verify-download-*)
+        event download
+        if [ "${ORDER_SCENARIO:-}" = changed-download ]; then
+          printf BAD > "$out"
+        else
+          printf DMG > "$out"
+        fi ;;
       appcast.preupload.xml) event recheck; cp "$ORDER_ROOT/prior.xml" "$out" ;;
       appcast.live.xml) event live; cp "$ORDER_ROOT/live.xml" "$out" ;;
       *) exit 97 ;;
@@ -870,7 +885,7 @@ PYPLIST
 sparkle_public_key_from_seed_file() { echo fixture-key; }
 publish_main
 ORDER_DRIVER
-for scenario in public local icon-failure team-failure; do
+for scenario in public local icon-failure team-failure changed-before-sign changed-during-sign changed-download; do
   : > "$TMP/order.log"
   local_only=0 icon_rc=0 team=ABCDE12345
   case "$scenario" in
@@ -881,19 +896,27 @@ for scenario in public local icon-failure team-failure; do
   rc=0
   env -i PATH="$TMP/order-bin:$PATH" HOME="$TMP/home" TMPDIR="$TMP" \
     SCRIPT="$SCRIPT" ORDER_ROOT="$TMP/order" ORDER_LOG="$TMP/order.log" \
+    ORDER_SCENARIO="$scenario" \
     NOTARIZE=1 ALLOW_UNNOTARIZED="$local_only" ICON_RC="$icon_rc" \
     DEVELOPMENT_TEAM="$team" SPARKLE_PRIVATE_KEY="$TMP/order/seed" \
     SPARKLE_BIN="$TMP/order-bin" UPDATES_REPO=fixture/updates \
     /bin/bash "$TMP/order-driver" > "$TMP/order-output" 2>&1 || rc=$?
-  if python3 - "$scenario" "$rc" "$TMP/order.log" <<'PYORDER'
+  if python3 - "$scenario" "$rc" "$TMP/order.log" "$TMP/order-output" <<'PYORDER'
 import pathlib, sys
-scenario, rc, log = sys.argv[1:]
+scenario, rc, log, output = sys.argv[1:]
 events = pathlib.Path(log).read_text().splitlines()
 expected = ['status', 'sha', 'icon']
 if scenario == 'public':
     expected += ['team', 'fetch', 'xcodegen', 'make', 'mount', 'stapler', 'codesign',
                  'sign', 'verify-local', 'upload-dmg', 'download', 'verify-download',
                  'recheck', 'backup', 'upload-appcast', 'upload-stable', 'live']
+elif scenario.startswith('changed-'):
+    expected += ['team', 'fetch', 'xcodegen', 'make', 'mount', 'stapler', 'codesign']
+    if scenario != 'changed-before-sign':
+        expected += ['sign']
+    if scenario == 'changed-download':
+        expected += ['verify-local', 'upload-dmg', 'download']
+    assert 'DMG bytes differ' in pathlib.Path(output).read_text()
 elif scenario == 'local':
     expected += ['make']
 elif scenario == 'team-failure':
