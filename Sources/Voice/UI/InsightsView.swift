@@ -16,16 +16,17 @@ struct InsightsView: View {
             let today = calendar.startOfDay(for: Date())
             let dailyWords = historyStore.usage.wordsByDay(calendar: calendar)
             let totalWords = dailyWords.values.reduce(0, +)
-            let cutoff = calendar.date(byAdding: .day, value: -7, to: today) ?? today
-            let wordsThisWeek = dailyWords.filter { $0.key >= cutoff }.values.reduce(0, +)
+            let wordsThisWeek = Self.wordsInLastSevenDays(dailyWords, today: today, calendar: calendar)
+            let failures = historyStore.entries.filter { $0.kind == .dictation && $0.failed }.count
             let streak = Self.dayStreak(activeDays: Set(dailyWords.keys), today: today, calendar: calendar)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     LazyVGrid(columns: columns, spacing: 12) {
                         MetricCard(label: "Words dictated", value: Self.groupedInteger(totalWords))
-                        MetricCard(label: "Words this week", value: Self.groupedInteger(wordsThisWeek))
+                        MetricCard(label: "Words in 7 days", value: Self.groupedInteger(wordsThisWeek))
                         MetricCard(label: "Day streak", value: Self.groupedInteger(streak))
                         MetricCard(label: "Dictations", value: Self.groupedInteger(historyStore.usage.dictations))
+                        MetricCard(label: "Failures in history", value: Self.groupedInteger(failures))
                         MetricCard(
                             label: "Dictionary fixes",
                             value: Self.groupedInteger(dictionaryStore.entries.reduce(0) { $0 + $1.fixCount })
@@ -36,6 +37,12 @@ struct InsightsView: View {
                 .padding(16)
             }
         }
+    }
+
+    static func wordsInLastSevenDays(_ words: [Date: Int], today: Date, calendar: Calendar) -> Int {
+        let end = calendar.startOfDay(for: today)
+        let start = calendar.date(byAdding: .day, value: -6, to: end) ?? end
+        return words.filter { (start...end).contains($0.key) }.values.reduce(0, +)
     }
 
     static func metricsWordCount(_ text: String) -> Int {
@@ -100,13 +107,17 @@ struct InsightsView: View {
                                     .fill(heatmapColor(intensity: intensity))
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 14)
-                                    .accessibilityHidden(true)
+                                    .help(day.formatted(date: .abbreviated, time: .omitted) + " · " +
+                                          Self.groupedInteger(wordsByDay[day] ?? 0) + " words")
+                                    .accessibilityElement()
+                                    .accessibilityLabel(day.formatted(date: .complete, time: .omitted))
+                                    .accessibilityValue(Self.groupedInteger(wordsByDay[day] ?? 0) + " words")
                             }
                         }
                     }
                 }
             }
-            .accessibilityElement(children: .ignore)
+            .accessibilityElement(children: .contain)
             .accessibilityLabel("Words per day for the last eight weeks. \(Self.groupedInteger(total)) total words.")
             HStack(spacing: 5) {
                 Text("Fewer")

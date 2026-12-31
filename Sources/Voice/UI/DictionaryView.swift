@@ -258,7 +258,14 @@ struct DictionaryView: View {
         }
     }
 
-    private func handleRestore(_ record: CorrectionRecord) {
+    func handleRestore(_ record: CorrectionRecord) {
+        // Capture the rejected IDs first. learn() synchronously appends an
+        // accepted record for this pair when called on the main thread.
+        let rejectedIDs = correctionsLog.records.filter {
+            $0.source == .learnRejected
+                && $0.heard.caseInsensitiveCompare(record.heard) == .orderedSame
+                && $0.replaced.caseInsensitiveCompare(record.replaced) == .orderedSame
+        }.map(\.id)
         store.unblockPair(heard: record.heard, replaced: record.replaced)
         // announce: false — no pop-up; the pair returns as a pending suggestion
         // in the learned-words banner (inert until Add). Coordinator appends
@@ -269,8 +276,7 @@ struct DictionaryView: View {
             userInitiated: true,
             announce: false
         )
-        // Always dismiss the rejected row, even when learn is a no-op.
-        removeLogPair(record)
+        correctionsLog.remove(ids: rejectedIDs)
     }
 
     private func handleLearnAcceptedRevert(_ record: CorrectionRecord) {

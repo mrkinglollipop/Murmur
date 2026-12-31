@@ -57,9 +57,9 @@ After those files change: `install-local.sh`, one fn-hold, then:
 
 ```bash
 bash scripts/oracle-dictation-start.sh
-# 0 = engine started this window
+# 0 = engine started and delivered audio frames this window
 # 1 = crash or mic start failed
-# 2 = no hold in the window — not a pass; do not Sparkle
+# 2 = no complete hold in the window — not a pass; do not Sparkle
 ```
 
 Offline encode check (Linux-safe):
@@ -101,9 +101,11 @@ still not a product pass until `oracle-dictation-start.sh` exits 0.
   is typically under `$(getconf DARWIN_USER_TEMP_DIR)voice-debug.log`.
   Transcript text is never logged — only counts and timing.
   For Finder- or Sparkle-launched builds, run `launchctl setenv VOICE_DEBUG 1` before launching Murmur.
-- This repository intentionally has **no CI**. Local verification (above) is
-  the gate — do not re-add a GitHub Actions workflow without an explicit
-  maintainer decision.
+- [macOS Verify](.github/workflows/macos-verify.yml) runs the unsigned Debug
+  build, VoiceTests, and offline checks for pull requests and pushes to
+  `main` on a standard Apple Silicon GitHub runner. It skips docs-only changes.
+  The signed install, live dictation oracle, notarization, and publishing stay
+  on the Mac Studio.
 - `engine.prepare()` before `AudioUnitSetProperty(CurrentDevice)` raises an
   ObjC `NSException`; Swift `try` does not catch it (Sparkle 0.1.36 SIGABRT on
   every hold). Set the device first; `prepare()` inside `ObjCExceptionCatcher`.

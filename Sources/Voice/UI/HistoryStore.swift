@@ -30,6 +30,13 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     /// engine heard, so it must never seed dictionary learning.
     static let failedPlaceholderText = "Transcription failed"
 
+    /// Earlier versions let users replace a failure placeholder by hand.
+    /// Keep those edits visible and exportable without treating them as speech.
+    var hasDisplayableText: Bool {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !value.isEmpty && !(failed && value == Self.failedPlaceholderText)
+    }
+
     /// Whether `text` is real recognizer output a user edit can teach the
     /// dictionary from.
     var isLearnableEditSource: Bool {
@@ -84,6 +91,10 @@ final class HistoryStore: ObservableObject {
 
     @Published private(set) var saveFailure = SaveFailureNotice()
 
+    /// Kept here rather than in HistoryView, which RootView replaces on tab changes.
+    @Published private(set) var retries = HistoryRetryState()
+    private var editedDuringRetry: Set<UUID> = []
+
     @Published private(set) var entries: [HistoryEntry] = [] {
         didSet {
             let paths = entries.compactMap { entry -> String? in
@@ -97,6 +108,16 @@ final class HistoryStore: ObservableObject {
     }
     private let protectedPathsLock = NSLock()
     private var protectedPaths: [String] = []
+    /// Paths the current index removed but the on-disk index may still need.
+    /// Guarded by protectedPathsLock, including reads by the audio IO queue.
+    private var evictedAudioAwaitingSave: Set<String> = []
+
+    var lastSuccessfulTranscript: HistoryEntry? {
+        entries.first {
+            $0.kind == .dictation && $0.isLearnableEditSource
+                && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
 
     /// Lifetime counters for Insights. Unlike `entries` these are not capped
     /// and do not shrink when rows are deleted or roll off.
@@ -234,14 +255,34 @@ final class HistoryStore: ObservableObject {
 
     private func save() {
         guard !savesBlocked else { return }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
         do {
-            let data = try encoder.encode(entries)
-            try data.write(to: fileURL, options: .atomic)
+            try persist(entries)
         } catch {
             reportSaveFailure()
+            return
         }
+
+        // A failed write leaves the previous History index live on disk.
+        // Remove audio only after committing an index that no longer needs it.
+        let evicted = protectedPathsLock.withLock {
+            let pending = evictedAudioAwaitingSave
+            evictedAudioAwaitingSave.removeAll()
+            return pending
+        }
+        guard !evicted.isEmpty else { return }
+        let linkedPaths = Set(entries.compactMap(\.audioPath)
+            .filter { !$0.isEmpty }.map(RecordingRetention.normalizedPath))
+        let unlinkedPaths = evicted.subtracting(linkedPaths)
+        for path in unlinkedPaths where RecordingRetention.isRetainedPath(path) {
+            try? RecordingRetention.removeRecording(at: path)
+        }
+    }
+
+    private func persist(_ entries: [HistoryEntry]) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(entries)
+        try data.write(to: fileURL, options: .atomic)
     }
 
     private func scheduleSave() {
@@ -309,28 +350,39 @@ final class HistoryStore: ObservableObject {
                 // Evict oldest first, but keep failed rows that still hold the
                 // only copy of their audio (they are waiting on Retry) unless
                 // there is nothing else to drop.
-                var overflow = self.entries.count - self.maxEntries
+                var remaining = self.entries
+                var overflow = remaining.count - self.maxEntries
                 var droppedPaths = Set<String>()
-                var index = self.entries.count - 1
+                var index = remaining.count - 1
                 while overflow > 0 && index >= 0 {
-                    let candidate = self.entries[index]
+                    let candidate = remaining[index]
                     if candidate.failed, let path = candidate.audioPath, !path.isEmpty {
                         index -= 1
                         continue
                     }
-                    if let path = candidate.audioPath { droppedPaths.insert(path) }
-                    self.entries.remove(at: index)
+                    if let path = candidate.audioPath, !path.isEmpty {
+                        droppedPaths.insert(RecordingRetention.normalizedPath(path))
+                    }
+                    remaining.remove(at: index)
                     overflow -= 1
                     index -= 1
                 }
                 if overflow > 0 {
-                    droppedPaths.formUnion(self.entries.suffix(overflow).compactMap(\.audioPath))
-                    self.entries.removeLast(overflow)
+                    let overflowPaths = remaining.suffix(overflow).compactMap(\.audioPath)
+                        .filter { !$0.isEmpty }.map(RecordingRetention.normalizedPath)
+                    droppedPaths.formUnion(overflowPaths)
+                    remaining.removeLast(overflow)
                 }
-                let remainingPaths = Set(self.entries.compactMap(\.audioPath))
-                for path in droppedPaths.subtracting(remainingPaths) where !path.isEmpty {
-                    try? FileManager.default.removeItem(atPath: path)
+                if !droppedPaths.isEmpty {
+                    // Legacy rows can share a recording. Queue only files with
+                    // no surviving link, and pin them before publishing entries.
+                    let linkedPaths = Set(remaining.compactMap(\.audioPath)
+                        .filter { !$0.isEmpty }.map(RecordingRetention.normalizedPath))
+                    self.protectedPathsLock.withLock {
+                        self.evictedAudioAwaitingSave.formUnion(droppedPaths.subtracting(linkedPaths))
+                    }
                 }
+                self.entries = remaining
             }
             self.save()
         }
@@ -346,22 +398,42 @@ final class HistoryStore: ObservableObject {
     /// A failed retry preserves any previous usable transcript.
     /// Passes `replaceEntryID` through the transcription pipeline so concurrent
     /// live dictation cannot steal the slot via a global pending flag.
-    /// `route` nil retries where the take went before (`TakeRoute.recorded`),
-    /// so a retry never sends audio somewhere new unless the person picked it.
+    /// `route` nil uses the recorded provider or this Mac when History cannot
+    /// verify the original destination. New destinations require a named choice.
     func retryTranscription(id: UUID, asrSelector: ASREngineSelector, route: TakeRoute? = nil,
-                            completion: (() -> Void)? = nil) {
+                            completion: ((Bool) -> Void)? = nil) {
         func start() {
             guard let entry = self.entries.first(where: { $0.id == id }),
-                  let path = entry.audioPath,
-                  FileManager.default.fileExists(atPath: path) else {
-                completion?()
+                  self.retries.begin(id) else {
+                completion?(false)
+                return
+            }
+            guard let path = entry.audioPath, !path.isEmpty else {
+                self.retries.finish(id, succeeded: false)
+                completion?(false)
                 return
             }
 
             let url = URL(fileURLWithPath: path)
+            guard RecordingRetention.beginUsing(url) else {
+                self.clearMissingAudioPathsSync()
+                self.retries.finish(id, succeeded: false)
+                completion?(false)
+                return
+            }
             let take = route ?? asrSelector.recordedTakeRoute(engineID: entry.engine)
-            asrSelector.transcribeAndLog(audioURL: url, replaceHistoryEntryID: id, route: take) { _ in
-                completion?()
+            asrSelector.transcribeAndLog(audioURL: url, replaceHistoryEntryID: id, route: take) { [weak self] result in
+                RecordingRetention.endUsing(url)
+                guard let self else {
+                    completion?(false)
+                    return
+                }
+                let edited = self.editedDuringRetry.remove(id) != nil
+                let rowExists = self.entries.contains { $0.id == id }
+                let applied = result == .savedToHistory && !edited && rowExists
+                // An intentionally ignored result is not an engine failure.
+                self.retries.finish(id, succeeded: applied || edited || !rowExists)
+                completion?(applied)
             }
         }
 
@@ -372,6 +444,13 @@ final class HistoryStore: ObservableObject {
         }
     }
 
+    /// The destination changed after the menu opened. Say the retry did not
+    /// run rather than silently choosing a different route.
+    func noteRetryUnavailable(id: UUID) {
+        guard entries.contains(where: { $0.id == id }), retries.begin(id) else { return }
+        retries.finish(id, succeeded: false)
+    }
+
     private func applyRetryResult(
         id: UUID,
         text: String,
@@ -380,7 +459,8 @@ final class HistoryStore: ObservableObject {
         audioPath: String?,
         failed: Bool
     ) {
-        guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+        guard !editedDuringRetry.contains(id),
+              let idx = entries.firstIndex(where: { $0.id == id }) else { return }
         if failed || text.isEmpty {
             if entries[idx].failed { entries[idx].engine = engine }
             if let audioPath { entries[idx].audioPath = audioPath }
@@ -409,13 +489,10 @@ final class HistoryStore: ObservableObject {
         return protectedAudioPathsSnapshot()
     }
 
-    /// Read-only protect list for the audio IO queue — no mutation, no disk
-    /// clear. Safe from any thread; may include paths that no longer exist
-    /// (harmless: prune simply never sees those files).
+    /// Read-only protection list for the audio IO queue; includes files pending
+    /// eviction until the new index is saved. Safe to read from any thread.
     func protectedAudioPathsSnapshot() -> [String] {
-        protectedPathsLock.lock()
-        defer { protectedPathsLock.unlock() }
-        return protectedPaths
+        protectedPathsLock.withLock { protectedPaths + Array(evictedAudioAwaitingSave) }
     }
 
     /// Clears `audioPath` on entries whose files no longer exist (after prune
@@ -451,6 +528,7 @@ final class HistoryStore: ObservableObject {
 
         func mutate() {
             guard let idx = self.entries.firstIndex(where: { $0.id == id }) else { return }
+            if self.retries.contains(id) { self.editedDuringRetry.insert(id) }
             self.entries[idx].text = trimmed
             self.scheduleSave()
         }
@@ -462,19 +540,61 @@ final class HistoryStore: ObservableObject {
         }
     }
 
-    /// Removes the entry with the given `id` and its retained audio file. No
-    /// undo — the view gates this behind a confirmation dialog.
-    func delete(id: UUID) {
+    func hasLinkedAudio(for entry: HistoryEntry) -> Bool {
+        guard let path = entry.audioPath, !path.isEmpty else { return false }
+        var directory = ObjCBool(false)
+        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && !directory.boolValue
+    }
+
+    func canDeleteLinkedAudio(for entry: HistoryEntry) -> Bool {
+        guard let path = entry.audioPath, hasLinkedAudio(for: entry),
+              RecordingRetention.isRetainedPath(path) else { return false }
+        let normalized = RecordingRetention.normalizedPath(path)
+        return !entries.contains { other in
+            guard other.id != entry.id, let otherPath = other.audioPath, !otherPath.isEmpty else { return false }
+            return RecordingRetention.normalizedPath(otherPath) == normalized
+        }
+    }
+
+    /// Persists deletion immediately. Only Murmur's own unshared recordings can be removed.
+    func delete(id: UUID, deleteAudio: Bool = true) {
         func mutate() {
-            let audioPaths = self.entries
-                .filter { $0.id == id }
-                .compactMap(\.audioPath)
-                .filter { !$0.isEmpty }
-            self.entries.removeAll { $0.id == id }
-            for path in audioPaths {
-                try? FileManager.default.removeItem(atPath: path)
+            guard let entry = self.entries.first(where: { $0.id == id }) else { return }
+            guard !self.savesBlocked else {
+                self.reportSaveFailure()
+                return
             }
-            self.scheduleSave()
+            let previous = self.entries
+            let remaining = previous.filter { $0.id != id }
+            do {
+                try self.persist(remaining)
+            } catch {
+                self.reportSaveFailure()
+                return
+            }
+            if !deleteAudio, let path = entry.audioPath, !path.isEmpty {
+                let normalized = RecordingRetention.normalizedPath(path)
+                _ = self.protectedPathsLock.withLock {
+                    self.evictedAudioAwaitingSave.remove(normalized)
+                }
+            }
+            if deleteAudio, let path = entry.audioPath, self.canDeleteLinkedAudio(for: entry) {
+                do {
+                    try RecordingRetention.removeRecording(at: path)
+                } catch {
+                    let removalError = error
+                    do {
+                        try self.persist(previous)
+                        self.saveFailure.report("History could not delete the recording. \(removalError.localizedDescription)")
+                        return
+                    } catch {
+                        self.saveFailure.report("The transcription was deleted. Murmur could not remove the recording. \(removalError.localizedDescription)")
+                    }
+                }
+            }
+            self.saveWorkItem?.cancel()
+            self.saveWorkItem = nil
+            self.entries = remaining
         }
         if Thread.isMainThread {
             mutate()
@@ -514,5 +634,24 @@ final class HistoryStore: ObservableObject {
             lines.append("")
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+struct HistoryRetryState {
+    private var ids: Set<UUID> = []
+    private var failures: Set<UUID> = []
+
+    func contains(_ id: UUID) -> Bool { ids.contains(id) }
+    func failed(_ id: UUID) -> Bool { failures.contains(id) }
+
+    mutating func begin(_ id: UUID) -> Bool {
+        guard ids.insert(id).inserted else { return false }
+        failures.remove(id)
+        return true
+    }
+
+    mutating func finish(_ id: UUID, succeeded: Bool = true) {
+        guard ids.remove(id) != nil else { return }
+        if !succeeded { failures.insert(id) }
     }
 }

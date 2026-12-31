@@ -30,6 +30,7 @@ final class StyleStore: ObservableObject {
     struct ExternalApp: Equatable {
         let bundleID: String
         let name: String
+        var pid: pid_t = 0
     }
 
     @Published private(set) var lastExternalApp: ExternalApp?
@@ -77,11 +78,12 @@ final class StyleStore: ObservableObject {
     /// Records the activated app as the per-app assign target, skipping
     /// Murmur itself so opening the Style tab doesn't clobber the target.
     private func noteActivatedApp(_ app: NSRunningApplication) {
-        guard let candidate = Self.externalApp(
+        guard var candidate = Self.externalApp(
             bundleID: app.bundleIdentifier,
             name: app.localizedName,
             activationPolicy: app.activationPolicy
         ) else { return }
+        candidate.pid = app.processIdentifier
         if candidate != lastExternalApp {
             lastExternalApp = candidate
         }

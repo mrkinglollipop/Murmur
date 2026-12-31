@@ -5,6 +5,7 @@ import SwiftUI
 struct SnippetsView: View {
     @ObservedObject var store: SnippetsStore
 
+    @State private var previewText: String?
     @State private var newTrigger: String = ""
     @State private var newExpansion: String = ""
     @State private var addError: String?
@@ -55,6 +56,28 @@ struct SnippetsView: View {
                 pendingDeleteSnippet = nil
             }
         )
+        .sheet(isPresented: Binding(
+            get: { previewText != nil },
+            set: { if !$0 { previewText = nil } }
+        )) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Expansion preview").font(Theme.serifTitle(22))
+                ScrollView {
+                    Text(verbatim: previewText ?? "")
+                        .font(Theme.body(14))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack {
+                    Spacer()
+                    Button("Done") { previewText = nil }
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(20)
+            .frame(width: 380, height: 280)
+            .background(Theme.bg)
+        }
         .onChange(of: editingID) { _, newValue in
             focusedEditID = newValue
         }
@@ -64,29 +87,47 @@ struct SnippetsView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Trigger phrase — e.g. my email address", text: $newTrigger)
+            Text("Spoken phrase")
+                .font(Theme.body(12, weight: .medium))
+                .foregroundColor(Theme.textSecondary)
+            TextField("my email address", text: $newTrigger)
+                .accessibilityLabel("Spoken phrase")
                 .textFieldStyle(.plain)
                 .font(Theme.body(13))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .murmurGlassCard()
 
-            HStack(spacing: 8) {
-                TextField("Expands to…", text: $newExpansion, axis: .vertical)
+            HStack {
+                Text("Expansion")
+                Spacer()
+                Button("Preview") { previewText = newExpansion.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .buttonStyle(.plain)
+                    .foregroundColor(Theme.primary)
+                    .disabled(newExpansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .font(Theme.body(12, weight: .medium))
+            .foregroundColor(Theme.textSecondary)
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("Expansion", text: $newExpansion, prompt: Text(verbatim: "me@example.com"), axis: .vertical)
+                    .accessibilityLabel("Expansion")
                     .lineLimit(1...4)
                     .textFieldStyle(.plain)
                     .font(Theme.body(13))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .murmurGlassCard()
-                    .onSubmit(addSnippet)
+                    .submitLabel(.return)
 
                 Button("Add snippet", action: addSnippet)
+                    .keyboardShortcut(.return, modifiers: .command)
                     .buttonStyle(.glassProminent)
+                    .foregroundColor(Theme.ctaText)
                     .tint(Theme.lavender)
                     .font(.system(size: 13, weight: .semibold))
                     .disabled(
-                        newTrigger.trimmingCharacters(in: .whitespaces).isEmpty ||
+                        editingID != nil ||
+                        newTrigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                         newExpansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     )
             }
@@ -184,6 +225,7 @@ struct SnippetsView: View {
             .accessibilityLabel("Delete")
         }
         .contextMenu {
+            Button("Preview") { previewText = snippet.expansion }
             Button("Edit") { beginEdit(snippet) }
             Button("Delete", role: .destructive) {
                 pendingDeleteSnippet = snippet
@@ -212,7 +254,7 @@ struct SnippetsView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .murmurGlassCard(cornerRadius: Theme.cornerRadiusCompact)
-                .onSubmit { saveEdit(for: snippet) }
+                .submitLabel(.return)
 
             if let editError {
                 Text(editError)
@@ -221,6 +263,9 @@ struct SnippetsView: View {
             }
 
             HStack(spacing: 8) {
+                Button("Preview") { previewText = editExpansion.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .buttonStyle(.plain)
+                    .foregroundColor(Theme.primary)
                 Spacer()
                 Button("Cancel") { cancelEdit() }
                     .buttonStyle(.plain)
@@ -232,7 +277,7 @@ struct SnippetsView: View {
                     .buttonStyle(.glassProminent)
                     .tint(Theme.lavender)
                     .font(.system(size: 12, weight: .semibold))
-                    .keyboardShortcut(.return, modifiers: [])
+                    .keyboardShortcut(.return, modifiers: .command)
                     .disabled(
                         editTrigger.trimmingCharacters(in: .whitespaces).isEmpty ||
                         editExpansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

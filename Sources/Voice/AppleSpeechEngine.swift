@@ -8,9 +8,8 @@ final class AppleSpeechEngine: ASREngine {
     let id = "appleSpeech"
     let displayName = "Apple (built in)"
 
-    /// ISO 639-1 code from Settings. The engine is cached, so the selector
-    /// updates this before every reuse.
-    var language: String
+    /// ISO 639-1 code from Settings when this engine was selected.
+    let language: String
 
     private let transcribeAudio: @Sendable (AVAudioFile, String) async throws -> String
     private let deadline: LocalTranscriptionDeadline.Runner

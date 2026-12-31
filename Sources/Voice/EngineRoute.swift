@@ -155,12 +155,10 @@ struct TakeRoute: Equatable {
         TakeRoute(route: .thisMac, cloudModel: nil, server: nil, fallbackToLocal: true, localModel: model)
     }
 
-    /// Where a finished take went, read back from the engine id History
-    /// stored: "cloud:<provider>[-streaming]", "server:…", else a local
-    /// engine. A take that fell back to this Mac stored the local engine's
-    /// id, so a retry never sends audio further than it already went.
-    static func recorded(engineID: String, localModel: LocalModel, savedServer: () -> SelfHostedConfig?,
-                         fallbackToLocal: Bool, preferredCloudModel: CloudModel?) -> TakeRoute {
+    /// Cloud tags identify the recorded provider. A `server:<model>` tag
+    /// never identified a particular Mac, so replay stays on this Mac unless
+    /// the user explicitly selects a named destination.
+    static func recorded(engineID: String, localModel: LocalModel, preferredCloudModel: CloudModel?) -> TakeRoute {
         if engineID.hasPrefix("cloud:") {
             var name = String(engineID.dropFirst("cloud:".count)).lowercased()
             if name.hasSuffix("-streaming") { name.removeLast("-streaming".count) }
@@ -173,11 +171,6 @@ struct TakeRoute: Equatable {
                                      fallbackToLocal: true, localModel: localModel)
                 }
             }
-        }
-        // Read lazily: it touches the Keychain, and History asks per row.
-        if engineID.hasPrefix("server:"), let savedServer = savedServer() {
-            return TakeRoute(route: .myMac, cloudModel: nil, server: savedServer,
-                             fallbackToLocal: fallbackToLocal, localModel: localModel)
         }
         return .thisMac(localModel)
     }
@@ -195,7 +188,9 @@ struct TakeRoute: Equatable {
         case .thisMac:
             return "Retry on this Mac" + suffix
         case .myMac:
-            return "Retry with \(serverName ?? "My Mac server")" + suffix
+            let savedName = serverName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = savedName.flatMap { $0.isEmpty ? nil : $0 } ?? server?.baseURL.host ?? "My Mac server"
+            return "Retry with \(name)" + suffix
         case .cloud:
             let name = cloudModel?.provider.shortName ?? "the cloud"
             return "Retry with \(name)" + suffix + " · audio leaves this Mac"

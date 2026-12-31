@@ -16,7 +16,24 @@ final class TakeQuitGateTests: XCTestCase {
 }
 
 final class TakeQuitGateCapTests: XCTestCase {
-    func testCapOutlastsTheLongestCohereDecode() {
+    func testColdDecodeGetsItsFullBudgetWithoutExtendingUnrelatedQuits() {
+        let active = CohereEngine.DecodeBudgets()
+        let short = active.begin(30)
+        let budget = LocalTranscriptionDeadline.seconds(forAudioDuration: 120)
+        let long = active.begin(budget)
+        let limit = TakeQuitGate.waitLimit(decodeBudget: active.longest)
+        XCTAssertGreaterThan(limit, CohereWorker.loadTimeoutSeconds + budget)
+        XCTAssertTrue(TakeQuitGate.shouldKeepWaiting(takeInFlight: true, elapsed: 211, limit: limit))
+        XCTAssertFalse(TakeQuitGate.shouldKeepWaiting(takeInFlight: false, elapsed: 211, limit: limit))
+        XCTAssertFalse(TakeQuitGate.shouldKeepWaiting(takeInFlight: true, elapsed: limit, limit: limit))
+        long()
+        XCTAssertEqual(active.longest, 30)
+        short()
+        XCTAssertNil(active.longest)
+        XCTAssertEqual(TakeQuitGate.waitLimit(decodeBudget: active.longest), TakeQuitGate.timeout)
+    }
+
+    func testDefaultCapOutlastsDefaultCohereDecode() {
         XCTAssertGreaterThan(TakeQuitGate.timeout, CohereWorker.transcribeTimeoutSeconds)
         XCTAssertTrue(TakeQuitGate.shouldKeepWaiting(takeInFlight: true, elapsed: CohereWorker.transcribeTimeoutSeconds))
     }

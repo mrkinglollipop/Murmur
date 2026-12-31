@@ -1,0 +1,92 @@
+name: macOS Verify
+
+on:
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: xcode-27 # Standard Apple Silicon runner, not a paid larger runner.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Generate the Xcode project
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          # The Python fixtures use /usr/bin/python3, which follows xcode-select.
+          sudo xcode-select --switch /Applications/Xcode_27.2.app/Contents/Developer
+          xcodebuild -version
+          /usr/bin/python3 --version
+          brew install xcodegen
+          cp Config/Team.xcconfig.example Config/Team.xcconfig
+          xcodegen generate
+
+      - name: Build Debug
+        run: |
+          xcodebuild -scheme Voice -configuration Debug build CODE_SIGNING_ALLOWED=NO
+
+      - name: Run VoiceTests
+        run: |
+          xcodebuild test -scheme VoiceTests -destination 'platform=macOS,arch=arm64' \
+            -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/VoiceTests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Report VoiceTests results
+        if: ${{ !cancelled() }}
+        run: |
+          result="$RUNNER_TEMP/VoiceTests.xcresult"
+          if [[ -d "$result" ]]; then
+            xcrun xcresulttool get test-results summary --path "$result"
+            xcrun xcresulttool get test-results tests --path "$result" --compact |
+              python3 -c '
+          import json, sys
+          def walk(node):
+              if isinstance(node, list):
+                  for item in node:
+                      walk(item)
+              elif isinstance(node, dict):
+                  if node.get("nodeType") == "Test Case" and node.get("result") == "Skipped":
+                      print("Skipped:", node.get("nodeIdentifier", node.get("name")))
+                  for value in node.values():
+                      walk(value)
+          walk(json.load(sys.stdin))
+          '
+          fi
+
+      - name: Run offline release checks
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/oracle-venv"
+          source "$RUNNER_TEMP/oracle-venv/bin/activate"
+          python3 -m pip install Pillow
+          for oracle in scripts/test-*.sh; do
+            echo "==> $oracle"
+            bash "$oracle"
+          done
+
+      - name: Upload VoiceTests failure result
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: VoiceTests-result
+          path: ${{ runner.temp }}/VoiceTests.xcresult
+          retention-days: 7

@@ -10,6 +10,8 @@ struct StyleView: View {
     @ObservedObject var store: StyleStore
     @ObservedObject var settingsStore: SettingsStore
 
+    var showCleanup: () -> Void
+
     @State private var pendingRemoveBundleID: String?
     @State private var showRemoveConfirmation = false
 
@@ -118,15 +120,17 @@ struct StyleView: View {
     }
 
     private var cleanupOffHint: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "info.circle")
-                .font(.system(size: 11))
-            Text("Style applies during cleanup — turn on Cleanup in Settings to use it.")
-                .font(Theme.body(12))
+        HStack(spacing: 8) {
+            Label("Style applies when Cleanup is on.", systemImage: "info.circle")
+                .foregroundColor(Theme.textSecondary)
+            Spacer(minLength: 0)
+            Button("Cleanup settings", action: showCleanup)
+                .buttonStyle(.plain)
+                .foregroundColor(Theme.primary)
         }
-        .foregroundColor(Theme.textSecondary)
+        .font(Theme.body(12))
         .padding(.horizontal, 16)
-        .padding(.top, 14)
+        .padding(.vertical, 12)
     }
 
     private func card(for profile: StyleProfile) -> some View {

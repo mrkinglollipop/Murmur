@@ -16,6 +16,8 @@ private let scratchpadRelativeDateFormatter: RelativeDateTimeFormatter = {
 struct ScratchpadView: View {
     @ObservedObject var store: ScratchpadStore
 
+    @Binding var practiceNoteID: UUID?
+    @FocusState private var isBodyFocused: Bool
     @State private var selectedID: UUID?
     @State private var editingTitle: String = ""
     @State private var editingBody: String = ""
@@ -27,15 +29,25 @@ struct ScratchpadView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            list
-                .frame(width: 220)
-            Divider().overlay(Theme.hairline)
-
-            if selectedNote != nil {
-                editor
+        Group {
+            if store.notes.isEmpty {
+                emptyList
             } else {
-                emptyDetail
+                HStack(spacing: 0) {
+                    list.frame(width: 186)
+                    Divider().overlay(Theme.hairline)
+                    if selectedNote != nil {
+                        editor
+                    } else {
+                        emptyDetail
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if let id = practiceNoteID {
+                selectedID = id
+                practiceNoteID = nil
             }
         }
         .saveFailureBanner(store.saveFailure, onDismiss: store.dismissSaveFailure)
@@ -55,6 +67,7 @@ struct ScratchpadView: View {
             guard let note = store.notes.first(where: { $0.id == newValue }) else { return }
             editingTitle = note.title
             editingBody = note.body
+            isBodyFocused = true
         }
     }
 
@@ -65,16 +78,12 @@ struct ScratchpadView: View {
             newNoteButton
             Divider().overlay(Theme.hairline)
 
-            if store.notes.isEmpty {
-                emptyList
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(store.notes) { note in
-                            row(for: note)
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                            Divider().overlay(Theme.hairline)
-                        }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(store.notes) { note in
+                        row(for: note)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        Divider().overlay(Theme.hairline)
                     }
                 }
             }
@@ -122,9 +131,13 @@ struct ScratchpadView: View {
                     .foregroundColor(isSelected ? Theme.selectedText : Theme.textSecondary)
                     .lineLimit(1)
             }
-            Text(relativeDate(note.updatedAt))
-                .font(.system(size: 10))
-                .foregroundColor(isSelected ? Theme.selectedText : Theme.textSecondary)
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                Text(context.date.timeIntervalSince(note.updatedAt) < 60
+                     ? "Just now"
+                     : scratchpadRelativeDateFormatter.localizedString(for: note.updatedAt, relativeTo: context.date))
+                    .font(Theme.body(11))
+                    .foregroundColor(isSelected ? Theme.textPrimary : Theme.textSecondary)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
@@ -148,22 +161,19 @@ struct ScratchpadView: View {
         }
     }
 
-    private func relativeDate(_ date: Date) -> String {
-        scratchpadRelativeDateFormatter.localizedString(for: date, relativeTo: Date())
-    }
-
     private var emptyList: some View {
         VStack(spacing: 8) {
             Spacer()
             Image(systemName: "note.text")
                 .font(.system(size: 28))
                 .foregroundColor(Theme.textSecondary)
-            Text("No notes yet")
-                .font(Theme.body(12))
+            Text("A place to try dictation")
+                .font(Theme.serifTitle(21))
+                .foregroundColor(Theme.textPrimary)
+            Text("Start a note, then type or dictate into it.")
+                .font(Theme.body(13))
                 .foregroundColor(Theme.textSecondary)
-            Text("Click New Note to start dictating here")
-                .font(Theme.body(11))
-                .foregroundColor(Theme.textSecondary)
+            newNoteButton.fixedSize()
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -202,6 +212,8 @@ struct ScratchpadView: View {
             Divider().overlay(Theme.hairline)
 
             TextEditor(text: $editingBody)
+                .accessibilityLabel("Note body")
+                .focused($isBodyFocused)
                 .font(Theme.body(14))
                 .foregroundColor(Theme.textPrimary)
                 .scrollContentBackground(.hidden)

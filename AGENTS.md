@@ -47,5 +47,7 @@ checks. Full icon verification requires macOS (`sips` + `iconutil`).
 [ -f Config/Team.xcconfig ] || cp Config/Team.xcconfig.example Config/Team.xcconfig
 ```
 
-**CI:** this repository has no CI by design. Local macOS verification is the
-gate — do not add a workflow from a cloud session.
+**CI:** [macOS Verify](.github/workflows/macos-verify.yml) runs the unsigned
+build, VoiceTests, and offline checks on a standard Apple Silicon runner.
+Linux cannot run the Mac build locally. Signing and the live product check
+stay on the Mac Studio.

@@ -47,6 +47,23 @@ final class LearnEventsCoordinatorTests: XCTestCase {
         // announce:false must not require a visible toast; Revert stays in Dictionary.
     }
 
+    func testRestoreRemovesRejectionsButKeepsNewAcceptedRow() {
+        let store = makeStore()
+        let (coordinator, log, _) = makeCoordinator(store: store)
+        coordinator.bind()
+        let view = DictionaryView(store: store, correctionsLog: log)
+        let rejected = CorrectionRecord(heard: "Groq", replaced: "Grok", source: .learnRejected)
+        log.append([rejected])
+        store.blocklistPair(heard: "Groq", replaced: "Grok")
+        view.handleRestore(rejected)
+        XCTAssertEqual(log.records.map(\.source), [.learnAccepted])
+        XCTAssertNotNil(log.records.first?.entryID)
+        log.append([rejected])
+        view.handleRestore(rejected)
+        XCTAssertEqual(log.records.map(\.source), [.learnAccepted])
+        withExtendedLifetime(coordinator) {}
+    }
+
     func testUnblockPairLowercaseIdempotent() {
         let store = makeStore()
         store.blocklistPair(heard: "Groq", replaced: "Grok")

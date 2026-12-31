@@ -1,5 +1,17 @@
 [
   {
+    "version": "0.1.61",
+    "build": "62",
+    "title": "What's New in 0.1.61",
+    "items": [
+      "Murmur listens briefly after you release the dictation key to catch your last word, even in a short, quiet dictation.",
+      "Quitting or installing an update waits for recordings to finish saving, even if you started another dictation.",
+      "Retrying a recording in History won’t overwrite an edit you make while it runs. If Murmur can’t tell which Mac originally transcribed it, Retry uses this Mac unless you choose a named server.",
+      "In History, you can delete just the text and keep the recording. You can also export recordings that no longer have a History entry.",
+      "Clearer microphone and engine messages help you get back to dictating when something goes wrong."
+    ]
+  },
+  {
     "version": "0.1.60",
     "build": "61",
     "title": "What's New in 0.1.60",

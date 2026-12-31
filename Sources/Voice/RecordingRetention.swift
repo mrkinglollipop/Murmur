@@ -21,24 +21,53 @@ enum RecordingRetention {
     /// Default size budget when Settings has never been set — 200 MB.
     static let defaultBudgetMB = 200
 
-    /// Retained recordings whose transcription is still running. A later hold's
-    /// prune must not delete them (the earlier take would then fail to read).
-    private static let inFlightLock = NSLock()
-    private static var inFlightPaths: Set<String> = []
+    // Copy, prune and acquisition share a lock so a file cannot be pruned
+    // between its existence check and the start of transcription.
+    private static let lock = NSLock()
+    private static var activeUses: [String: Int] = [:]
 
-    static func markInFlight(_ url: URL) {
-        inFlightLock.lock(); defer { inFlightLock.unlock() }
-        inFlightPaths.insert(normalizedPath(url.path))
+    static func beginUsing(_ url: URL) -> Bool {
+        lock.withLock {
+            let path = normalizedPath(url.path)
+            var directory = ObjCBool(false)
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &directory),
+                  !directory.boolValue else { return false }
+            activeUses[path, default: 0] += 1
+            return true
+        }
     }
 
-    static func clearInFlight(_ url: URL) {
-        inFlightLock.lock(); defer { inFlightLock.unlock() }
-        inFlightPaths.remove(normalizedPath(url.path))
+    static func endUsing(_ url: URL) {
+        lock.withLock {
+            let path = normalizedPath(url.path)
+            guard let count = activeUses[path] else { return }
+            activeUses[path] = count > 1 ? count - 1 : nil
+        }
     }
 
-    private static func inFlightSnapshot() -> Set<String> {
-        inFlightLock.lock(); defer { inFlightLock.unlock() }
-        return inFlightPaths
+    static func isRetainedPath(_ path: String) -> Bool {
+        let directory = normalizedPath((recordingsDirectoryOverride ?? VoicePaths.recordingsDirectory).path)
+        return URL(fileURLWithPath: normalizedPath(path)).deletingLastPathComponent().path == directory
+    }
+
+    enum RemovalError: LocalizedError {
+        case inUse
+
+        var errorDescription: String? {
+            "The recording is in use. Try deleting it again after transcription finishes."
+        }
+    }
+
+    static func removeRecording(at path: String) throws {
+        try lock.withLock {
+            let normalized = normalizedPath(path)
+            guard isRetainedPath(normalized) else { throw CocoaError(.fileWriteNoPermission) }
+            guard activeUses[normalized] == nil else { throw RemovalError.inUse }
+            var directory = ObjCBool(false)
+            guard FileManager.default.fileExists(atPath: normalized, isDirectory: &directory) else { return }
+            guard !directory.boolValue else { throw CocoaError(.fileWriteNoPermission) }
+            try FileManager.default.removeItem(atPath: normalized)
+        }
     }
 
     /// Injectable for tests. Production uses Application Support/Voice/Recordings.
@@ -73,11 +102,17 @@ enum RecordingRetention {
         maxCount: Int = runawayFileCeiling,
         maxBytes: Int64 = Int64(defaultBudgetMB) * 1024 * 1024
     ) -> URL? {
+        lock.withLock {
+            retainLocked(from: tempURL, keepPaths: keepPaths, maxCount: maxCount, maxBytes: maxBytes)
+        }
+    }
+
+    private static func retainLocked(from tempURL: URL, keepPaths: [String], maxCount: Int, maxBytes: Int64) -> URL? {
         let ext = tempURL.pathExtension.isEmpty ? "caf" : tempURL.pathExtension
         // A wall-clock filename is not an identity: rapid releases can land in
         // the same second. Every retained recording gets its own stable path.
-        let destination = recordingsDirectory
-            .appendingPathComponent("voice-\(UUID().uuidString).\(ext)")
+        let directory = recordingsDirectory
+        let destination = directory.appendingPathComponent("voice-\(UUID().uuidString).\(ext)")
         let fileManager = FileManager.default
 
         do {
@@ -86,28 +121,29 @@ enum RecordingRetention {
             return nil
         }
 
-        prune(
-            maxCount: maxCount,
-            maxBytes: maxBytes,
-            keepPaths: Set(keepPaths),
-            in: recordingsDirectory
-        )
+        pruneLocked(maxCount: maxCount, maxBytes: maxBytes, keepPaths: Set(keepPaths), in: directory)
         // A newly copied file can be pruned immediately when its size exceeds
         // the selected budget. Never hand history a dangling audio path.
         return fileManager.fileExists(atPath: destination.path) ? destination : nil
     }
 
     /// Retention is optional; the capture remains readable until ASR completes.
+    /// Read the latest failed-row paths under the lock before pruning.
     static func handoffForTranscription(
         from tempURL: URL,
-        keepPaths: [String] = [],
+        keepPaths: @autoclosure () -> [String] = [],
         maxBytes: Int64 = Int64(defaultBudgetMB) * 1024 * 1024,
         transcribe: (URL, URL?, @escaping () -> Void) -> Void
     ) {
-        let retainedURL = retain(from: tempURL, keepPaths: keepPaths, maxBytes: maxBytes)
-        if let retainedURL { markInFlight(retainedURL) }
-        transcribe(retainedURL ?? tempURL, retainedURL) {
-            if let retainedURL { clearInFlight(retainedURL) }
+        let retainedURL = lock.withLock {
+            let url = retainLocked(
+                from: tempURL, keepPaths: keepPaths(), maxCount: runawayFileCeiling, maxBytes: maxBytes
+            )
+            if let url { activeUses[normalizedPath(url.path), default: 0] += 1 }
+            return url
+        }
+        transcribe(tempURL, retainedURL) {
+            if let retainedURL { endUsing(retainedURL) }
             try? FileManager.default.removeItem(at: tempURL)
         }
     }
@@ -145,58 +181,84 @@ enum RecordingRetention {
 
     // MARK: - Export
 
-    enum ExportError: Error, Equatable {
+    enum ExportError: LocalizedError, Equatable {
         case nothingToExport
         case stagingFailed(String)
         case zipFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .nothingToExport: return "There are no recordings or transcripts to export."
+            case .stagingFailed(let reason): return "Could not prepare the export. \(reason)"
+            case .zipFailed(let reason): return "Could not save the ZIP. \(reason)"
+            }
+        }
     }
 
-    /// Builds a ZIP at `destination` with:
-    /// - `recordings/` — retained audio files
-    /// - `transcripts/` — one `.txt` per history entry that has text (named by date+id)
-    /// - `manifest.json` — entry metadata (id, date, engine, injected, failed, audio file name)
-    ///
-    /// Uses `/usr/bin/zip` (macOS always has it). Returns the number of audio
-    /// files packaged.
-    @discardableResult
+    struct ExportResult {
+        let audioCount: Int
+        let transcriptCount: Int
+        let omittedFiles: [String]
+    }
+
+    /// Stage the requested files and validate a sibling ZIP before publishing it.
     static func exportZip(
         to destination: URL,
         historyEntries: [HistoryEntry],
+        includeOrphanRecordings: Bool,
         fileManager: FileManager = .default,
         zipExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/zip")
-    ) throws -> Int {
-        let recordings = (try? listedRecordings(in: recordingsDirectory)) ?? []
-
-        let hasAudio = !recordings.isEmpty
-        let hasTranscripts = historyEntries.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard hasAudio || hasTranscripts else {
+    ) throws -> ExportResult {
+        let recordings: [URL]
+        do {
+            recordings = try listedRecordings(in: recordingsDirectory)
+        } catch {
+            throw ExportError.stagingFailed(error.localizedDescription)
+        }
+        let linkedPaths = Set(historyEntries.compactMap(\.audioPath).filter { !$0.isEmpty }.map(normalizedPath))
+        let selectedRecordings = recordings.filter {
+            includeOrphanRecordings || linkedPaths.contains(normalizedPath($0.path))
+        }
+        let transcripts = historyEntries.filter(\.hasDisplayableText)
+        guard !selectedRecordings.isEmpty || !transcripts.isEmpty else {
+            if !linkedPaths.isEmpty {
+                throw ExportError.stagingFailed("The linked recordings are unavailable.")
+            }
             throw ExportError.nothingToExport
         }
 
+        let parent = destination.deletingLastPathComponent()
+        let exportID = UUID().uuidString
         let staging = fileManager.temporaryDirectory
-            .appendingPathComponent("murmur-export-\(UUID().uuidString)", isDirectory: true)
-        defer { try? fileManager.removeItem(at: staging) }
-
+            .appendingPathComponent("murmur-export-\(exportID)", isDirectory: true)
+        let archive = parent.appendingPathComponent(".murmur-export-\(exportID).zip")
+        defer {
+            try? fileManager.removeItem(at: staging)
+            try? fileManager.removeItem(at: archive)
+        }
         let recordingsDir = staging.appendingPathComponent("recordings", isDirectory: true)
         let transcriptsDir = staging.appendingPathComponent("transcripts", isDirectory: true)
         do {
-            try fileManager.createDirectory(at: recordingsDir, withIntermediateDirectories: true)
-            try fileManager.createDirectory(at: transcriptsDir, withIntermediateDirectories: true)
+            try fileManager.createDirectory(
+                at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+            )
+            try fileManager.createDirectory(at: recordingsDir, withIntermediateDirectories: false)
+            try fileManager.createDirectory(at: transcriptsDir, withIntermediateDirectories: false)
         } catch {
             throw ExportError.stagingFailed(error.localizedDescription)
         }
 
-        var packagedAudio = 0
-        var packagedNames = Set<String>()
-        for url in recordings {
-            let dest = recordingsDir.appendingPathComponent(url.lastPathComponent)
+        var packagedAudio: [String: String] = [:]
+        var omittedFiles: Set<String> = []
+        for url in selectedRecordings {
+            let name = url.lastPathComponent
+            let stagedFile = recordingsDir.appendingPathComponent(name)
             do {
-                try fileManager.copyItem(at: url, to: dest)
-                packagedAudio += 1
-                packagedNames.insert(url.lastPathComponent)
+                try fileManager.copyItem(at: url, to: stagedFile)
+                packagedAudio[normalizedPath(url.path)] = name
             } catch {
-                // Skip unreadable files; still export what we can.
-                continue
+                try discardPartialFile(at: stagedFile, fileManager: fileManager)
+                omittedFiles.insert("recordings/\(name)")
             }
         }
 
@@ -209,32 +271,37 @@ enum RecordingRetention {
             let engine: String
             let injected: Bool
             let failed: Bool
+            let savedWithoutInsertion: Bool
             let audioFile: String?
             let transcriptFile: String?
         }
 
+        let transcriptIDs = Set(transcripts.map(\.id))
+        var transcriptCount = 0
         var manifest: [ManifestRow] = []
         for entry in historyEntries {
             let idString = entry.id.uuidString
             let dateString = dateFormatter.string(from: entry.date)
             var transcriptFile: String?
-            let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                let name = "\(dateString.replacingOccurrences(of: ":", with: "-"))_\(idString.prefix(8)).txt"
+            if transcriptIDs.contains(entry.id) {
+                let name = "\(dateString.replacingOccurrences(of: ":", with: "-"))_\(idString).txt"
                 let url = transcriptsDir.appendingPathComponent(name)
                 do {
-                    try trimmed.write(to: url, atomically: true, encoding: .utf8)
+                    let text = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    try text.write(to: url, atomically: true, encoding: .utf8)
+                    transcriptFile = name
+                    transcriptCount += 1
                 } catch {
-                    throw ExportError.stagingFailed(error.localizedDescription)
+                    try discardPartialFile(at: url, fileManager: fileManager)
+                    omittedFiles.insert("transcripts/\(name)")
                 }
-                transcriptFile = name
             }
 
             var audioFile: String?
-            if let path = entry.audioPath {
-                let name = URL(fileURLWithPath: path).lastPathComponent
-                if packagedNames.contains(name) {
-                    audioFile = name
+            if let path = entry.audioPath, !path.isEmpty {
+                audioFile = packagedAudio[normalizedPath(path)]
+                if audioFile == nil {
+                    omittedFiles.insert("recordings/\(URL(fileURLWithPath: path).lastPathComponent)")
                 }
             }
 
@@ -245,25 +312,34 @@ enum RecordingRetention {
                     engine: entry.engine,
                     injected: entry.injected,
                     failed: entry.failed,
+                    savedWithoutInsertion: entry.savedWithoutInsertion,
                     audioFile: audioFile,
                     transcriptFile: transcriptFile
                 )
             )
         }
 
-        // Also list orphan recordings not referenced by history.
-        let referencedNames = Set(manifest.compactMap(\.audioFile))
-        for url in recordings where packagedNames.contains(url.lastPathComponent) && !referencedNames.contains(url.lastPathComponent) {
+        for (path, name) in packagedAudio.sorted(by: { $0.value < $1.value }) where !linkedPaths.contains(path) {
             manifest.append(
                 ManifestRow(
-                    id: "orphan-\(url.lastPathComponent)",
+                    id: "orphan-\(name)",
                     date: "",
                     engine: "",
                     injected: false,
                     failed: false,
-                    audioFile: url.lastPathComponent,
+                    savedWithoutInsertion: false,
+                    audioFile: name,
                     transcriptFile: nil
                 )
+            )
+        }
+        guard !packagedAudio.isEmpty || transcriptCount > 0 else {
+            throw ExportError.stagingFailed("None of the selected audio or transcripts could be included.")
+        }
+
+        if !omittedFiles.isEmpty, fileManager.fileExists(atPath: destination.path) {
+            throw ExportError.stagingFailed(
+                "Some files were unavailable. The existing archive was kept. Choose a new name to export the available files."
             )
         }
 
@@ -277,41 +353,50 @@ enum RecordingRetention {
             throw ExportError.stagingFailed(error.localizedDescription)
         }
 
-        // Build beside the destination so replacement is an atomic rename on
-        // the same volume. A failed archive never removes a previous export.
-        let archive = destination.deletingLastPathComponent().appendingPathComponent(".murmur-export-\(UUID().uuidString).zip")
-        defer { try? fileManager.removeItem(at: archive) }
-
-        let process = Process()
-        process.executableURL = zipExecutableURL
-        process.arguments = ["-r", "-q", archive.path, "."]
-        process.currentDirectoryURL = staging
-        let errPipe = Pipe()
-        process.standardError = errPipe
-        // An unread stdout pipe can fill and block zip forever; discard it.
-        process.standardOutput = FileHandle.nullDevice
-
-        let errData: Data
         do {
-            try process.run()
-            // Drain stderr before waiting so a chatty zip cannot fill the pipe
-            // and deadlock against waitUntilExit.
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
+            try runArchiveTool(zipExecutableURL, arguments: ["-rq", archive.path, "."], directory: staging)
+            try runArchiveTool(URL(fileURLWithPath: "/usr/bin/unzip"), arguments: ["-tq", archive.path], directory: parent)
+            guard rename(archive.path, destination.path) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        } catch let error as ExportError {
+            throw error
         } catch {
             throw ExportError.zipFailed(error.localizedDescription)
         }
 
-        guard process.terminationStatus == 0, fileManager.fileExists(atPath: archive.path) else {
-            let errText = String(data: errData, encoding: .utf8) ?? "zip exit \(process.terminationStatus)"
-            throw ExportError.zipFailed(errText)
-        }
+        return ExportResult(
+            audioCount: packagedAudio.count,
+            transcriptCount: transcriptCount,
+            omittedFiles: omittedFiles.sorted()
+        )
+    }
 
-        guard Darwin.rename(archive.path, destination.path) == 0 else {
-            throw ExportError.zipFailed("Could not replace the destination; the previous export was preserved.")
+    private static func discardPartialFile(at url: URL, fileManager: FileManager) throws {
+        guard fileManager.fileExists(atPath: url.path) else { return }
+        do {
+            try fileManager.removeItem(at: url)
+        } catch {
+            throw ExportError.stagingFailed("A partially copied file could not be removed.")
         }
+    }
 
-        return packagedAudio
+    private static func runArchiveTool(_ tool: URL, arguments: [String], directory: URL) throws {
+        let process = Process()
+        process.executableURL = tool
+        process.arguments = arguments
+        process.currentDirectoryURL = directory
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let details = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let message = (String(data: details, encoding: .utf8) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw ExportError.zipFailed(message.isEmpty ? "Archive tool exited with code \(process.terminationStatus)." : message)
+        }
     }
 
     // MARK: - Private
@@ -322,9 +407,20 @@ enum RecordingRetention {
         keepPaths: Set<String>,
         in directory: URL
     ) {
+        lock.withLock {
+            pruneLocked(maxCount: maxCount, maxBytes: maxBytes, keepPaths: keepPaths, in: directory)
+        }
+    }
+
+    private static func pruneLocked(
+        maxCount: Int,
+        maxBytes: Int64,
+        keepPaths: Set<String>,
+        in directory: URL
+    ) {
         guard let urls = try? listedRecordings(in: directory) else { return }
         // Normalize so /var vs /private/var (and symlink forms) still protect.
-        let protected = Set(keepPaths.map { normalizedPath($0) }).union(inFlightSnapshot())
+        let protected = Set(keepPaths.map { normalizedPath($0) }).union(activeUses.keys)
 
         // Newest first (same order as listedRecordings).
         // Count prune: among unprotected, keep only the newest maxCount.
@@ -365,13 +461,11 @@ enum RecordingRetention {
         for url in unprotectedOldestFirst {
             guard total > maxBytes else { break }
             let size = fileSize(url)
-            try? FileManager.default.removeItem(at: url)
-            total -= size
-            survivors.removeAll { $0 == url }
+            if (try? FileManager.default.removeItem(at: url)) != nil { total -= size }
         }
     }
 
-    private static func normalizedPath(_ path: String) -> String {
+    static func normalizedPath(_ path: String) -> String {
         URL(fileURLWithPath: path).resolvingSymlinksInPath().path
     }
 
@@ -385,10 +479,14 @@ enum RecordingRetention {
     private static func listedRecordings(in directory: URL) throws -> [URL] {
         let urls = try FileManager.default.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey],
             options: [.skipsHiddenFiles]
         )
         return urls
+            .filter {
+                guard let values = try? $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+                return values.isRegularFile == true && values.isSymbolicLink != true
+            }
             .map { (url: $0, date: modificationDate(of: $0)) }
             .sorted { $0.date > $1.date }
             .map(\.url)

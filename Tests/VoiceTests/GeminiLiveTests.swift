@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import Voice
 
@@ -84,13 +85,15 @@ final class GeminiLiveTests: XCTestCase {
     }
 
     func testStalledSetupSendTimesOutWithinReadinessWindow() async {
+        // The independent sender ignores its caller's cancellation. Give it
+        // a finite lifetime and release it when the timeout check finishes.
+        let stall = Task.detached { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+        defer { stall.cancel() }
         let transcriber = GeminiLiveTranscriber(
             apiKey: "test-key",
             readinessTimeoutSeconds: 0.3,
             messageSender: { _ in
-                // Never returns and ignores cancellation — a stalled connect. The
-                // injected sender replaces the socket, so start() stays off the network.
-                await withCheckedContinuation { (_: CheckedContinuation<Void, Never>) in }
+                _ = await stall.value
             }
         )
         let started = Date()
@@ -141,6 +144,41 @@ final class GeminiLiveTests: XCTestCase {
         """)
         let finalized = await finalizer.value
         XCTAssertEqual(finalized, "complete sentence")
+    }
+
+    func testFinalizeKeepsEarlySegmentAndWaitsForCommittedTerminalTail() async throws {
+        let audioSending = expectation(description: "pre-terminal audio enters transport")
+        let endSending = expectation(description: "terminal marker follows drained audio")
+        let (resumeAudio, signal) = AsyncStream<Void>.makeStream()
+        let session = GeminiLiveTranscriber(apiKey: "fixture", messageSender: { message in
+            guard case .string(let frame) = message else { return }
+            if frame.contains("audioStreamEnd") || frame.contains("activityEnd") {
+                endSending.fulfill()
+            } else if frame.contains(#""audio""#) && frame.contains("realtimeInput") {
+                audioSending.fulfill()
+                var iterator = resumeAudio.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+        })
+        try await session.start(beforeReadiness: {
+            session.handleServerEvent(#"{"setupComplete":{}}"#)
+        })
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 160))
+        buffer.frameLength = 160
+        session.send(buffer)
+        await fulfillment(of: [audioSending], timeout: 2)
+
+        let finalizer = Task { await session.finalize() }
+        session.handleServerEvent(#"{"serverContent":{"inputTranscription":{"text":"First segment."},"turnComplete":true}}"#)
+        signal.finish()
+        await fulfillment(of: [endSending], timeout: 2)
+
+        session.handleServerEvent(#"{"serverContent":{"interimInputTranscription":{"text":"speculative tail"},"inputTranscription":{"text":""},"turnComplete":true}}"#)
+        session.handleServerEvent(#"{"serverContent":{"inputTranscription":{"text":"Final words."}}}"#)
+        let finalized = await finalizer.value
+        XCTAssertEqual(finalized, "First segment. Final words.")
+        XCTAssertFalse(session.requiresBufferedAudioRecovery)
     }
 
     func testBuildSocketURLHostPathAndKeyQuery() {

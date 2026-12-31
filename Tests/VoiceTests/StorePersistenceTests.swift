@@ -211,6 +211,239 @@ final class StorePersistenceTests: XCTestCase {
         XCTAssertTrue(entry.savedWithoutInsertion)
     }
 
+    func testFailedRetryStatusBelongsOnlyToItsRowUntilRetried() {
+        let first = UUID(), second = UUID()
+        var state = HistoryRetryState()
+        XCTAssertTrue(state.begin(first))
+        XCTAssertTrue(state.begin(second))
+        state.finish(first, succeeded: false)
+        XCTAssertTrue(state.failed(first))
+        XCTAssertFalse(state.contains(first))
+        XCTAssertTrue(state.contains(second))
+        XCTAssertFalse(state.failed(second))
+        XCTAssertTrue(state.begin(first))
+        XCTAssertFalse(state.failed(first))
+        state.finish(first, succeeded: true)
+        XCTAssertFalse(state.failed(first))
+    }
+
+    private actor RetryGate {
+        private var release: CheckedContinuation<Void, Never>?
+
+        func wait(started: XCTestExpectation) async {
+            await withCheckedContinuation { continuation in
+                release = continuation
+                started.fulfill()
+            }
+        }
+
+        func finish() {
+            release?.resume()
+            release = nil
+        }
+    }
+
+    private struct SlowHistoryRetry: ASREngine {
+        let id = "slow-retry"
+        let displayName = "Slow retry fixture"
+        let gate: RetryGate
+        let started: XCTestExpectation
+
+        func transcribe(audioURL: URL) async throws -> String {
+            await gate.wait(started: started)
+            return "Words from the retry."
+        }
+    }
+
+    @MainActor
+    func testSlowHistoryRetryDoesNotOverwriteLaterEdits() async throws {
+        for editBackToOriginal in [false, true] {
+            let directory = try saveFailureDirectory()
+            let file = directory.appendingPathComponent("history.json")
+            let audio = directory.appendingPathComponent("fixture.caf")
+            try Data([0]).write(to: audio)
+            let store = HistoryStore(fileURL: file)
+            store.append(text: "Original words.", engine: "original", injected: true, audioPath: audio.path)
+            let id = try XCTUnwrap(store.entries.first?.id)
+
+            let selector = ASREngineSelector()
+            selector.cleanupEnabled = false
+            let gate = RetryGate()
+            let started = expectation(description: "retry started")
+            let finished = expectation(description: "retry ended")
+            selector.pipeline.localEngineProvider = { SlowHistoryRetry(gate: gate, started: started) }
+            selector.onTranscriptionLogged = { text, engine, injected, path, failed, replace in
+                store.append(text: text, engine: engine, injected: injected, audioPath: path,
+                             failed: failed, replaceEntryID: replace)
+            }
+            store.retryTranscription(id: id, asrSelector: selector) { applied in
+                XCTAssertFalse(applied, "The retry was superseded by an edit")
+                finished.fulfill()
+            }
+            await fulfillment(of: [started], timeout: 2)
+            XCTAssertTrue(store.retries.contains(id), "Any History view sees the same active retry")
+            store.retryTranscription(id: id, asrSelector: selector) { XCTAssertFalse($0) }
+            store.updateText(id: id, newText: "The edit wins.")
+            if editBackToOriginal { store.updateText(id: id, newText: "Original words.") }
+            await gate.finish()
+            await fulfillment(of: [finished], timeout: 2)
+            XCTAssertFalse(store.retries.contains(id))
+            XCTAssertFalse(store.retries.failed(id), "Choosing to keep the edit is not an engine failure")
+            store.flush()
+
+            let row = try XCTUnwrap(HistoryStore(fileURL: file).entries.first)
+            XCTAssertEqual(row.text, editBackToOriginal ? "Original words." : "The edit wins.")
+            XCTAssertEqual(row.engine, "original")
+            XCTAssertTrue(row.injected)
+        }
+    }
+
+    @MainActor
+    func testHistoryCapKeepsEvictedAudioUntilTheNewIndexIsSaved() throws {
+        let indexDirectory = try saveFailureDirectory()
+        let recordings = try saveFailureDirectory()
+        let previousDirectory = RecordingRetention.recordingsDirectoryOverride
+        RecordingRetention.recordingsDirectoryOverride = recordings
+        defer { RecordingRetention.recordingsDirectoryOverride = previousDirectory }
+
+        let file = indexDirectory.appendingPathComponent("history.json")
+        let audio = recordings.appendingPathComponent("old-take.caf")
+        try Data([1, 2, 3]).write(to: audio)
+        let oldest = HistoryEntry(text: "Oldest take.", engine: "fixture", injected: true, audioPath: audio.path)
+        let original = (0..<999).map { _ in
+            HistoryEntry(text: "Newer take.", engine: "fixture", injected: true)
+        } + [oldest]
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let originalData = try encoder.encode(original)
+        try originalData.write(to: file)
+        let store = HistoryStore(fileURL: file)
+        try makeReadOnly(indexDirectory)
+        store.append(text: "Take 1,001.", engine: "fixture", injected: true)
+        XCTAssertNotNil(store.saveFailure.message)
+        XCTAssertEqual(try Data(contentsOf: file), originalData)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path), "The on-disk History still references the audio")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: indexDirectory.path)
+        store.flush()
+        let reloaded = HistoryStore(fileURL: file)
+        XCTAssertEqual(reloaded.entries.count, 1000)
+        XCTAssertFalse(reloaded.entries.contains { $0.id == oldest.id })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
+    }
+
+    @MainActor
+    func testFailedHistoryEvictionKeepsPendingAudioProtectedFromPruning() throws {
+        let indexDirectory = try saveFailureDirectory()
+        let recordings = try saveFailureDirectory()
+        let previousDirectory = RecordingRetention.recordingsDirectoryOverride
+        RecordingRetention.recordingsDirectoryOverride = recordings
+        defer { RecordingRetention.recordingsDirectoryOverride = previousDirectory }
+
+        let file = indexDirectory.appendingPathComponent("history.json")
+        let oldestAudio = recordings.appendingPathComponent("old.caf")
+        let currentAudio = recordings.appendingPathComponent("current.caf")
+        let unlinkedAudio = recordings.appendingPathComponent("unlinked.caf")
+        try Data([1, 2, 3]).write(to: oldestAudio)
+        try Data([4, 5, 6]).write(to: currentAudio)
+        try Data([7, 8, 9]).write(to: unlinkedAudio)
+        let oldest = HistoryEntry(text: "Retry later.", engine: "fixture", injected: false,
+                                  audioPath: oldestAudio.path, failed: true)
+        let original = (0..<999).map { _ in
+            HistoryEntry(text: "Newer failed take.", engine: "fixture", injected: false,
+                         audioPath: currentAudio.path, failed: true)
+        } + [oldest]
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let savedIndex = try encoder.encode(original)
+        try savedIndex.write(to: file)
+        let store = HistoryStore(fileURL: file)
+        try makeReadOnly(indexDirectory)
+        store.append(text: "Take 1,001.", engine: "fixture", injected: false,
+                     audioPath: currentAudio.path, failed: true)
+        XCTAssertFalse(store.entries.contains { $0.id == oldest.id })
+        XCTAssertEqual(try Data(contentsOf: file), savedIndex)
+
+        let protect = store.protectedAudioPathsSnapshot()
+        XCTAssertTrue(protect.contains(RecordingRetention.normalizedPath(oldestAudio.path)))
+        RecordingRetention.pruneNow(keepPaths: protect, maxCount: 0, maxBytes: 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unlinkedAudio.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldestAudio.path))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: indexDirectory.path)
+        store.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldestAudio.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: currentAudio.path))
+    }
+
+    @MainActor
+    func testDeletingSurvivingLegacyRowCanKeepItsSharedRecordingAfterFailedEviction() throws {
+        for sharedBeforeEviction in [true, false] {
+            let indexDirectory = try saveFailureDirectory()
+            let recordings = try saveFailureDirectory()
+            let previousDirectory = RecordingRetention.recordingsDirectoryOverride
+            RecordingRetention.recordingsDirectoryOverride = recordings
+            defer { RecordingRetention.recordingsDirectoryOverride = previousDirectory }
+
+            let file = indexDirectory.appendingPathComponent("history.json")
+            let audio = recordings.appendingPathComponent("shared.caf")
+            try Data([1, 2, 3]).write(to: audio)
+            let oldest = HistoryEntry(text: "Old legacy row.", engine: "fixture", injected: true, audioPath: audio.path)
+            let survivor = HistoryEntry(text: "Keep my audio.", engine: "fixture", injected: true, audioPath: audio.path)
+            let filler = (0..<(sharedBeforeEviction ? 998 : 999)).map { _ in
+                HistoryEntry(text: "Unrelated take.", engine: "fixture", injected: true)
+            }
+            let original = (sharedBeforeEviction ? [survivor] : []) + filler + [oldest]
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let savedIndex = try encoder.encode(original)
+            try savedIndex.write(to: file)
+
+            let store = HistoryStore(fileURL: file)
+            try makeReadOnly(indexDirectory)
+            store.append(text: "Take 1,001.", engine: "fixture", injected: true)
+            XCTAssertFalse(store.entries.contains { $0.id == oldest.id })
+            XCTAssertEqual(try Data(contentsOf: file), savedIndex)
+            let path = RecordingRetention.normalizedPath(audio.path)
+            XCTAssertEqual(store.protectedAudioPathsSnapshot().contains(path), !sharedBeforeEviction)
+
+            let survivorID: UUID
+            if sharedBeforeEviction {
+                survivorID = survivor.id
+            } else {
+                // The path was unshared when queued, but a later row links it
+                // before the failed index write can be retried.
+                store.append(text: survivor.text, engine: survivor.engine, injected: true, audioPath: audio.path)
+                survivorID = try XCTUnwrap(store.entries.first?.id)
+            }
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: indexDirectory.path)
+            store.delete(id: survivorID, deleteAudio: false)
+            store.flush()
+            XCTAssertFalse(HistoryStore(fileURL: file).entries.contains { $0.id == survivorID })
+            XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+        }
+    }
+
+    @MainActor
+    func testHistoryRetryFailuresReachHistoryWithoutTakingOverRecordingHUD() async {
+        let pipeline = TranscriptionPipeline()
+        let id = UUID()
+        let finished = expectation(description: "Both retry failures reached History")
+        finished.expectedFulfillmentCount = 2
+        pipeline.onFailure = { _ in XCTFail("Retry should not change the dictation HUD") }
+        let completion: (TranscriptionPipeline.InjectPipelineResult) -> Void = { result in
+            XCTAssertEqual(result, .failed)
+            finished.fulfill()
+        }
+        pipeline.reportTranscriptionFailure(engineID: "test", audioPath: nil,
+            replaceHistoryEntryID: id, sessionHeldToken: 0, completion: completion)
+        pipeline.finishTranscription(text: "", hadExplicitTrailingNewline: false,
+            engineID: "test", audioPath: nil, replaceHistoryEntryID: id,
+            sessionHeldToken: 0, sessionHeldSnapshot: nil, sessionHeldFrontmostPID: nil,
+            completion: completion)
+        await fulfillment(of: [finished], timeout: 2)
+    }
+
     @MainActor
     func testHistoryRetryCompletionSavesWithoutInsertionOrHeldContext() async {
         let pipeline = TranscriptionPipeline()
@@ -403,6 +636,9 @@ final class StorePersistenceTests: XCTestCase {
             .appendingPathComponent("murmur-history-cap-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         tempURLs.append(directory)
+        let previousRecordings = RecordingRetention.recordingsDirectoryOverride
+        RecordingRetention.recordingsDirectoryOverride = directory
+        defer { RecordingRetention.recordingsDirectoryOverride = previousRecordings }
         let droppedAudio = directory.appendingPathComponent("dropped.caf")
         let sharedAudio = directory.appendingPathComponent("shared.caf")
         let newestAudio = directory.appendingPathComponent("newest.caf")
@@ -428,11 +664,23 @@ final class StorePersistenceTests: XCTestCase {
         XCTAssertEqual(HistoryStore(fileURL: file).entries.count, 1000)
     }
 
+    func testLastSuccessfulTranscriptSkipsEditsAndFailedRows() {
+        let store = HistoryStore(fileURL: tempFile("last-successful-transcript"))
+        store.append(text: "actual dictation", engine: "test", injected: true)
+        store.append(text: "edited selection", engine: "test", injected: true, kind: .edit)
+        store.append(text: "", engine: "test", injected: false, failed: true)
+        store.append(text: HistoryEntry.failedPlaceholderText, engine: "test", injected: false)
+        XCTAssertEqual(store.lastSuccessfulTranscript?.text, "actual dictation")
+    }
+
     func testHistoryDeleteRemovesRetainedAudioFile() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("murmur-test-audio-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         tempURLs.append(dir)
+        let previousRecordings = RecordingRetention.recordingsDirectoryOverride
+        RecordingRetention.recordingsDirectoryOverride = dir
+        defer { RecordingRetention.recordingsDirectoryOverride = previousRecordings }
         let audio = dir.appendingPathComponent("clip.wav")
         let other = dir.appendingPathComponent("other.wav")
         try Data([0]).write(to: audio)

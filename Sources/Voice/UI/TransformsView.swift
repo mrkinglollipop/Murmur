@@ -4,7 +4,7 @@ import AppKit
 import FoundationModels
 #endif
 
-/// Transform cards — name + description + "Run on last dictation" button —
+/// Transform cards — name + description + "Run on last successful dictation" button —
 /// plus create/edit/delete, matching Snippets' card/list style. MVP scope:
 /// running a transform takes the most recent History entry's text, rewrites
 /// it via `TransformRunner`, and copies the result to the clipboard with a
@@ -45,7 +45,7 @@ struct TransformsView: View {
     }
 
     private var lastDictationText: String? {
-        historyStore.entries.first?.text
+        historyStore.lastSuccessfulTranscript?.text
     }
 
     private var filteredTransforms: [Transform] {
@@ -155,10 +155,28 @@ struct TransformsView: View {
             .pickerStyle(.menu)
             .labelsHidden()
 
-            Text("Press ⌃⌥⌘T to apply your auto-run transform to your last dictation and copy the result. If none is set, the first transform is used.")
-                .font(Theme.body(10))
+            if let text = lastDictationText {
+                Label {
+                    Text(verbatim: text)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                } icon: {
+                    Image(systemName: "text.quote")
+                        .foregroundColor(Theme.primary)
+                }
+                .font(Theme.body(13))
+                .accessibilityLabel("Last successful dictation, \(text)")
+            } else {
+                Text("Dictate something first to use a transform.")
+                    .font(Theme.body(13))
+                    .foregroundColor(Theme.textSecondary)
+            }
+
+            Text("⌃⌥⌘T runs the selected transform, or the first one if none is selected, and copies the result.")
+                .font(Theme.body(12))
                 .foregroundColor(Theme.textSecondary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .murmurGlassCard()
     }
@@ -280,7 +298,7 @@ struct TransformsView: View {
             runButton(for: transform)
         }
         .contextMenu {
-            Button("Run on last dictation") { run(transform) }
+            Button("Run on last successful dictation") { run(transform) }
                 .disabled(lastDictationText == nil || !backendAvailable || isRunning(transform))
             Button("Edit") { beginEdit(transform) }
             Button("Delete", role: .destructive) {
@@ -335,7 +353,7 @@ struct TransformsView: View {
         switch runState[transform.id] {
         case .running: return "Running…"
         case .copied:   return "Copied"
-        default:        return "Run on last dictation"
+        default:        return "Run on last successful dictation"
         }
     }
 

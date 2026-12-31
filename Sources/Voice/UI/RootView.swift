@@ -76,6 +76,8 @@ struct RootView: View {
     var isHotkeyListening: () -> Bool = { true }
 
     @State private var selectedTab: RootTab = .history
+    @State private var practiceNoteID: UUID?
+    @State private var settingsDestination: SettingsSection?
     @State private var showWhatsNew = false
 
     var body: some View {
@@ -126,7 +128,14 @@ struct RootView: View {
                     HistoryView(
                         store: historyStore,
                         dictionaryStore: dictionaryStore,
-                        asrEngineSelector: asrEngineSelector
+                        settings: settingsStore,
+                        models: modelManager,
+                        style: styleStore,
+                        asrEngineSelector: asrEngineSelector,
+                        onPractice: {
+                            practiceNoteID = scratchpadStore.newNote().id
+                            selectedTab = .scratchpad
+                        }
                     )
                 case .insights:
                     InsightsView(historyStore: historyStore, dictionaryStore: dictionaryStore)
@@ -135,11 +144,14 @@ struct RootView: View {
                 case .snippets:
                     SnippetsView(store: snippetsStore)
                 case .style:
-                    StyleView(store: styleStore, settingsStore: settingsStore)
+                    StyleView(store: styleStore, settingsStore: settingsStore) {
+                        settingsDestination = .text
+                        selectedTab = .settings
+                    }
                 case .transforms:
                     TransformsView(store: transformsStore, historyStore: historyStore, transformCredentialsProvider: transformCredentialsProvider)
                 case .scratchpad:
-                    ScratchpadView(store: scratchpadStore)
+                    ScratchpadView(store: scratchpadStore, practiceNoteID: $practiceNoteID)
                 case .clipboard:
                     if settingsStore.clipboardHistoryEnabled {
                         ClipboardView(store: clipboardStore)
@@ -152,8 +164,10 @@ struct RootView: View {
                         modelManager: modelManager,
                         onReplayOnboarding: onReplayOnboarding,
                         clipboardStore: clipboardStore,
-                        isHotkeyListening: isHotkeyListening
+                        isHotkeyListening: isHotkeyListening,
+                        initialSection: settingsDestination
                     )
+                    .onAppear { settingsDestination = nil }
                 }
             }
             .transition(.opacity)

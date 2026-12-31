@@ -423,7 +423,7 @@ struct OnboardingView: View {
             Divider().overlay(Theme.hairline)
             permissionRow(
                 title: "Microphone",
-                detail: "Listens only while the key is held.",
+                detail: "Listens during dictation and briefly after release to catch your last words.",
                 systemImage: "mic.fill",
                 granted: permissionSnapshot.microphone,
                 destination: .microphone,
@@ -989,5 +989,37 @@ enum InputMonitoringPermission {
 
     static func request() {
         CGRequestListenEventAccess()
+    }
+}
+
+/// Keep the first-run hint aligned with Settings and the menu bar.
+struct DictationEngineStatus: View {
+    @ObservedObject var settings: SettingsStore
+    @ObservedObject var models: ModelManager
+
+    var body: some View {
+        let model = settings.selectedLocalModel
+        Group {
+            if settings.engineRoute != .thisMac {
+                Text(settings.engineRouteStatus().sentence)
+            } else {
+                switch OnboardingModelStatus.make(
+                    kind: .local, isDownloaded: models.isDownloaded(model),
+                    state: models.state[model], progress: models.downloadProgress[model]
+                ) {
+                case .downloading(let progress):
+                    Label("Downloading \(model.displayName) · \(Int(progress * 100))%", systemImage: "arrow.down.circle")
+                case .failed:
+                    Label("Download failed. Retry in Settings → Engine.", systemImage: "exclamationmark.circle")
+                        .foregroundColor(Theme.amberText)
+                case .notStarted:
+                    Label("Set up \(model.displayName) in Settings → Engine.", systemImage: "arrow.down.circle")
+                case .ready, .notNeeded:
+                    Label("\(model.displayName) on this Mac", systemImage: "checkmark.circle")
+                }
+            }
+        }
+        .font(Theme.body(12))
+        .foregroundColor(Theme.textSecondary)
     }
 }

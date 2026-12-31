@@ -707,11 +707,32 @@ enum CohereRuntime {
         }
     }
 
+    /// Both model scans and launch maintenance can arrive together. All
+    /// callers share one import, including its health updates and fallback.
+    actor RuntimeVerifier {
+        private var pending: Task<Void, Never>?
+
+        func run(_ check: @escaping @Sendable () async -> Void) async {
+            if let pending { return await pending.value }
+            let task = Task { await check() }
+            pending = task
+            await task.value
+            pending = nil
+        }
+    }
+    private static let verifier = RuntimeVerifier()
+
     /// Runs the import check on the active runtime once per launch. A runtime
     /// that fails it stops counting as installed, which is what lets Download
     /// and "Reinstall local engine" rebuild it; an older runtime that passes
     /// takes over meanwhile.
     static func verifyActiveRuntime() async {
+        await verifier.run { await checkActiveRuntime() }
+    }
+
+    private static func checkActiveRuntime() async {
+        health.beginUse()
+        defer { health.endUse() }
         while let runtime = activeRuntime {
             if health.isVerified(runtime.directory.path) { return }
             let check = await smokeTest(runtime)
@@ -1680,14 +1701,30 @@ final class CohereLiveProcess: @unchecked Sendable {
 final class CohereEngine: ASREngine {
 
     let model: LocalModel
-    var language: String
+    let language: String
     /// `true` → Cohere "clean" transcripts (no fillers/repeats); `false` → "verbatim".
-    var removeFillers: Bool
+    let removeFillers: Bool
 
     var id: String { "cohere:\(model.cohereModelName ?? model.rawValue)" }
     var displayName: String { model.displayName }
 
     private let worker: CohereWorker
+
+    // Only dictations through this engine count. A paired client or a
+    // background model prewarm must not hold up Quit on its own.
+    static let pendingDecodes = DecodeBudgets()
+
+    final class DecodeBudgets: @unchecked Sendable {
+        private let lock = NSLock()
+        private var active: [UUID: TimeInterval] = [:]
+        var longest: TimeInterval? { lock.withLock { active.values.max() } }
+
+        func begin(_ seconds: TimeInterval) -> () -> Void {
+            let id = UUID()
+            lock.withLock { active[id] = seconds }
+            return { self.lock.withLock { self.active[id] = nil } }
+        }
+    }
 
     init(
         model: LocalModel,
@@ -1714,6 +1751,8 @@ final class CohereEngine: ASREngine {
         } else {
             seconds = LocalTranscriptionDeadline.minimumTimeout
         }
+        let finish = Self.pendingDecodes.begin(seconds)
+        defer { finish() }
         let engineName = displayName
         // The deadline covers the decode only. Waiting behind another request
         // (a paired Mac's, say) and a cold model load have their own limits in

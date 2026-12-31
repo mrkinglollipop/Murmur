@@ -279,6 +279,20 @@ final class TextInjectorTests: XCTestCase {
         XCTAssertEqual(harness.pastePosts, 0)
     }
 
+    func testManualInsertionIntoAnInactiveAppLeavesClipboardUnchanged() {
+        let harness = InjectionHarness(pasteboard: testPasteboard)
+        testPasteboard.clearContents()
+        testPasteboard.setString("prior copy", forType: .string)
+        harness.pid = 99
+
+        XCTAssertEqual(harness.injector().insert(
+            "saved transcript", expectedTargetPID: 123, leaveClipboardOnTargetChange: false
+        ), .failed)
+        XCTAssertEqual(harness.unicodePosts, 0)
+        XCTAssertEqual(harness.pastePosts, 0)
+        XCTAssertEqual(testPasteboard.string(forType: .string), "prior copy")
+    }
+
     func testEditSelectionChangedBeforePasteRetryDoesNotPasteAgain() {
         let harness = InjectionHarness(pasteboard: testPasteboard)
         harness.unicodeResult = 0

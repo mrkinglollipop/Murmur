@@ -775,21 +775,47 @@ case "${0##*/}" in
   xcrun) event stapler; exit 0 ;;
   codesign) event codesign; exit 0 ;;
   sign_update)
+    dmg=''
+    for arg in "$@"; do dmg="$arg"; done
     case "$*" in
       *--verify*verify-download*) event verify-download ;;
       *--verify*) event verify-local ;;
-      *) event sign; echo 'sparkle:edSignature="fixture-signature" length="3"' ;;
+      *)
+        event sign
+        if [ "${ORDER_SCENARIO:-}" = changed-during-sign ]; then
+          printf BAD > "$dmg"
+        fi
+        if [ "${ORDER_SCENARIO:-}" = rewritten-original ]; then
+          printf BAD > "$ORDER_ROOT/build/Murmur-1.0.dmg"
+        fi
+        echo 'sparkle:edSignature="fixture-signature" length="3"' ;;
     esac
     exit 0 ;;
-  generate_keys) exit 0 ;;
+  generate_keys)
+    if [ "${ORDER_SCENARIO:-}" = changed-before-sign ]; then
+      for copy in "$ORDER_ROOT"/build/publish-dmg.*/Murmur-1.0.dmg; do
+        [ -f "$copy" ] && printf BAD > "$copy"
+      done
+    fi
+    exit 0 ;;
   gh)
     case "$1 $2" in
       'release view') exit 0 ;;
       'release edit') exit 0 ;;
       'release upload')
         case "$3:${4##*/}" in
-          v1.0:*) event upload-dmg ;;
+          v1.0:*)
+            [ "$(cat "$4")" = DMG ] || exit 95
+            event upload-dmg ;;
           appcast:appcast.xml)
+            # Staged appcast and its generated item live in the private per-run
+            # folder, not the shared build directory.
+            case "$4" in
+              "$ORDER_ROOT"/build/publish-dmg.*/appcast.xml) ;;
+              *) echo "staged appcast outside private dir: $4" >&2; exit 98 ;;
+            esac
+            [ -f "$(dirname "$4")/appcast-new-item.xml" ] || {
+              echo "generated item missing beside staged appcast" >&2; exit 98; }
             # Observe the backup at the actual publication boundary.
             for backup in "$ORDER_ROOT"/build/appcast.backup.*.xml; do
               cmp "$backup" "$ORDER_ROOT/prior.xml" || exit 96
@@ -797,7 +823,9 @@ case "${0##*/}" in
             done
             event upload-appcast
             cp "$4" "$ORDER_ROOT/live.xml" ;;
-          appcast:Murmur.dmg) event upload-stable ;;
+          appcast:Murmur.dmg)
+            [ "$(cat "$4")" = DMG ] || exit 95
+            event upload-stable ;;
           *) exit 97 ;;
         esac
         exit 0 ;;
@@ -814,8 +842,21 @@ case "${0##*/}" in
     if [ "$code" = 1 ]; then echo 200; exit 0; fi
     case "${out##*/}" in
       appcast.prev.xml) event fetch; cp "$ORDER_ROOT/prior.xml" "$out" ;;
-      verify-download-*) event download; printf DMG > "$out" ;;
+      verify-download-*)
+        event download
+        if [ "${ORDER_SCENARIO:-}" = changed-download ]; then
+          printf BAD > "$out"
+        else
+          printf DMG > "$out"
+        fi ;;
       appcast.preupload.xml) event recheck; cp "$ORDER_ROOT/prior.xml" "$out" ;;
+      verify-stable-*)
+        event stable-download
+        if [ "${ORDER_SCENARIO:-}" = changed-stable-download ]; then
+          printf BAD > "$out"
+        else
+          printf DMG > "$out"
+        fi ;;
       appcast.live.xml) event live; cp "$ORDER_ROOT/live.xml" "$out" ;;
       *) exit 97 ;;
     esac
@@ -870,8 +911,12 @@ PYPLIST
 sparkle_public_key_from_seed_file() { echo fixture-key; }
 publish_main
 ORDER_DRIVER
-for scenario in public local icon-failure team-failure; do
+for scenario in public local icon-failure team-failure changed-before-sign changed-during-sign changed-download changed-stable-download rewritten-original; do
   : > "$TMP/order.log"
+  rm -f "$TMP/order"/build/appcast.backup.*.xml \
+    "$TMP/order"/build/appcast.prev.xml \
+    "$TMP/order"/build/appcast.live.xml \
+    "$TMP/order"/build/Murmur-1.0.dmg
   local_only=0 icon_rc=0 team=ABCDE12345
   case "$scenario" in
     local) local_only=1 ;;
@@ -881,28 +926,45 @@ for scenario in public local icon-failure team-failure; do
   rc=0
   env -i PATH="$TMP/order-bin:$PATH" HOME="$TMP/home" TMPDIR="$TMP" \
     SCRIPT="$SCRIPT" ORDER_ROOT="$TMP/order" ORDER_LOG="$TMP/order.log" \
+    ORDER_SCENARIO="$scenario" \
     NOTARIZE=1 ALLOW_UNNOTARIZED="$local_only" ICON_RC="$icon_rc" \
     DEVELOPMENT_TEAM="$team" SPARKLE_PRIVATE_KEY="$TMP/order/seed" \
     SPARKLE_BIN="$TMP/order-bin" UPDATES_REPO=fixture/updates \
     /bin/bash "$TMP/order-driver" > "$TMP/order-output" 2>&1 || rc=$?
-  if python3 - "$scenario" "$rc" "$TMP/order.log" <<'PYORDER'
+  if python3 - "$scenario" "$rc" "$TMP/order.log" "$TMP/order-output" <<'PYORDER'
 import pathlib, sys
-scenario, rc, log = sys.argv[1:]
+scenario, rc, log, output = sys.argv[1:]
 events = pathlib.Path(log).read_text().splitlines()
 expected = ['status', 'sha', 'icon']
-if scenario == 'public':
+if scenario in ('public', 'rewritten-original'):
     expected += ['team', 'fetch', 'xcodegen', 'make', 'mount', 'stapler', 'codesign',
                  'sign', 'verify-local', 'upload-dmg', 'download', 'verify-download',
-                 'recheck', 'backup', 'upload-appcast', 'upload-stable', 'live']
+                 'recheck', 'backup', 'upload-appcast', 'upload-stable',
+                 'stable-download', 'live']
+elif scenario.startswith('changed-'):
+    expected += ['team', 'fetch', 'xcodegen', 'make', 'mount', 'stapler', 'codesign']
+    if scenario != 'changed-before-sign':
+        expected += ['sign']
+    if scenario == 'changed-download':
+        expected += ['verify-local', 'upload-dmg', 'download']
+    if scenario == 'changed-stable-download':
+        expected += ['verify-local', 'upload-dmg', 'download', 'verify-download',
+                     'recheck', 'backup', 'upload-appcast', 'upload-stable'] \
+            + ['stable-download'] * 4
+    assert 'DMG bytes differ' in pathlib.Path(output).read_text() or 'stable Murmur.dmg alias does not match' in pathlib.Path(output).read_text()
 elif scenario == 'local':
     expected += ['make']
 elif scenario == 'team-failure':
     expected += ['team']
 assert events == expected, (scenario, events, expected)
-assert (int(rc) == 0) == (scenario in ('public', 'local')), (scenario, rc)
+assert (int(rc) == 0) == (scenario in ('public', 'local', 'rewritten-original')), (scenario, rc)
 PYORDER
   then
-    pass "publish_main $scenario execution order"
+    if ls "$TMP/order"/build/publish-dmg.* >/dev/null 2>&1; then
+      fail "publish_main $scenario left private DMG dir"
+    else
+      pass "publish_main $scenario execution order"
+    fi
   else
     cat "$TMP/order-output" >&2
     fail "publish_main $scenario execution order"

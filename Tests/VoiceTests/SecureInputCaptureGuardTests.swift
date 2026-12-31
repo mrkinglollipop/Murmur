@@ -41,11 +41,14 @@ final class SecureInputCaptureGuardTests: XCTestCase {
         }
     }
 
-    private func recorder(_ coordinator: StreamingCoordinator) -> AudioRecorder {
+    private func recorder(
+        _ coordinator: StreamingCoordinator,
+        hud: RecordingHUD = RecordingHUD(presentsWindows: false)
+    ) -> AudioRecorder {
         AudioRecorder(
             streamingCoordinator: coordinator,
             voiceProfileStore: VoiceProfileStore(directoryURL: URL(fileURLWithPath: #filePath).deletingLastPathComponent()),
-            hud: RecordingHUD(presentsWindows: false),
+            hud: hud,
             observeInputDevices: false
         )
     }
@@ -74,7 +77,8 @@ final class SecureInputCaptureGuardTests: XCTestCase {
             session.handleServerEvent(#"{"type":"transcript.created"}"#)
         })
         let coordinator = StreamingCoordinator(xaiSession: session)
-        let recorder = recorder(coordinator)
+        let hud = RecordingHUD(presentsWindows: false)
+        let recorder = recorder(coordinator, hud: hud)
         recorder.secureInputProbe = { false }
         var failures: [DictationFailure] = []
         recorder.asrSelector.onFailure = { failures.append($0) }
@@ -92,6 +96,8 @@ final class SecureInputCaptureGuardTests: XCTestCase {
         XCTAssertTrue(recorder.test_secureInputGuardArmed, "Release must not end the guard")
         await drainMainQueue()
         XCTAssertTrue(recorder.test_stopGracePending, "doStop defers capture end to the grace")
+        XCTAssertTrue(recorder.hasTakeInFlight, "Quit must wait for the released take during capture grace")
+        XCTAssertFalse(hud.isProcessing, "The HUD must still show Listening while audio can reach the provider")
         XCTAssertTrue(recorder.test_secureInputGuardArmed, "The guard holds through the grace")
 
         // Secure Input off: the poll leaves the take alone.
