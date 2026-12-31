@@ -5,52 +5,66 @@ on:
     paths:
       - '.github/workflows/macos-live-dictation.yml'
       - 'scripts/live-dictation/**'
-      - 'Sources/Voice/**'
+      - 'scripts/oracle-dictation-start.sh'
+      - 'Sources/Voice/ActivationController.swift'
+      - 'Sources/Voice/AppDelegate.swift'
+      - 'Sources/Voice/AppleSpeechEngine.swift'
+      - 'Sources/Voice/ASREngineSelector.swift'
+      - 'Sources/Voice/AudioRecorder.swift'
+      - 'Sources/Voice/FnActivationLogic.swift'
+      - 'Sources/Voice/HotkeyController.swift'
+      - 'Sources/Voice/RecordingRetention.swift'
+      - 'Sources/Voice/StreamingCoordinator.swift'
+      - 'Sources/Voice/TextInjector.swift'
+      - 'Sources/Voice/TranscriptionPipeline.swift'
+      - 'Sources/Voice/UI/HistoryStore.swift'
+      - 'Sources/Voice/UI/SettingsStore.swift'
       - 'project.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  probe:
+  live-dictation:
     runs-on: xcode-27 # Standard Apple Silicon runner, not a paid larger runner.
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
-      - name: Check hosted GUI session and privacy controls
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up the hosted test
         run: |
-          sw_vers
           test "$(uname -m)" = arm64
-          sudo -n true
+          sw_vers
           csrutil status
           stat -f 'Console user: %Su' /dev/console
           launchctl print "gui/$(id -u)" > /dev/null
-          command -v tccutil
-          profiles status -type enrollment
-          system_profiler SPAudioDataType SPDisplaysDataType
-      - name: Install the BlackHole 2ch virtual microphone
-        run: |
+          sudo -n xcode-select --switch /Applications/Xcode_27.2.app/Contents/Developer
+          xcodebuild -version
+          brew install xcodegen
+          command -v ffmpeg || brew install ffmpeg
           brew install --cask blackhole-2ch
-          sudo launchctl kickstart -k system/com.apple.audio.coreaudiod
-          system_profiler SPAudioDataType
-          test -d /Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver
-      - name: Check the app-facing permission APIs
+          python3 -m venv "$RUNNER_TEMP/live-dictation-venv"
+          "$RUNNER_TEMP/live-dictation-venv/bin/python" -m pip install --only-binary=:all: numpy
+          echo "$RUNNER_TEMP/live-dictation-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Build the commit under test
         run: |
-          cat > "$RUNNER_TEMP/live-permissions.swift" <<'SWIFT'
-          import AppKit
-          import AVFoundation
-          import CoreGraphics
-          import Metal
-          import Speech
-          print("microphone auth status: \(AVCaptureDevice.authorizationStatus(for: .audio).rawValue) (authorized=3)")
-          print("AX trusted: \(AXIsProcessTrusted())")
-          print("HID event posting allowed: \(CGPreflightPostEventAccess())")
-          print("Input Monitoring allowed: \(CGPreflightListenEventAccess())")
-          print("Metal device: \(MTLCreateSystemDefaultDevice()?.name ?? "none")")
-          let speech = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
-          print("Apple Speech available: \(speech?.isAvailable ?? false)")
-          print("Apple Speech supports on-device recognition: \(speech?.supportsOnDeviceRecognition ?? false)")
-          SWIFT
-          swift "$RUNNER_TEMP/live-permissions.swift"
-          echo "::error::Capability probe only; no dictation verified."
-          exit 1
+          git show -s --format='%H %s'
+          cp Config/Team.xcconfig.example Config/Team.xcconfig
+          xcodegen generate
+          xcodebuild -scheme Voice -configuration Release \
+            -derivedDataPath "$RUNNER_TEMP/LiveDictationBuild" \
+            CODE_SIGNING_ALLOWED=NO build
+
+      - name: Check real capture and normal quit
+        run: |
+          python3 scripts/live-dictation/audio.py self-test
+          bash scripts/live-dictation/run.sh "$RUNNER_TEMP/LiveDictationBuild/Build/Products/Release"

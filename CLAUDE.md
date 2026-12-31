@@ -62,6 +62,20 @@ bash scripts/oracle-dictation-start.sh
 # 2 = no complete hold in the window — not a pass; do not Sparkle
 ```
 
+**Hosted live dictation:** [macOS Live Dictation](.github/workflows/macos-live-dictation.yml)
+runs on a standard Apple Silicon runner for recording-path PRs, or on demand
+from Actions → macOS Live Dictation → Run workflow. It uses the installed,
+ad-hoc-signed build and actual HID events with a BlackHole virtual microphone.
+It checks the hold oracle, waveform content through the final words (including
+a short, quiet take), and two back-to-back takes saved after normal quit.
+A silent take must not match. When the runner can install the Apple Speech
+asset, the sentence must also appear in a focused editor.
+
+This is not proof of the Developer ID build, permission prompts, physical
+microphones (including built-in voice processing), the fn/Globe key, Cohere,
+or cloud streaming. Keep the signed-app smoke check for the release. A runner
+setup failure is not a dictation pass.
+
 Offline encode check (Linux-safe):
 `bash scripts/test-oracle-dictation-start-helpers.sh` → `ORACLE OK`.
 
@@ -104,8 +118,8 @@ still not a product pass until `oracle-dictation-start.sh` exits 0.
 - [macOS Verify](.github/workflows/macos-verify.yml) runs the unsigned Debug
   build, VoiceTests, and offline checks for pull requests and pushes to
   `main` on a standard Apple Silicon GitHub runner. It skips docs-only changes.
-  The signed install, live dictation oracle, notarization, and publishing stay
-  on the Mac Studio.
+  The Developer ID install and its smoke check, notarization, and publishing
+  stay on the Mac Studio.
 - `engine.prepare()` before `AudioUnitSetProperty(CurrentDevice)` raises an
   ObjC `NSException`; Swift `try` does not catch it (Sparkle 0.1.36 SIGABRT on
   every hold). Set the device first; `prepare()` inside `ObjCExceptionCatcher`.
