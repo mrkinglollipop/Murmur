@@ -808,6 +808,14 @@ case "${0##*/}" in
             [ "$(cat "$4")" = DMG ] || exit 95
             event upload-dmg ;;
           appcast:appcast.xml)
+            # Staged appcast and its generated item live in the private per-run
+            # folder, not the shared build directory.
+            case "$4" in
+              "$ORDER_ROOT"/build/publish-dmg.*/appcast.xml) ;;
+              *) echo "staged appcast outside private dir: $4" >&2; exit 98 ;;
+            esac
+            [ -f "$(dirname "$4")/appcast-new-item.xml" ] || {
+              echo "generated item missing beside staged appcast" >&2; exit 98; }
             # Observe the backup at the actual publication boundary.
             for backup in "$ORDER_ROOT"/build/appcast.backup.*.xml; do
               cmp "$backup" "$ORDER_ROOT/prior.xml" || exit 96

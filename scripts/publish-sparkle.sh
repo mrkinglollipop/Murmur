@@ -642,6 +642,11 @@ prepare_public_dmg || exit 1
 # swap the artifact after validation.
 stage_private_dmg_copy "$DMG" || exit 1
 echo "==> Private per-run DMG copy: $DMG"
+# Generated release-item and staged appcast XML also live in the private
+# per-run folder (not shared build/), so no other run can alter them before
+# upload or the post-upload fingerprint comparison.
+STAGE_APPCAST="$PRIVATE_DMG_DIR/appcast.xml"
+NEW_ITEM_FILE="$PRIVATE_DMG_DIR/appcast-new-item.xml"
 DMG_SHA256="$(dmg_sha256 "$DMG")" || exit 1
 validate_dmg_payload || exit 1
 
@@ -689,7 +694,6 @@ echo "  signature verified against murmur key"
 
 ENCLOSURE_URL="https://github.com/${UPDATES_REPO}/releases/download/v${SHORT}/Murmur-${SHORT}.dmg"
 PUB_DATE="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
-NEW_ITEM_FILE="$ROOT/build/appcast-new-item.xml"
 RELEASES_JSON="$ROOT/Resources/WhatsNew/releases.json"
 
 if [[ ! -f "$RELEASES_JSON" ]]; then
