@@ -85,8 +85,8 @@ targets:
         CFBundleDisplayName: Murmur
         CFBundleIconFile: AppIcon
         CFBundleIdentifier: com.matt.voice-dictation
-        CFBundleVersion: "61"
-        CFBundleShortVersionString: "0.1.60"
+        CFBundleVersion: "62"
+        CFBundleShortVersionString: "0.1.61"
         CFBundleExecutable: "$(EXECUTABLE_NAME)"
         CFBundlePackageType: APPL
         CFBundleSignature: "????"
