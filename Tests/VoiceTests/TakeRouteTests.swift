@@ -89,30 +89,39 @@ final class TakeRouteTests: XCTestCase {
     }
 
     @MainActor
-    func testHistoryMenuReadsSavedCredentialsOnlyOnRetryAndRejectsChangedDestinations() throws {
-        let suite = "HistoryRetryChoice.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set("first.local:8790", forKey: SelfHostedConnection.addressKey)
+    func testNamedServerRetryUsesTheAddressWhenTheMacHasNoSavedName() throws {
         let selector = ASREngineSelector()
-        let reads = Counter()
-        var address = "first.local:8790"
-        selector.savedSelfHostedConfig = {
-            reads.increment()
-            return SelfHostedConfig.parse(address: address, token: "fixture")
-        }
-        let engineID = "server:fixture"
-        let choices = HistoryRetryChoice.options(engineID: engineID, selector: selector, defaults: defaults)
+        let server = try XCTUnwrap(SelfHostedConfig.parse(address: "studio.local:8790", token: "fixture"))
+        selector.selfHostedConfig = server
+        let engine = "local:cohere"
+        let choices = HistoryRetryChoice.options(engineID: engine, selector: selector)
+        XCTAssertEqual(choices.first?.resolve(engineID: engine, selector: selector)?.route, .thisMac)
+        let named = try XCTUnwrap(choices.dropFirst().first)
+        XCTAssertEqual(named.title(serverName: nil), "Retry with studio.local")
+        XCTAssertEqual(named.title(serverName: "  "), "Retry with studio.local")
+        XCTAssertEqual(named.title(serverName: "Studio"), "Retry with Studio")
+        XCTAssertEqual(named.resolve(engineID: engine, selector: selector)?.server, server)
+    }
+
+    @MainActor
+    func testOldServerRecordingDefaultsLocalAndOffersNamedCurrentMac() throws {
+        let server = try XCTUnwrap(SelfHostedConfig.parse(address: "second.local:8790", token: "fixture"))
+        let selector = ASREngineSelector()
+        selector.selfHostedConfig = server
+        let engine = "server:cohere"
+
+        XCTAssertEqual(selector.recordedTakeRoute(engineID: engine).route, .thisMac)
+        let choices = HistoryRetryChoice.options(engineID: engine, selector: selector)
+        let local = try XCTUnwrap(choices.first)
+        XCTAssertEqual(local.resolve(engineID: engine, selector: selector)?.route, .thisMac)
+        XCTAssertEqual(local.title(serverName: "Second Mac"), "Retry on this Mac")
         XCTAssertEqual(choices.count, 2)
-        let first = try XCTUnwrap(choices.first)
-        XCTAssertTrue(first.title(serverName: "Studio").contains("Studio"))
-        XCTAssertEqual(reads.count, 0)
-        XCTAssertEqual(first.resolve(engineID: engineID, selector: selector)?.server?.token, "fixture")
-        XCTAssertEqual(reads.count, 1)
-        address = "other.local:8790"
-        XCTAssertNil(first.resolve(engineID: engineID, selector: selector))
-        selector.cloudModel = .xaiGrokSTT
-        XCTAssertNil(choices.last?.resolve(engineID: engineID, selector: selector))
+        let named = try XCTUnwrap(choices.dropFirst().first)
+        XCTAssertEqual(named.title(serverName: "Second Mac"), "Retry with Second Mac")
+        XCTAssertEqual(named.resolve(engineID: engine, selector: selector)?.server, server)
+
+        selector.selfHostedConfig = try XCTUnwrap(SelfHostedConfig.parse(address: "third.local:8790", token: "fixture"))
+        XCTAssertNil(named.resolve(engineID: engine, selector: selector))
     }
 
     @MainActor
@@ -160,9 +169,8 @@ final class TakeRouteTests: XCTestCase {
 
     // MARK: History "as before"
 
-    private func recorded(_ id: String, server: SelfHostedConfig? = nil, preferred: CloudModel? = nil) -> TakeRoute {
-        TakeRoute.recorded(engineID: id, localModel: .parakeetTDT06BV3, savedServer: { server },
-                           fallbackToLocal: true, preferredCloudModel: preferred)
+    private func recorded(_ id: String, preferred: CloudModel? = nil) -> TakeRoute {
+        TakeRoute.recorded(engineID: id, localModel: .parakeetTDT06BV3, preferredCloudModel: preferred)
     }
 
     func testRecordedRouteFromHistoryEngineID() {
@@ -177,9 +185,7 @@ final class TakeRouteTests: XCTestCase {
         XCTAssertEqual(recorded("whisperKit:openai_whisper-large-v3_turbo"), .thisMac(.parakeetTDT06BV3))
         XCTAssertEqual(recorded("whisperKit:streaming"), .thisMac(.parakeetTDT06BV3))
         XCTAssertEqual(recorded("file"), .thisMac(.parakeetTDT06BV3))
-        // Server takes go back to the saved server, or this Mac without one.
-        let server = SelfHostedConfig.parse(address: "mini.local:8790", token: "t")!
-        XCTAssertEqual(recorded("server:cohere", server: server).server, server)
+        // The model-only server tag cannot identify the original Mac.
         XCTAssertEqual(recorded("server:cohere"), .thisMac(.parakeetTDT06BV3))
     }
 

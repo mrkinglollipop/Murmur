@@ -32,7 +32,6 @@ struct HistoryView: View {
     @State private var copiedID: UUID?
     @State private var editingID: UUID?
     @State private var draftText: String = ""
-    @State private var retries = HistoryRetryState()
     @State private var exportFailure = SaveFailureNotice()
     @State private var pendingDelete: HistoryEntry?
     @State private var showDeleteConfirmation = false
@@ -306,7 +305,7 @@ struct HistoryView: View {
                     .textSelection(.enabled)
             }
 
-            if retries.failed(entry.id) {
+            if store.retries.failed(entry.id) {
                 Label(hasText ? "Retry failed. Your text is unchanged." : "Retry failed. Check the transcription engine.",
                       systemImage: "exclamationmark.triangle")
                     .font(Theme.body(12))
@@ -350,7 +349,7 @@ struct HistoryView: View {
                 Spacer()
 
                 Group {
-                    if hasAudio, editingID != entry.id, !retries.contains(entry.id) {
+                    if hasAudio, editingID != entry.id, !store.retries.contains(entry.id) {
                         if let choices, choices.count > 1 {
                             Menu {
                                 retryMenuItems(entry, choices)
@@ -376,7 +375,7 @@ struct HistoryView: View {
                             .buttonStyle(.glass)
                             .help("Transcribe the recording again and save the result in History")
                         }
-                    } else if retries.contains(entry.id) {
+                    } else if store.retries.contains(entry.id) {
                         ProgressView()
                             .controlSize(.small)
                             .scaleEffect(0.7)
@@ -406,7 +405,6 @@ struct HistoryView: View {
                 } else {
                     if hasText {
                         actionButton("Edit", "pencil") { beginEdit(entry) }
-                            .disabled(retries.contains(entry.id))
                         let copied = copiedID == entry.id
                         actionButton(
                             copied ? "Copied" : "Copy",
@@ -415,7 +413,7 @@ struct HistoryView: View {
                         ) { copyEntry(entry) }
                     }
                     actionButton("Delete", "trash", color: Theme.recordRed) { requestDelete(entry) }
-                        .disabled(retries.contains(entry.id))
+                        .disabled(store.retries.contains(entry.id))
                 }
             }
         }
@@ -426,7 +424,6 @@ struct HistoryView: View {
             if editingID != entry.id {
                 if hasText {
                     Button("Edit") { beginEdit(entry) }
-                        .disabled(retries.contains(entry.id))
                     Button("Copy") { copyEntry(entry) }
                     if let target = style.lastExternalApp {
                         Button("Insert in \(target.name)…") {
@@ -438,17 +435,17 @@ struct HistoryView: View {
                 if hasAudio {
                     if let choices, choices.count > 1 {
                         retryMenuItems(entry, choices)
-                            .disabled(retries.contains(entry.id))
+                            .disabled(store.retries.contains(entry.id))
                     } else {
                         Button("Retry") { retryEntry(entry, choice: choices?.first) }
-                            .disabled(retries.contains(entry.id))
+                            .disabled(store.retries.contains(entry.id))
                     }
                 }
                 Divider()
                 Button("Delete", role: .destructive) {
                     requestDelete(entry)
                 }
-                .disabled(retries.contains(entry.id))
+                .disabled(store.retries.contains(entry.id))
             }
         }
         .padding(.horizontal, 16)
@@ -618,12 +615,12 @@ struct HistoryView: View {
     /// take recorded on this Mac is always an explicit choice).
     private func retryChoices(_ entry: HistoryEntry) -> [HistoryRetryChoice]? {
         guard let selector = asrEngineSelector() else { return nil }
-        return HistoryRetryChoice.options(engineID: entry.engine, selector: selector, defaults: settings.defaults)
+        return HistoryRetryChoice.options(engineID: entry.engine, selector: selector)
     }
 
     @ViewBuilder
     private func retryMenuItems(_ entry: HistoryEntry, _ choices: [HistoryRetryChoice]) -> some View {
-        let serverName = VoiceDefaults.shared.string(forKey: MacShare.pairedServerNameKey)
+        let serverName = settings.defaults.string(forKey: MacShare.pairedServerNameKey)
         ForEach(Array(choices.enumerated()), id: \.offset) { _, choice in
             Button(choice.title(serverName: serverName)) {
                 retryEntry(entry, choice: choice)
@@ -632,17 +629,12 @@ struct HistoryView: View {
     }
 
     private func retryEntry(_ entry: HistoryEntry, choice: HistoryRetryChoice?) {
-        guard retries.begin(entry.id) else { return }
         guard let selector = asrEngineSelector(),
               let route = choice?.resolve(engineID: entry.engine, selector: selector) else {
-            retries.finish(entry.id, succeeded: false)
+            store.noteRetryUnavailable(id: entry.id)
             return
         }
-        store.retryTranscription(id: entry.id, asrSelector: selector, route: route) { succeeded in
-            DispatchQueue.main.async {
-                retries.finish(entry.id, succeeded: succeeded)
-            }
-        }
+        store.retryTranscription(id: entry.id, asrSelector: selector, route: route)
     }
 
     private func beginEdit(_ entry: HistoryEntry) {
@@ -666,40 +658,20 @@ struct HistoryView: View {
     }
 }
 
-struct HistoryRetryState {
-    private var ids: Set<UUID> = []
-    private var failures: Set<UUID> = []
-
-    func contains(_ id: UUID) -> Bool { ids.contains(id) }
-    func failed(_ id: UUID) -> Bool { failures.contains(id) }
-
-    mutating func begin(_ id: UUID) -> Bool {
-        failures.remove(id)
-        return ids.insert(id).inserted
-    }
-
-    mutating func finish(_ id: UUID, succeeded: Bool = true) {
-        guard ids.remove(id) != nil else { return }
-        if !succeeded { failures.insert(id) }
-    }
-}
-
-/// Menu rendering only needs the saved address. Resolve credentials on click
-/// and refuse the retry if the destination changed while the menu was open.
+/// A retry option previews only the destination. Settings can change while
+/// the menu is open; do not send the recording if it would now go elsewhere.
 struct HistoryRetryChoice {
     private let preview: TakeRoute
+    private let useRecordedRoute: Bool
     private let asBefore: Bool
 
-    static func options(engineID: String, selector: ASREngineSelector, defaults: UserDefaults) -> [Self] {
-        let before = TakeRoute.recorded(engineID: engineID, localModel: selector.selectedModel,
-            savedServer: {
-                guard let address = defaults.string(forKey: SelfHostedConnection.addressKey) else { return nil }
-                return SelfHostedConfig.parse(address: address, token: "", pairedWithApp: true)
-            }, fallbackToLocal: selector.selfHostedFallbackToLocal, preferredCloudModel: selector.cloudModel)
+    static func options(engineID: String, selector: ASREngineSelector) -> [Self] {
+        let before = selector.recordedTakeRoute(engineID: engineID)
         var now = selector.currentTakeRoute()
         now.server?.token = ""
-        let first = Self(preview: before, asBefore: true)
-        return before.sameDestination(as: now) ? [first] : [first, Self(preview: now, asBefore: false)]
+        let first = Self(preview: before, useRecordedRoute: true, asBefore: !engineID.hasPrefix("server:"))
+        guard !before.sameDestination(as: now) else { return [first] }
+        return [first, Self(preview: now, useRecordedRoute: false, asBefore: false)]
     }
 
     func title(serverName: String?) -> String {
@@ -707,7 +679,7 @@ struct HistoryRetryChoice {
     }
 
     func resolve(engineID: String, selector: ASREngineSelector) -> TakeRoute? {
-        let route = asBefore ? selector.recordedTakeRoute(engineID: engineID) : selector.currentTakeRoute()
+        let route = useRecordedRoute ? selector.recordedTakeRoute(engineID: engineID) : selector.currentTakeRoute()
         return preview.sameDestination(as: route) ? route : nil
     }
 }

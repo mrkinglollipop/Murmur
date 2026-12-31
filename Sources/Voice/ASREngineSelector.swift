@@ -307,10 +307,6 @@ final class ASREngineSelector {
         lastRetainedRecordingURL = url
     }
 
-    /// The saved server whatever the route (`SelfHostedConnection.saved`),
-    /// for History's "as before" retry. Wired by `SettingsStore`.
-    var savedSelfHostedConfig: (() -> SelfHostedConfig?)?
-
     /// Where a take starting now goes. `SettingsStore` keeps `cloudModel`
     /// and `selfHostedConfig` mutually exclusive (`EngineRouteStore`).
     func currentTakeRoute() -> TakeRoute {
@@ -325,12 +321,9 @@ final class ASREngineSelector {
         return .thisMac(selectedModel)
     }
 
-    /// Where a History entry's audio went, for "Retry (as before)".
+    /// The safe default destination for a History retry.
     func recordedTakeRoute(engineID: String) -> TakeRoute {
-        TakeRoute.recorded(engineID: engineID, localModel: selectedModel,
-                           savedServer: { [weak self] in self?.savedSelfHostedConfig?() },
-                           fallbackToLocal: selfHostedFallbackToLocal,
-                           preferredCloudModel: cloudModel)
+        TakeRoute.recorded(engineID: engineID, localModel: selectedModel, preferredCloudModel: cloudModel)
     }
 
     /// Returns an engine for the current selection, reusing the instance for

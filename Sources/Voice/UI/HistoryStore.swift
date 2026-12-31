@@ -91,6 +91,11 @@ final class HistoryStore: ObservableObject {
 
     @Published private(set) var saveFailure = SaveFailureNotice()
 
+    /// Kept here rather than in HistoryView, which RootView replaces on tab changes.
+    @Published private(set) var retries = HistoryRetryState()
+    private var editedDuringRetry: Set<UUID> = []
+    private var evictedAudioAwaitingSave: Set<String> = []
+
     @Published private(set) var entries: [HistoryEntry] = [] {
         didSet {
             let paths = entries.compactMap { entry -> String? in
@@ -252,6 +257,18 @@ final class HistoryStore: ObservableObject {
             try persist(entries)
         } catch {
             reportSaveFailure()
+            return
+        }
+
+        // A failed write leaves the previous History index live on disk.
+        // Remove audio only after committing an index that no longer needs it.
+        guard !evictedAudioAwaitingSave.isEmpty else { return }
+        let linkedPaths = Set(entries.compactMap(\.audioPath)
+            .filter { !$0.isEmpty }.map(RecordingRetention.normalizedPath))
+        let unlinkedPaths = evictedAudioAwaitingSave.subtracting(linkedPaths)
+        evictedAudioAwaitingSave.removeAll()
+        for path in unlinkedPaths where RecordingRetention.isRetainedPath(path) {
+            try? RecordingRetention.removeRecording(at: path)
         }
     }
 
@@ -349,11 +366,7 @@ final class HistoryStore: ObservableObject {
                     droppedPaths.formUnion(overflowPaths)
                     self.entries.removeLast(overflow)
                 }
-                let remainingPaths = Set(self.entries.compactMap(\.audioPath)
-                    .filter { !$0.isEmpty }.map(RecordingRetention.normalizedPath))
-                for path in droppedPaths.subtracting(remainingPaths) where RecordingRetention.isRetainedPath(path) {
-                    try? RecordingRetention.removeRecording(at: path)
-                }
+                self.evictedAudioAwaitingSave.formUnion(droppedPaths)
             }
             self.save()
         }
@@ -369,13 +382,18 @@ final class HistoryStore: ObservableObject {
     /// A failed retry preserves any previous usable transcript.
     /// Passes `replaceEntryID` through the transcription pipeline so concurrent
     /// live dictation cannot steal the slot via a global pending flag.
-    /// `route` nil retries where the take went before (`TakeRoute.recorded`),
-    /// so a retry never sends audio somewhere new unless the person picked it.
+    /// `route` nil uses the recorded provider or this Mac when History cannot
+    /// verify the original destination. New destinations require a named choice.
     func retryTranscription(id: UUID, asrSelector: ASREngineSelector, route: TakeRoute? = nil,
                             completion: ((Bool) -> Void)? = nil) {
         func start() {
             guard let entry = self.entries.first(where: { $0.id == id }),
-                  let path = entry.audioPath, !path.isEmpty else {
+                  self.retries.begin(id) else {
+                completion?(false)
+                return
+            }
+            guard let path = entry.audioPath, !path.isEmpty else {
+                self.retries.finish(id, succeeded: false)
                 completion?(false)
                 return
             }
@@ -383,13 +401,23 @@ final class HistoryStore: ObservableObject {
             let url = URL(fileURLWithPath: path)
             guard RecordingRetention.beginUsing(url) else {
                 self.clearMissingAudioPathsSync()
+                self.retries.finish(id, succeeded: false)
                 completion?(false)
                 return
             }
             let take = route ?? asrSelector.recordedTakeRoute(engineID: entry.engine)
-            asrSelector.transcribeAndLog(audioURL: url, replaceHistoryEntryID: id, route: take) { result in
+            asrSelector.transcribeAndLog(audioURL: url, replaceHistoryEntryID: id, route: take) { [weak self] result in
                 RecordingRetention.endUsing(url)
-                completion?(result == .savedToHistory)
+                guard let self else {
+                    completion?(false)
+                    return
+                }
+                let edited = self.editedDuringRetry.remove(id) != nil
+                let rowExists = self.entries.contains { $0.id == id }
+                let applied = result == .savedToHistory && !edited && rowExists
+                // An intentionally ignored result is not an engine failure.
+                self.retries.finish(id, succeeded: applied || edited || !rowExists)
+                completion?(applied)
             }
         }
 
@@ -400,6 +428,13 @@ final class HistoryStore: ObservableObject {
         }
     }
 
+    /// The destination changed after the menu opened. Say the retry did not
+    /// run rather than silently choosing a different route.
+    func noteRetryUnavailable(id: UUID) {
+        guard entries.contains(where: { $0.id == id }), retries.begin(id) else { return }
+        retries.finish(id, succeeded: false)
+    }
+
     private func applyRetryResult(
         id: UUID,
         text: String,
@@ -408,7 +443,8 @@ final class HistoryStore: ObservableObject {
         audioPath: String?,
         failed: Bool
     ) {
-        guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+        guard !editedDuringRetry.contains(id),
+              let idx = entries.firstIndex(where: { $0.id == id }) else { return }
         if failed || text.isEmpty {
             if entries[idx].failed { entries[idx].engine = engine }
             if let audioPath { entries[idx].audioPath = audioPath }
@@ -479,6 +515,7 @@ final class HistoryStore: ObservableObject {
 
         func mutate() {
             guard let idx = self.entries.firstIndex(where: { $0.id == id }) else { return }
+            if self.retries.contains(id) { self.editedDuringRetry.insert(id) }
             self.entries[idx].text = trimmed
             self.scheduleSave()
         }
@@ -578,5 +615,24 @@ final class HistoryStore: ObservableObject {
             lines.append("")
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+struct HistoryRetryState {
+    private var ids: Set<UUID> = []
+    private var failures: Set<UUID> = []
+
+    func contains(_ id: UUID) -> Bool { ids.contains(id) }
+    func failed(_ id: UUID) -> Bool { failures.contains(id) }
+
+    mutating func begin(_ id: UUID) -> Bool {
+        guard ids.insert(id).inserted else { return false }
+        failures.remove(id)
+        return true
+    }
+
+    mutating func finish(_ id: UUID, succeeded: Bool = true) {
+        guard ids.remove(id) != nil else { return }
+        if !succeeded { failures.insert(id) }
     }
 }
