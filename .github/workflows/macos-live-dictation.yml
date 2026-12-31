@@ -1,0 +1,56 @@
+name: macOS Live Dictation
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/macos-live-dictation.yml'
+      - 'scripts/live-dictation/**'
+      - 'Sources/Voice/**'
+      - 'project.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: xcode-27 # Standard Apple Silicon runner, not a paid larger runner.
+    timeout-minutes: 15
+    steps:
+      - name: Check hosted GUI session and privacy controls
+        run: |
+          sw_vers
+          test "$(uname -m)" = arm64
+          sudo -n true
+          csrutil status
+          stat -f 'Console user: %Su' /dev/console
+          launchctl print "gui/$(id -u)" > /dev/null
+          command -v tccutil
+          profiles status -type enrollment
+          system_profiler SPAudioDataType SPDisplaysDataType
+      - name: Install the BlackHole 2ch virtual microphone
+        run: |
+          brew install --cask blackhole-2ch
+          sudo launchctl kickstart -k system/com.apple.audio.coreaudiod
+          system_profiler SPAudioDataType
+          test -d /Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver
+      - name: Check the app-facing permission APIs
+        run: |
+          cat > "$RUNNER_TEMP/live-permissions.swift" <<'SWIFT'
+          import AppKit
+          import AVFoundation
+          import CoreGraphics
+          import Metal
+          import Speech
+          print("microphone auth status: \(AVCaptureDevice.authorizationStatus(for: .audio).rawValue) (authorized=3)")
+          print("AX trusted: \(AXIsProcessTrusted())")
+          print("HID event posting allowed: \(CGPreflightPostEventAccess())")
+          print("Input Monitoring allowed: \(CGPreflightListenEventAccess())")
+          print("Metal device: \(MTLCreateSystemDefaultDevice()?.name ?? "none")")
+          let speech = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+          print("Apple Speech available: \(speech?.isAvailable ?? false)")
+          print("Apple Speech supports on-device recognition: \(speech?.supportsOnDeviceRecognition ?? false)")
+          SWIFT
+          swift "$RUNNER_TEMP/live-permissions.swift"
+          echo "::error::Capability probe only; no dictation verified."
+          exit 1
