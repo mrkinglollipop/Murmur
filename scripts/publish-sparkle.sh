@@ -48,7 +48,7 @@ source "$ROOT/scripts/release-lib.sh"
 
 initialize_publish() {
 cd "$ROOT"
-trap cleanup_dmg_mount EXIT
+trap cleanup_publish_temp EXIT
 if [[ "${NOTARIZE:-0}" != "1" && "${ALLOW_UNNOTARIZED:-0}" != "1" ]]; then
   echo "error: NOTARIZE=1 is required (or ALLOW_UNNOTARIZED=1 for a local-only artifact)." >&2
   echo "  Notarization needs a configured notarytool profile (default NOTARY_PROFILE=AC_PASSWORD)." >&2
@@ -69,6 +69,8 @@ STAGE_APPCAST="$ROOT/build/appcast.xml"
 PREV_APPCAST="$ROOT/build/appcast.prev.xml"
 SPARKLE_ACCOUNT="${SPARKLE_ACCOUNT:-murmur}"
 SPARKLE_PRIVATE_KEY="${SPARKLE_PRIVATE_KEY:-}"
+PRIVATE_DMG_DIR=""
+PRIVATE_DMG=""
 
 }
 
@@ -277,6 +279,40 @@ cleanup_dmg_mount() {
     rmdir "$DMG_MOUNT" 2>/dev/null || true
     DMG_MOUNT=""
   fi
+}
+
+cleanup_private_dmg_dir() {
+  if [[ -n "${PRIVATE_DMG_DIR:-}" ]]; then
+    rm -rf "$PRIVATE_DMG_DIR" 2>/dev/null || true
+    PRIVATE_DMG_DIR=""
+    PRIVATE_DMG=""
+  fi
+}
+
+cleanup_publish_temp() {
+  cleanup_dmg_mount
+  cleanup_private_dmg_dir
+}
+
+# Copy the freshly built DMG into a private per-run directory (0700) and point
+# DMG at that copy. A concurrent rebuild/overwrite of build/Murmur-<short>.dmg
+# must not change the bytes we validate, sign, upload, or publish as stable.
+stage_private_dmg_copy() {
+  local src="$1"
+  cleanup_private_dmg_dir
+  mkdir -p "$ROOT/build" || return 1
+  PRIVATE_DMG_DIR="$(mktemp -d "$ROOT/build/publish-dmg.XXXXXX")" || return 1
+  chmod 700 "$PRIVATE_DMG_DIR" || return 1
+  PRIVATE_DMG="$PRIVATE_DMG_DIR/$(basename "$src")"
+  if ! cp "$src" "$PRIVATE_DMG"; then
+    echo "error: could not copy DMG into private per-run directory: $src" >&2
+    return 1
+  fi
+  if ! cmp -s "$src" "$PRIVATE_DMG"; then
+    echo "error: private per-run DMG copy differs from the built artifact: $src" >&2
+    return 1
+  fi
+  DMG="$PRIVATE_DMG"
 }
 mount_dmg_app() {
   local dmg="$1"
@@ -601,7 +637,11 @@ xcodegen generate
 # --- 2) Notarized DMG ---
 prepare_public_dmg || exit 1
 
-# Bind the mounted app, notarization check, and Sparkle signature to one file.
+# Bind the mounted app, notarization check, signing, upload, and stable alias
+# to one private per-run copy, so a later overwrite of the build path cannot
+# swap the artifact after validation.
+stage_private_dmg_copy "$DMG" || exit 1
+echo "==> Private per-run DMG copy: $DMG"
 DMG_SHA256="$(dmg_sha256 "$DMG")" || exit 1
 validate_dmg_payload || exit 1
 
@@ -861,7 +901,7 @@ upload_versioned_dmg || exit 1
 # points at them. The local sign_update --verify covered the local file; this
 # covers the uploaded asset (truncated/failed/stale upload, wrong file).
 echo "==> Downloading $ENCLOSURE_URL to verify the published DMG"
-VERIFY_DMG="$ROOT/build/verify-download-${SHORT}.dmg"
+VERIFY_DMG="$PRIVATE_DMG_DIR/verify-download-${SHORT}.dmg"
 rm -f "$VERIFY_DMG"
 if ! curl_fresh "enclosure DMG" "$ENCLOSURE_URL" "$VERIFY_DMG"; then
   echo "error: published DMG not downloadable; appcast NOT updated (feed unchanged)." >&2
@@ -949,7 +989,9 @@ fi
 
 # Stable installer alias for marketing download links (kinglollipop.com/murmur/download).
 # Same bytes as the versioned DMG; overwritten every publish so the site never hardcodes a version.
-STABLE_DMG="$ROOT/build/Murmur.dmg"
+# Stage the alias (basename Murmur.dmg, which gh uses as the asset name) inside the
+# private per-run dir so check and upload cannot see different bytes.
+STABLE_DMG="$PRIVATE_DMG_DIR/Murmur.dmg"
 STABLE_DMG_URL="https://github.com/${UPDATES_REPO}/releases/download/appcast/Murmur.dmg"
 cp "$DMG" "$STABLE_DMG"
 assert_dmg_fingerprint "$STABLE_DMG" || exit 1
@@ -960,7 +1002,27 @@ gh release upload appcast "$STABLE_DMG" --repo "$UPDATES_REPO" --clobber
 echo "==> curl -sfL live URLs (up to 3 attempts each)"
 curl_assert_url "feed" "$FEED_URL"
 curl_assert_url "dmg" "$ENCLOSURE_URL"
-curl_assert_url "stable-dmg" "$STABLE_DMG_URL"
+
+# Download the stable website alias and compare its bytes to the published DMG
+# (covers HTTP reachability, CDN staleness, and a stale alias in one GET).
+VERIFY_STABLE="$PRIVATE_DMG_DIR/verify-stable-${SHORT}.dmg"
+stable_match=0
+for stable_attempt in 1 2 3 4; do
+  rm -f "$VERIFY_STABLE"
+  if curl_fresh "stable-dmg alias" "$STABLE_DMG_URL" "$VERIFY_STABLE" \
+      && assert_dmg_fingerprint "$VERIFY_STABLE"; then
+    stable_match=1
+    break
+  fi
+  echo "  stable alias bytes differ from published DMG (attempt ${stable_attempt}/4); retrying…" >&2
+  sleep 2
+done
+if [[ "$stable_match" != "1" ]]; then
+  echo "error: downloaded stable Murmur.dmg alias does not match the published DMG (${DMG_SHA256})." >&2
+  exit 1
+fi
+rm -f "$VERIFY_STABLE"
+echo "  stable Murmur.dmg alias matches published DMG (${DMG_SHA256})"
 
 # HTTP 200 does not prove the feed says what we staged (CDN staleness, a lost
 # race, a wrong file). Compare the live feed's newest item — version +

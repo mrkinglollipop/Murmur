@@ -108,6 +108,35 @@ run_fix ts_zulu 0 "$complete" \
 run_fix invalid_timestamp 2 "$complete" \
   '/Applications/Murmur.app/Contents/MacOS/Murmur' 'not-a-timestamp'
 
+# Generation-tagged holds: the newest hold attempt decides the result.
+run_fix gen_pass 0 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording; hold=1\nDictation hold finished with audio frames; hold=1'
+run_fix gen_pass_then_newer_blocked 1 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording; hold=1\nDictation hold finished with audio frames; hold=1\nHOTKEY HOLD BEGIN 2\nHOTKEY HOLD BLOCKED 2 — Secure Input before capture'
+run_fix gen_pass_then_newer_begun 2 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording; hold=1\nDictation hold finished with audio frames; hold=1\nHOTKEY HOLD BEGIN 2'
+run_fix gen_pass_then_newer_no_frames 1 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording; hold=1\nDictation hold finished with audio frames; hold=1\nHOTKEY HOLD BEGIN 2\nAVAudioEngine started — recording; hold=2\nDictation hold ended without confirmed audio frames; hold=2'
+run_fix gen_fail_then_newer_pass 0 $'HOTKEY HOLD BEGIN 1\nmic start failed; hold=1 — input format 0 ch\nHOTKEY HOLD BEGIN 2\nAVAudioEngine started — recording; hold=2\nDictation hold finished with audio frames; hold=2'
+run_fix gen_blocked_before_startup 1 "HOTKEY HOLD BLOCKED 1 — Secure Input before capture"
+run_fix gen_blocked_mid_hold 1 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording; hold=1\nHOTKEY HOLD BLOCKED 1 — Secure Input during capture'
+run_fix gen_permission_denied 1 $'HOTKEY HOLD BEGIN 1\nMicrophone permission denied; hold=1'
+run_fix gen_stale_frames_old_hold 2 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording; hold=1\nDictation hold finished with audio frames; hold=1\nHOTKEY HOLD BEGIN 2\nDictation hold finished with audio frames; hold=1'
+run_fix gen_frames_without_start 2 $'HOTKEY HOLD BEGIN 1\nDictation hold finished with audio frames; hold=1'
+run_fix gen_old_failure_does_not_poison_new 0 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording; hold=1\nmic start failed; hold=1\nHOTKEY HOLD BEGIN 2\nAVAudioEngine started — recording; hold=2\nDictation hold finished with audio frames; hold=2'
+run_fix gen_untagged_failure_after_begin 1 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording; hold=1\nAVAudioEngine start timed out after 2.0s'
+run_fix gen_new_after_legacy_pass 2 "$complete"$'\nHOTKEY HOLD BEGIN 2'
+run_fix gen_new_after_legacy_hold_started 2 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording; hold=1'
+run_fix gen_pass_then_failure_tagged 1 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording; hold=1\nDictation hold finished with audio frames; hold=1\nAVAudioEngine start failed; hold=1: boom'
+# A failed start retried within the same hold resets failure/frame state; the
+# retry still needs its own successful start followed by frames.
+run_fix gen_same_hold_retry_passes 0 $'HOTKEY HOLD BEGIN 1\nmic start failed; hold=1 — input format 0 ch\nAVAudioEngine started — recording; hold=1\nDictation hold finished with audio frames; hold=1'
+run_fix gen_same_hold_retry_after_start_passes 0 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording; hold=1\nAVAudioEngine start failed; hold=1: boom\nAVAudioEngine started — recording; hold=1\nDictation hold finished with audio frames; hold=1'
+run_fix gen_same_hold_retry_without_frames 2 $'HOTKEY HOLD BEGIN 1\nmic start failed; hold=1\nAVAudioEngine started — recording; hold=1'
+run_fix gen_same_hold_frames_then_fail_then_retry 2 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording; hold=1\nDictation hold finished with audio frames; hold=1\nmic start failed; hold=1\nAVAudioEngine started — recording; hold=1'
+# Newest generation wins monotonically even if a stale older hold event appears.
+run_fix gen_stale_older_failure_after_pass 0 $'HOTKEY HOLD BEGIN 2\nAVAudioEngine started — recording; hold=2\nDictation hold finished with audio frames; hold=2\nmic start failed; hold=1'
+run_fix gen_older_begin_after_newer 0 $'HOTKEY HOLD BEGIN 2\nAVAudioEngine started — recording; hold=2\nDictation hold finished with audio frames; hold=2\nHOTKEY HOLD BEGIN 1'
+# In generation mode untagged start/frames are not credited to the new hold.
+run_fix gen_untagged_success_ignored 2 $'HOTKEY HOLD BEGIN 1\nAVAudioEngine started — recording\nDictation hold finished with audio frames'
+run_fix gen_mixed_legacy_fail_then_tagged_pass 0 $'mic start failed\nHOTKEY HOLD BEGIN 2\nAVAudioEngine started — recording; hold=2\nDictation hold finished with audio frames; hold=2'
+
 echo ""
 if [[ "$FAIL" -ne 0 ]]; then
   echo "ORACLE FAILED"
