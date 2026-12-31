@@ -120,14 +120,14 @@ Other top-level pieces:
 
 ## How we work
 
-- **No CI by design** and **no GitHub-hosted runners** (no minutes). Local
-  macOS verification is the gate.
-- **Builds and tests run on a Mac, not Linux.** Use the CI/test Mac (Mac mini
-  1), not the maintainer's working Mac. Commands are in `CLAUDE.md`
-  (xcodegen, `xcodebuild build`, `xcodebuild test`). Run test checkouts outside
-  `~/Desktop`: the Cohere worker test stalls on the macOS Desktop-access
-  prompt there. Linux agents can only run the offline script oracles
-  (`AGENTS.md`).
+- [macOS Verify](.github/workflows/macos-verify.yml) runs unsigned builds,
+  VoiceTests, and offline checks on free standard Apple Silicon runners for
+  pull requests and pushes to `main`, excluding docs-only changes.
+- **Builds and tests run on a Mac, not Linux.** Use GitHub Actions for regular
+  verification and the Studio for guarded local runs and signed, live
+  release checks. Commands are in `CLAUDE.md`. Run local test checkouts outside
+  `~/Desktop`: the Cohere worker test stalls on the macOS Desktop-access prompt
+  there. Linux agents can run the offline script oracles (`AGENTS.md`).
 - On the Studio, keep the hosted test checkout, build products, results and
   test temp files together in a private folder on the internal disk. An app
   copied to the internal disk can still trigger the removable-volume prompt
@@ -180,11 +180,7 @@ Needs the maintainer's explicit OK, and a clean review of the build first.
 - Secrets (Sparkle key, API tokens, server pairing tokens) are **not** in this
   repo and must never be added to it or to this file. They live on the
   maintainer's machines.
-- Mac mini 1 is the CI/test Mac. Mac mini 2 runs the maintainer's own
-  Murmur server (Share this Mac, large Cohere model, port 8790) and also
-  hosts another app's relay: its memory is tight, and the shared Hugging Face
-  model cache there must never be deleted.
-- Local Network and Accessibility prompts on those Macs need a human click.
+- Mac mini 1 was retired. Do not use Mac mini 2 for Murmur builds or tests.
 
 ## Where to look next
 
