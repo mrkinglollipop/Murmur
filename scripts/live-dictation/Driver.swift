@@ -76,7 +76,7 @@ enum HIDPoster {
     }
 
     static func makeSource() throws -> CGEventSource {
-        guard let source = CGEventSource(stateID: .hidSystemState) else {
+        guard let source = CGEventSource(stateID: .privateState) else {
             throw DriverError("Could not create a HID CGEventSource.")
         }
         source.localEventsSuppressionInterval = 0
@@ -546,9 +546,9 @@ enum Driver {
                     supporting: [transcriber]
                 )
             } catch {
-                throw DriverError(
-                    "AssetInventory.assetInstallationRequest failed: \(error.localizedDescription)"
-                )
+                let failure = error as NSError
+                stdoutLine("Apple Speech unavailable: asset request failed (\(failure.domain) \(failure.code)): \(failure.localizedDescription)")
+                return 3
             }
 
             if let request {
@@ -556,9 +556,9 @@ enum Driver {
                 do {
                     try await request.downloadAndInstall()
                 } catch {
-                    throw DriverError(
-                        "Apple Speech asset downloadAndInstall failed: \(error.localizedDescription)"
-                    )
+                    let failure = error as NSError
+                    stdoutLine("Apple Speech unavailable: installation failed (\(failure.domain) \(failure.code)): \(failure.localizedDescription)")
+                    return 3
                 }
             } else {
                 stdoutLine(
@@ -706,6 +706,10 @@ do {
         exit(0)
     case "speech":
         try requireNoArguments(commandArguments, command: command)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 210) {
+            stdoutLine("Apple Speech unavailable: asset setup exceeded 210 seconds.")
+            exit(3)
+        }
         Task {
             do {
                 let code = try await Driver.speech()
