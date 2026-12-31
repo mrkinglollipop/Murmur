@@ -377,6 +377,54 @@ final class StorePersistenceTests: XCTestCase {
     }
 
     @MainActor
+    func testDeletingSurvivingLegacyRowCanKeepItsSharedRecordingAfterFailedEviction() throws {
+        for sharedBeforeEviction in [true, false] {
+            let indexDirectory = try saveFailureDirectory()
+            let recordings = try saveFailureDirectory()
+            let previousDirectory = RecordingRetention.recordingsDirectoryOverride
+            RecordingRetention.recordingsDirectoryOverride = recordings
+            defer { RecordingRetention.recordingsDirectoryOverride = previousDirectory }
+
+            let file = indexDirectory.appendingPathComponent("history.json")
+            let audio = recordings.appendingPathComponent("shared.caf")
+            try Data([1, 2, 3]).write(to: audio)
+            let oldest = HistoryEntry(text: "Old legacy row.", engine: "fixture", injected: true, audioPath: audio.path)
+            let survivor = HistoryEntry(text: "Keep my audio.", engine: "fixture", injected: true, audioPath: audio.path)
+            let filler = (0..<(sharedBeforeEviction ? 998 : 999)).map { _ in
+                HistoryEntry(text: "Unrelated take.", engine: "fixture", injected: true)
+            }
+            let original = (sharedBeforeEviction ? [survivor] : []) + filler + [oldest]
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let savedIndex = try encoder.encode(original)
+            try savedIndex.write(to: file)
+
+            let store = HistoryStore(fileURL: file)
+            try makeReadOnly(indexDirectory)
+            store.append(text: "Take 1,001.", engine: "fixture", injected: true)
+            XCTAssertFalse(store.entries.contains { $0.id == oldest.id })
+            XCTAssertEqual(try Data(contentsOf: file), savedIndex)
+            let path = RecordingRetention.normalizedPath(audio.path)
+            XCTAssertEqual(store.protectedAudioPathsSnapshot().contains(path), !sharedBeforeEviction)
+
+            let survivorID: UUID
+            if sharedBeforeEviction {
+                survivorID = survivor.id
+            } else {
+                // The path was unshared when queued, but a later row links it
+                // before the failed index write can be retried.
+                store.append(text: survivor.text, engine: survivor.engine, injected: true, audioPath: audio.path)
+                survivorID = try XCTUnwrap(store.entries.first?.id)
+            }
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: indexDirectory.path)
+            store.delete(id: survivorID, deleteAudio: false)
+            store.flush()
+            XCTAssertFalse(HistoryStore(fileURL: file).entries.contains { $0.id == survivorID })
+            XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+        }
+    }
+
+    @MainActor
     func testHistoryRetryFailuresReachHistoryWithoutTakingOverRecordingHUD() async {
         let pipeline = TranscriptionPipeline()
         let id = UUID()

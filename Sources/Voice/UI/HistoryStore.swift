@@ -373,11 +373,14 @@ final class HistoryStore: ObservableObject {
                     droppedPaths.formUnion(overflowPaths)
                     remaining.removeLast(overflow)
                 }
-                // Pin these files before publishing entries, which rebuilds
-                // the live protection list. A failed save leaves the pin in
-                // place so concurrent retention pruning can't delete them.
-                self.protectedPathsLock.withLock {
-                    self.evictedAudioAwaitingSave.formUnion(droppedPaths)
+                if !droppedPaths.isEmpty {
+                    // Legacy rows can share a recording. Queue only files with
+                    // no surviving link, and pin them before publishing entries.
+                    let linkedPaths = Set(remaining.compactMap(\.audioPath)
+                        .filter { !$0.isEmpty }.map(RecordingRetention.normalizedPath))
+                    self.protectedPathsLock.withLock {
+                        self.evictedAudioAwaitingSave.formUnion(droppedPaths.subtracting(linkedPaths))
+                    }
                 }
                 self.entries = remaining
             }
@@ -568,6 +571,12 @@ final class HistoryStore: ObservableObject {
             } catch {
                 self.reportSaveFailure()
                 return
+            }
+            if !deleteAudio, let path = entry.audioPath, !path.isEmpty {
+                let normalized = RecordingRetention.normalizedPath(path)
+                _ = self.protectedPathsLock.withLock {
+                    self.evictedAudioAwaitingSave.remove(normalized)
+                }
             }
             if deleteAudio, let path = entry.audioPath, self.canDeleteLinkedAudio(for: entry) {
                 do {
