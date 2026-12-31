@@ -94,7 +94,6 @@ final class HistoryStore: ObservableObject {
     /// Kept here rather than in HistoryView, which RootView replaces on tab changes.
     @Published private(set) var retries = HistoryRetryState()
     private var editedDuringRetry: Set<UUID> = []
-    private var evictedAudioAwaitingSave: Set<String> = []
 
     @Published private(set) var entries: [HistoryEntry] = [] {
         didSet {
@@ -109,6 +108,9 @@ final class HistoryStore: ObservableObject {
     }
     private let protectedPathsLock = NSLock()
     private var protectedPaths: [String] = []
+    /// Paths the current index removed but the on-disk index may still need.
+    /// Guarded by protectedPathsLock, including reads by the audio IO queue.
+    private var evictedAudioAwaitingSave: Set<String> = []
 
     var lastSuccessfulTranscript: HistoryEntry? {
         entries.first {
@@ -262,11 +264,15 @@ final class HistoryStore: ObservableObject {
 
         // A failed write leaves the previous History index live on disk.
         // Remove audio only after committing an index that no longer needs it.
-        guard !evictedAudioAwaitingSave.isEmpty else { return }
+        let evicted = protectedPathsLock.withLock {
+            let pending = evictedAudioAwaitingSave
+            evictedAudioAwaitingSave.removeAll()
+            return pending
+        }
+        guard !evicted.isEmpty else { return }
         let linkedPaths = Set(entries.compactMap(\.audioPath)
             .filter { !$0.isEmpty }.map(RecordingRetention.normalizedPath))
-        let unlinkedPaths = evictedAudioAwaitingSave.subtracting(linkedPaths)
-        evictedAudioAwaitingSave.removeAll()
+        let unlinkedPaths = evicted.subtracting(linkedPaths)
         for path in unlinkedPaths where RecordingRetention.isRetainedPath(path) {
             try? RecordingRetention.removeRecording(at: path)
         }
@@ -344,11 +350,12 @@ final class HistoryStore: ObservableObject {
                 // Evict oldest first, but keep failed rows that still hold the
                 // only copy of their audio (they are waiting on Retry) unless
                 // there is nothing else to drop.
-                var overflow = self.entries.count - self.maxEntries
+                var remaining = self.entries
+                var overflow = remaining.count - self.maxEntries
                 var droppedPaths = Set<String>()
-                var index = self.entries.count - 1
+                var index = remaining.count - 1
                 while overflow > 0 && index >= 0 {
-                    let candidate = self.entries[index]
+                    let candidate = remaining[index]
                     if candidate.failed, let path = candidate.audioPath, !path.isEmpty {
                         index -= 1
                         continue
@@ -356,17 +363,23 @@ final class HistoryStore: ObservableObject {
                     if let path = candidate.audioPath, !path.isEmpty {
                         droppedPaths.insert(RecordingRetention.normalizedPath(path))
                     }
-                    self.entries.remove(at: index)
+                    remaining.remove(at: index)
                     overflow -= 1
                     index -= 1
                 }
                 if overflow > 0 {
-                    let overflowPaths = self.entries.suffix(overflow).compactMap(\.audioPath)
+                    let overflowPaths = remaining.suffix(overflow).compactMap(\.audioPath)
                         .filter { !$0.isEmpty }.map(RecordingRetention.normalizedPath)
                     droppedPaths.formUnion(overflowPaths)
-                    self.entries.removeLast(overflow)
+                    remaining.removeLast(overflow)
                 }
-                self.evictedAudioAwaitingSave.formUnion(droppedPaths)
+                // Pin these files before publishing entries, which rebuilds
+                // the live protection list. A failed save leaves the pin in
+                // place so concurrent retention pruning can't delete them.
+                self.protectedPathsLock.withLock {
+                    self.evictedAudioAwaitingSave.formUnion(droppedPaths)
+                }
+                self.entries = remaining
             }
             self.save()
         }
@@ -473,13 +486,10 @@ final class HistoryStore: ObservableObject {
         return protectedAudioPathsSnapshot()
     }
 
-    /// Read-only protect list for the audio IO queue — no mutation, no disk
-    /// clear. Safe from any thread; may include paths that no longer exist
-    /// (harmless: prune simply never sees those files).
+    /// Read-only protection list for the audio IO queue; includes files pending
+    /// eviction until the new index is saved. Safe to read from any thread.
     func protectedAudioPathsSnapshot() -> [String] {
-        protectedPathsLock.lock()
-        defer { protectedPathsLock.unlock() }
-        return protectedPaths
+        protectedPathsLock.withLock { protectedPaths + Array(evictedAudioAwaitingSave) }
     }
 
     /// Clears `audioPath` on entries whose files no longer exist (after prune

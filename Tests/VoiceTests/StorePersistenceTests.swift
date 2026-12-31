@@ -333,6 +333,47 @@ final class StorePersistenceTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedHistoryEvictionKeepsPendingAudioProtectedFromPruning() throws {
+        let indexDirectory = try saveFailureDirectory()
+        let recordings = try saveFailureDirectory()
+        let previousDirectory = RecordingRetention.recordingsDirectoryOverride
+        RecordingRetention.recordingsDirectoryOverride = recordings
+        defer { RecordingRetention.recordingsDirectoryOverride = previousDirectory }
+
+        let file = indexDirectory.appendingPathComponent("history.json")
+        let oldestAudio = recordings.appendingPathComponent("old.caf")
+        let currentAudio = recordings.appendingPathComponent("current.caf")
+        try Data([1, 2, 3]).write(to: oldestAudio)
+        try Data([4, 5, 6]).write(to: currentAudio)
+        let oldest = HistoryEntry(text: "Retry later.", engine: "fixture", injected: false,
+                                  audioPath: oldestAudio.path, failed: true)
+        let original = (0..<999).map { _ in
+            HistoryEntry(text: "Newer failed take.", engine: "fixture", injected: false,
+                         audioPath: currentAudio.path, failed: true)
+        } + [oldest]
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let savedIndex = try encoder.encode(original)
+        try savedIndex.write(to: file)
+        let store = HistoryStore(fileURL: file)
+        try makeReadOnly(indexDirectory)
+        store.append(text: "Take 1,001.", engine: "fixture", injected: false,
+                     audioPath: currentAudio.path, failed: true)
+        XCTAssertFalse(store.entries.contains { $0.id == oldest.id })
+        XCTAssertEqual(try Data(contentsOf: file), savedIndex)
+
+        let protect = store.protectedAudioPathsSnapshot()
+        XCTAssertTrue(protect.contains(RecordingRetention.normalizedPath(oldestAudio.path)))
+        RecordingRetention.pruneNow(keepPaths: protect, maxCount: 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldestAudio.path))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: indexDirectory.path)
+        store.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldestAudio.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: currentAudio.path))
+    }
+
+    @MainActor
     func testHistoryRetryFailuresReachHistoryWithoutTakingOverRecordingHUD() async {
         let pipeline = TranscriptionPipeline()
         let id = UUID()
