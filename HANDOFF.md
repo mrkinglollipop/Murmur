@@ -1,11 +1,10 @@
 # Murmur handoff
 
 Read this first if you are picking the project up cold. It is a snapshot,
-**last verified 2026-12-15 against `main` at `3a95f7b`** (PR #154). Anything
-that can drift (version, open work) is marked; check `git log` and open PRs
-before trusting it. Standing rules live in [`CLAUDE.md`](CLAUDE.md); product
-docs in [`README.md`](README.md). This file points at them rather than
-repeating them.
+**updated 2026-12-31 for the macOS 0.1.61 release candidate** (PR #156).
+Check the merge and published release before trusting this snapshot.
+Standing rules live in [`CLAUDE.md`](CLAUDE.md); product docs in
+[`README.md`](README.md). This file points at them rather than repeating them.
 
 ## What the product is
 
@@ -25,11 +24,11 @@ Goals the maintainer set (2026-12-08):
   it or add its targets to `project.yml`. The Windows port is maintained by
   someone else in a separate repo.
 
-## State as of 2026-12-15
+## State as of 2026-12-31
 
 - **Latest release: 0.1.60 (build 61)**, published 2026-12-13 from `3a95f7b`.
   Contents: audit fixes, SPAKE2 pairing v2, Whisper removed.
-- **Open PRs: none. Open issues: none.**
+- **Candidate: 0.1.61 (build 62)**, PR #156. Not yet published.
 - The Codex audit (report kept outside the repo) was fixed in nine batches,
   PRs #141 to #151, then #152 to #154 for Whisper removal, server messaging
   and release-review fixes.
@@ -44,28 +43,28 @@ Goals the maintainer set (2026-12-08):
   serializes loads and decodes (PR #148, comments in `CohereEngine.swift`
   near the worker queue). Believed fixed; not re-verified on a Mac since.
 
+### What 0.1.61 resolves
+
+- Quiet short dictation keeps the audio captured after release. Genuine
+  accidental taps are still ignored. Quit and Sparkle wait for stopped takes
+  through stream finalization, audio retention and History, even when another
+  hold owns the recording indicator.
+- History retries survive tab switches, respect later edits, and use this Mac
+  by default if the original server cannot be verified. Sending such a
+  recording to the configured server is a separate, named choice. History
+  saves the new index before deleting a capacity-evicted recording.
+- The installed-app microphone check judges the latest hold, including holds
+  blocked before the microphone starts. The publish script works from a
+  private copy of the DMG and verifies the website's stable download bytes.
+- Quit gives cold Cohere decodes their worker budget. The engine cache stays
+  on the main queue, deleting the selected model changes the selection, and
+  simultaneous Cohere runtime checks share the same work. Cohere still loads
+  on demand and unloads after use.
+
 ### Open items (not fixed)
 
-From the audit:
-
-- **P2-07-07**: the DMG can change between notarization and signing in
-  `scripts/publish-sparkle.sh`. For 0.1.60 the hashes matched, so it did not
-  bite, but the script gap remains.
-- **P1-15-02**: `scripts/oracle-dictation-start.sh` can pass a hold that
-  captured no audio.
 - Pin `SPARKLE_SIGN_UPDATE_SHA256` on the publishing Mac at each release (the
   value is in the maintainer's release notes, not here).
-
-From the 0.1.60 release review:
-
-- The quit/update gate cuts cold Cohere decodes over about 45 s (210 s cap vs
-  a 4x-audio budget).
-- `ASREngineSelector.engineCache` is touched off the main thread by server
-  fallback (race).
-- Deleting the only installed model leaves it selected, and it re-downloads
-  at launch.
-- Three concurrent Cohere runtime self-checks at launch can mark it broken.
-- `HistoryView` reads the Keychain per server row per redraw.
 - `server/install.sh`'s health probe does not bracket IPv6 hosts.
 - Sealed server responses bind path and time, not the request nonce.
 
@@ -97,7 +96,7 @@ Other top-level pieces:
 - `server/` is the advanced Python Murmur server (address + token, launchd).
   Most people use the in-app **Share this Mac** instead.
 - `scripts/` holds install, DMG, publish and oracle scripts (`scripts/README.md`).
-- `Tests/VoiceTests/` is the unit suite (about 1,600 tests; the count drifts).
+- `Tests/VoiceTests/` is the unit suite (about 1,800 tests; the count drifts).
   Stitch fixtures are in `Tests/VoiceTests/Fixtures/`.
 - `plans/` is archival engineering notes, not a roadmap (`plans/README.md`).
 - `ios/` is the frozen iOS spike (out of scope).
@@ -129,9 +128,18 @@ Other top-level pieces:
   `~/Desktop`: the Cohere worker test stalls on the macOS Desktop-access
   prompt there. Linux agents can only run the offline script oracles
   (`AGENTS.md`).
-- **No dictation oracle runs are required** (maintainer's call, 2026-12-07);
-  a green build and VoiceTests on the Mac mini is the bar. That is not proof
-  that dictation works on a real hold; say so rather than claiming it.
+- On the Studio, keep the hosted test checkout, build products, results and
+  test temp files together in a private folder on the internal disk. An app
+  copied to the internal disk can still trigger the removable-volume prompt
+  if a test opens a fixture or writes a file on `/Volumes/Development`.
+  To keep Foundation's temp files in that folder too, create it directly
+  under `getconf DARWIN_USER_TEMP_DIR` and pass its basename as
+  `DIRHELPER_USER_DIR_SUFFIX` in the test host environment. `TMPDIR` on the
+  build command alone does not change Foundation's temp directory.
+  Remove the private folder when the run is finished.
+- A green build and VoiceTests are not proof that physical dictation works.
+  For a release that changes the capture path, run the installed-app hold
+  check in [`CLAUDE.md`](CLAUDE.md) before publishing.
 - **PRs:** feature branches, conventional commits, tests with behavior
   changes, merge commits. Never push to `main` or force-push.
 - **Review:** Cursor's BugBot is the only bot reviewer (it reviews on open or

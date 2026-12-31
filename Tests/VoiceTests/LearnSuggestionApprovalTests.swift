@@ -234,8 +234,8 @@ final class LearnSuggestionApprovalTests: XCTestCase {
 
     // MARK: - Rendered proof
 
-    /// Writes `/tmp/murmur-learn-toast.png` (one and three suggestions, dark)
-    /// so the pop-up can be reviewed without running the app.
+    /// Attaches the dark pop-up variants to the test result for review
+    /// without writing to a shared path outside the test run.
     func testRenderSuggestionPopUpToPNG() throws {
         let one = LearnBatch(corrections: [
             LearnedCorrection(variant: "Groq", term: "Grok", createdNewEntry: true, entryID: UUID())
@@ -264,11 +264,9 @@ final class LearnSuggestionApprovalTests: XCTestCase {
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
         view.cacheDisplay(in: view.bounds, to: bitmap)
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-        let url = URL(fileURLWithPath: "/tmp/murmur-learn-toast.png")
-        try png.write(to: url, options: .atomic)
         XCTAssertGreaterThan(png.count, 1_000)
 
-        let attachment = XCTAttachment(contentsOfFile: url)
+        let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
         attachment.name = "learn-suggestion-popup"
         attachment.lifetime = .keepAlways
         add(attachment)

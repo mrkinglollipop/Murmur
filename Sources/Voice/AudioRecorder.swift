@@ -3207,13 +3207,6 @@ final class AudioRecorder {
         stopGrace.flush()
     }
 
-    /// The stop/finalize sequence proper — unchanged from before the capture
-    /// grace existed, just deferred by `postReleaseCaptureGrace` (or run
-    /// early by `flushPendingStopGrace`). Tearing the mic tap down here,
-    /// rather than at release, is what gives the grace window its buffers:
-    /// the tap installed in `startMicCapture` keeps firing — appending to
-    /// `pcmBuffers` and calling `sendToXAI`/`sendToElevenLabs`/`sendToGemini`/
-    /// `sendToMuse` — for every buffer that arrives before this runs.
     /// Longest the main thread waits for an in-flight tap callback at stop.
     static let captureDeliveryStopWait: TimeInterval = 0.25
 
@@ -3230,6 +3223,8 @@ final class AudioRecorder {
         return (buffers, !acquired)
     }
 
+    /// Ends the post-release grace and finalizes the take. The tap continues
+    /// buffering audio and sending it to the active stream until this runs.
     private func finishStop(sessionHold: SessionHold, holdDuration: TimeInterval?) {
         let endTake = stoppedTakeActivity.begin()
         // Last check before capture ends: the poll runs every 0.25 s, and a
