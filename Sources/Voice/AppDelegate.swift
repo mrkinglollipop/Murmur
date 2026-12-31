@@ -150,8 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
 
     /// Polls until no take is in flight (or `TakeQuitGate.timeout` passes),
     /// then runs every queued completion once on main. The first check is
-    /// deferred a turn: `stopRecording()` queues `doStop`, which is what moves
-    /// the HUD to processing, so checking immediately would see "idle".
+    /// deferred a turn so the stop requested by quit can finish settling.
     /// Quit and update requests that overlap share one wait.
     private func waitForTakeToFinish(_ completion: @escaping () -> Void) {
         takeWaitCompletions.append(completion)

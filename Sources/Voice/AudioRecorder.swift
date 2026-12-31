@@ -1231,8 +1231,8 @@ final class AudioRecorder {
     private var lastHoldDuration: TimeInterval = 0
 
     /// A press→release shorter than this with no speech or stream text is an
-    /// accidental tap. Measured before the post-release capture grace, which would
-    /// otherwise inflate buffered audio past the silence guard's floor.
+    /// accidental tap. Measured before the post-release capture grace, which
+    /// otherwise makes even a tap look like an intentional hold.
     static let accidentalTapMaxHoldSeconds: TimeInterval = 0.3
 
     /// Upper bound on one hold. A stuck key, forgotten toggle-lock, or lost
@@ -1530,11 +1530,8 @@ final class AudioRecorder {
     private var currentHoldShowedLowLevelWarning = false
     private var lastLowLevelWarningAt: Date?
 
-    /// Raw-RMS speech-presence threshold. If the loudest buffer of a whole
-    /// recording never crosses this, the clip is treated as silence and the
-    /// transcription is skipped entirely. Room tone sits well below this and
-    /// speech well above; the observed max is logged at every stop
-    /// (`recordingHadSpeech`) so it can be tuned from real data.
+    /// A buffer above this level is evidence to keep even a tap-length
+    /// capture. Lower levels are not proof of silence on an intentional hold.
     private static let speechRMSThreshold: Float = 0.007
 
     /// Cloud streaming session state and start/stop decisions.
@@ -2020,6 +2017,9 @@ final class AudioRecorder {
         if Self.shouldSettleStopGrace(at: .request) { flushPendingStopGrace() }
         recordingStartGeneration &+= 1
         let generation = recordingStartGeneration
+        // Persist the attempt before any permission or Secure Input refusal,
+        // so the microphone oracle cannot report an earlier hold instead.
+        logger.notice("HOTKEY HOLD BEGIN \(generation, privacy: .public)")
         let ownership = Self.heldCaretTokensAtStartRequest(
             active: activeHeldCaretToken, pending: heldCaretToken
         )
@@ -2029,7 +2029,7 @@ final class AudioRecorder {
         updateProcessingWatchdog(for: .startRequested)
         cacheHoldForAssignedToken(heldCaretToken)
         if IsSecureEventInputEnabled() {
-            logger.info("Secure input active — refusing to start capture.")
+            logger.warning("HOTKEY HOLD BLOCKED \(generation, privacy: .public) — Secure Input before capture")
             clearPendingHeldCaretSnapshot()
             DispatchQueue.main.async { [weak self] in
                 guard let self, Self.isCurrentStartCallback(
@@ -2056,7 +2056,7 @@ final class AudioRecorder {
                 ) else { return }
                 vlog("mic permission callback — granted=\(granted)")
                 guard granted else {
-                    self.logger.error("Microphone permission denied.")
+                    self.logger.error("Microphone permission denied; hold=\(generation, privacy: .public)")
                     self.clearPendingHeldCaretSnapshot()
                     self.hud.claimHold(heldCaretToken)
                     self.asrSelector.onFailure?(.micStartFailed)
@@ -2076,14 +2076,16 @@ final class AudioRecorder {
         }
     }
 
-    /// True while a hold is being captured or its transcript is still being
-    /// produced and delivered. Quit and Sparkle relaunch wait on this so the
-    /// take reaches History instead of dying with the process. The pipeline
-    /// counts its takes explicitly; the HUD covers the gap before hand-off.
+    /// Quit and Sparkle wait for capture, finalization, and History. An older
+    /// take can still be saving after a new hold has replaced its HUD.
     var hasTakeInFlight: Bool {
-        wantsRecording || stopGrace.isPending || hud.isProcessing || pendingStopCount > 0
-            || asrSelector.pipeline.takeActivity.isBusy
+        wantsRecording || stopGrace.isPending || pendingStopCount > 0
+            || stoppedTakeActivity.isBusy || asrSelector.pipeline.takeActivity.isBusy
     }
+
+    /// Starts before a provider detaches its session, and ends only after the
+    /// terminal History callback and audio cleanup (including file fallback).
+    private let stoppedTakeActivity = TakeActivity()
 
     /// Stops queued by `stopRecording()` whose `doStop` has not run yet. In
     /// that gap `wantsRecording` is already false and the HUD is not yet
@@ -2501,8 +2503,8 @@ final class AudioRecorder {
                 // If a streaming session fails mid-utterance (socket drops,
                 // handshake error), the file/batch fallback can still
                 // transcribe the FULL audio instead of losing the front of it.
-                // On the streaming-success path these buffers are simply
-                // discarded. Cheap for typical push-to-talk holds. The copy is
+                // On streaming success these buffers are used for audio
+                // retention, not sent to ASR again. The copy is
                 // required because `buffer` doesn't outlive this callback.
                 if let copy = AVAudioPCMBuffer(
                     pcmFormat: buffer.format,
@@ -2775,13 +2777,13 @@ final class AudioRecorder {
             excludeOnNextStartDeviceID = nil
             // warning: unified log drops `info`, so the hold-start oracle
             // never saw this line (0.1.38 hold classified as NO HOLD).
-            logger.warning("AVAudioEngine started — recording")
+            logger.warning("AVAudioEngine started — recording; hold=\(self.recordingStartGeneration, privacy: .public)")
             announceListeningIfNeeded()
             promotePendingHeldCaretToActive()
             startSecureInputPollTimer()
             armZeroBufferWatchdog()
         case .failure(let error):
-            logger.error("AVAudioEngine start failed: \(error.localizedDescription)")
+            logger.error("AVAudioEngine start failed; hold=\(self.recordingStartGeneration, privacy: .public): \(error.localizedDescription)")
             if voiceProcessingActive {
                 // The device bound fine; voice processing is the suspect.
                 // Retry the same hold on the standard path, keeping its audio.
@@ -2848,7 +2850,7 @@ final class AudioRecorder {
         let token = pendingHeldCaretToken ?? activeHeldCaretToken
         let failure: DictationFailure = pendingHeldCaretToken == nil && activeHeldCaretToken != nil
             ? .micDeliveredNoAudio : .micStartFailed
-        logger.error("mic start failed — \(reason)")
+        logger.error("mic start failed; hold=\(generation, privacy: .public) — \(reason)")
         vlog("failMicStart — \(reason)")
         terminateFailedMicCapture()
         scheduleMicHealthCheck(after: 0) { [weak self] in
@@ -2886,7 +2888,8 @@ final class AudioRecorder {
                 captureWasSetUp: false,
                 sessionHeldToken: sessionHold.token,
                 sessionHeldSnapshot: sessionHold.snapshot,
-                sessionHeldFrontmostPID: sessionHold.pid
+                sessionHeldFrontmostPID: sessionHold.pid,
+                endTake: stoppedTakeActivity.begin()
             )
             // Pipeline completion owns the cached hold and voice-edit intent.
             activeHeldCaretToken = nil
@@ -3000,7 +3003,7 @@ final class AudioRecorder {
         let abortPending = pendingHeldCaretToken
         wantsRecording = false
         isStopping = true
-        logger.info("Secure input active mid-hold — aborting capture.")
+        logger.warning("HOTKEY HOLD BLOCKED \(self.recordingStartGeneration, privacy: .public) — Secure Input during capture")
         vlog("abortForSecureInput — tearing down mic + streaming")
         teardownMicEngine()
         endVoiceGateRecordingSession()
@@ -3228,11 +3231,13 @@ final class AudioRecorder {
     }
 
     private func finishStop(sessionHold: SessionHold, holdDuration: TimeInterval?) {
+        let endTake = stoppedTakeActivity.begin()
         // Last check before capture ends: the poll runs every 0.25 s, and a
         // re-press flushes the grace straight into here, so Secure Input that
         // came on since the last poll must still abort the take.
         if secureInputGuardArmed, secureInputProbe() {
             abortForSecureInput()
+            endTake()
             return
         }
         let captureWasSetUp = isSetUp
@@ -3263,26 +3268,23 @@ final class AudioRecorder {
             || (streamingCoordinator.geminiSession?.hasEverHadNonEmptyStreamText ?? false)
             || (streamingCoordinator.museSession?.hasEverHadNonEmptyStreamText ?? false)
 
+        // Persist a content-free capture result for the installed-app check.
+        // This checks PCM delivery, not whether the audio went to ASR.
+        let generation = recordingStartGeneration
+        if captureWasSetUp && capturedDuration > 0 {
+            logger.notice("Dictation hold finished with audio frames; hold=\(generation, privacy: .public)")
+        } else {
+            logger.warning("Dictation hold ended without confirmed audio frames; hold=\(generation, privacy: .public)")
+        }
+
         if Self.shouldDiscardAccidentalTap(
             holdDuration: holdDuration,
             streamTextEver: streamTextEver,
             hadSpeech: hadSpeech
-        ) || (capturedDuration > 0 && StreamingCoordinator.shouldTakeSilenceCancel(
-            everHadStreamText: streamTextEver,
-            heldSeconds: holdDuration,
-            bufferedSeconds: capturedDuration,
-            hadSpeech: hadSpeech
-        )) {
+        ) {
             finishAccidentalTap(sessionHeldToken: sessionHold.token)
+            endTake()
             return
-        }
-
-        // Persist a content-free capture result for the installed-app check.
-        // An engine can start successfully without delivering any PCM frames.
-        if captureWasSetUp && capturedDuration > 0 {
-            logger.notice("Dictation hold finished with audio frames")
-        } else {
-            logger.warning("Dictation hold ended without confirmed audio frames")
         }
 
         // The tap is gone, so the release cue cannot leak into its audio.
@@ -3298,194 +3300,85 @@ final class AudioRecorder {
             bufferedAudio: bufferedAudio,
             streamTextEver: streamTextEver
         )
+
+        func discard(_ engineID: String) -> () -> Void {
+            { [weak self] in
+                self?.finishDiscardedHold(
+                    reason: "silence-guard",
+                    engineID: engineID,
+                    sessionHeldToken: sessionHold.token,
+                    endTake: endTake
+                )
+            }
+        }
+
+        func streamSuccess(_ engineID: String) -> (String) -> Void {
+            { [weak self] text in
+                self?.retainStreamedAudio(buffers: bufferedAudio) { [weak self] retainedURL, cleanup in
+                    guard let self else {
+                        cleanup()
+                        endTake()
+                        return
+                    }
+                    self.asrSelector.logStreamedTranscription(
+                        text: text,
+                        engineID: engineID,
+                        retainedAudioURL: retainedURL,
+                        sessionHeldToken: sessionHold.token,
+                        sessionHeldSnapshot: sessionHold.snapshot,
+                        sessionHeldFrontmostPID: sessionHold.pid
+                    ) { [weak self] result in
+                        defer { endTake() }
+                        cleanup()
+                        self?.finishHUDAfterPipeline(result: result, sessionHeldToken: sessionHold.token)
+                    }
+                }
+            }
+        }
+
+        func batchFallback(_ engineID: String) -> ([AVAudioPCMBuffer], TimeInterval) -> Void {
+            { [weak self] buffers, duration in
+                guard let self else { return }
+                guard !buffers.isEmpty else {
+                    self.finishDiscardedHold(
+                        reason: "empty-buffer-abort",
+                        engineID: engineID,
+                        sessionHeldToken: sessionHold.token,
+                        endTake: endTake
+                    )
+                    return
+                }
+                self.writeToFile(
+                    duration: duration,
+                    buffers: buffers,
+                    sessionHeldToken: sessionHold.token,
+                    sessionHeldSnapshot: sessionHold.snapshot,
+                    sessionHeldFrontmostPID: sessionHold.pid,
+                    endTake: endTake
+                )
+            }
+        }
+
         if streamingCoordinator.handleStopXAI(
             context: cloudContext,
-            onSilence: { [weak self] in
-                self?.finishDiscardedHold(
-                    reason: "silence-guard",
-                    engineID: "cloud:xai-streaming",
-                    sessionHeldToken: sessionHold.token
-                )
-            },
-            onStreamSuccess: { [weak self] text in
-                self?.retainStreamedAudio(buffers: bufferedAudio) { [weak self] retainedURL in
-                    self?.asrSelector.logStreamedTranscription(
-                        text: text,
-                        engineID: "cloud:xai-streaming",
-                        retainedAudioURL: retainedURL,
-                        sessionHeldToken: sessionHold.token,
-                        sessionHeldSnapshot: sessionHold.snapshot,
-                        sessionHeldFrontmostPID: sessionHold.pid
-                    ) { [weak self] result in
-                        self?.finishHUDAfterPipeline(
-                            result: result,
-                            sessionHeldToken: sessionHold.token
-                        )
-                    }
-                }
-            },
-            onBatchFallback: { [weak self] buffers, duration in
-                guard let self = self else { return }
-                guard !buffers.isEmpty else {
-                    self.finishDiscardedHold(
-                        reason: "empty-buffer-abort",
-                        engineID: "cloud:xai-streaming",
-                        sessionHeldToken: sessionHold.token
-                    )
-                    return
-                }
-                self.writeToFile(
-                    duration: duration,
-                    buffers: buffers,
-                    sessionHeldToken: sessionHold.token,
-                    sessionHeldSnapshot: sessionHold.snapshot,
-                    sessionHeldFrontmostPID: sessionHold.pid
-                )
-            }
-        ) {
-            return
-        }
-
-        if streamingCoordinator.handleStopElevenLabs(
+            onSilence: discard("cloud:xai-streaming"),
+            onStreamSuccess: streamSuccess("cloud:xai-streaming"),
+            onBatchFallback: batchFallback("cloud:xai-streaming")
+        ) || streamingCoordinator.handleStopElevenLabs(
             context: cloudContext,
-            onSilence: { [weak self] in
-                self?.finishDiscardedHold(
-                    reason: "silence-guard",
-                    engineID: "cloud:elevenlabs-streaming",
-                    sessionHeldToken: sessionHold.token
-                )
-            },
-            onStreamSuccess: { [weak self] text in
-                self?.retainStreamedAudio(buffers: bufferedAudio) { [weak self] retainedURL in
-                    self?.asrSelector.logStreamedTranscription(
-                        text: text,
-                        engineID: "cloud:elevenlabs-streaming",
-                        retainedAudioURL: retainedURL,
-                        sessionHeldToken: sessionHold.token,
-                        sessionHeldSnapshot: sessionHold.snapshot,
-                        sessionHeldFrontmostPID: sessionHold.pid
-                    ) { [weak self] result in
-                        self?.finishHUDAfterPipeline(
-                            result: result,
-                            sessionHeldToken: sessionHold.token
-                        )
-                    }
-                }
-            },
-            onBatchFallback: { [weak self] buffers, duration in
-                guard let self = self else { return }
-                guard !buffers.isEmpty else {
-                    self.finishDiscardedHold(
-                        reason: "empty-buffer-abort",
-                        engineID: "cloud:elevenlabs-streaming",
-                        sessionHeldToken: sessionHold.token
-                    )
-                    return
-                }
-                self.writeToFile(
-                    duration: duration,
-                    buffers: buffers,
-                    sessionHeldToken: sessionHold.token,
-                    sessionHeldSnapshot: sessionHold.snapshot,
-                    sessionHeldFrontmostPID: sessionHold.pid
-                )
-            }
-        ) {
-            return
-        }
-
-        if streamingCoordinator.handleStopGemini(
+            onSilence: discard("cloud:elevenlabs-streaming"),
+            onStreamSuccess: streamSuccess("cloud:elevenlabs-streaming"),
+            onBatchFallback: batchFallback("cloud:elevenlabs-streaming")
+        ) || streamingCoordinator.handleStopGemini(
             context: cloudContext,
-            onSilence: { [weak self] in
-                self?.finishDiscardedHold(
-                    reason: "silence-guard",
-                    engineID: "cloud:gemini-streaming",
-                    sessionHeldToken: sessionHold.token
-                )
-            },
-            onStreamSuccess: { [weak self] text in
-                self?.retainStreamedAudio(buffers: bufferedAudio) { [weak self] retainedURL in
-                    self?.asrSelector.logStreamedTranscription(
-                        text: text,
-                        engineID: "cloud:gemini-streaming",
-                        retainedAudioURL: retainedURL,
-                        sessionHeldToken: sessionHold.token,
-                        sessionHeldSnapshot: sessionHold.snapshot,
-                        sessionHeldFrontmostPID: sessionHold.pid
-                    ) { [weak self] result in
-                        self?.finishHUDAfterPipeline(
-                            result: result,
-                            sessionHeldToken: sessionHold.token
-                        )
-                    }
-                }
-            },
-            onBatchFallback: { [weak self] buffers, duration in
-                guard let self = self else { return }
-                guard !buffers.isEmpty else {
-                    self.finishDiscardedHold(
-                        reason: "empty-buffer-abort",
-                        engineID: "cloud:gemini-streaming",
-                        sessionHeldToken: sessionHold.token
-                    )
-                    return
-                }
-                self.writeToFile(
-                    duration: duration,
-                    buffers: buffers,
-                    sessionHeldToken: sessionHold.token,
-                    sessionHeldSnapshot: sessionHold.snapshot,
-                    sessionHeldFrontmostPID: sessionHold.pid
-                )
-            }
-        ) {
-            return
-        }
-
-        if streamingCoordinator.handleStopMuse(
+            onSilence: discard("cloud:gemini-streaming"),
+            onStreamSuccess: streamSuccess("cloud:gemini-streaming"),
+            onBatchFallback: batchFallback("cloud:gemini-streaming")
+        ) || streamingCoordinator.handleStopMuse(
             context: cloudContext,
-            onSilence: { [weak self] in
-                self?.finishDiscardedHold(
-                    reason: "silence-guard",
-                    engineID: "cloud:meta-streaming",
-                    sessionHeldToken: sessionHold.token
-                )
-            },
-            onStreamSuccess: { [weak self] text in
-                self?.retainStreamedAudio(buffers: bufferedAudio) { [weak self] retainedURL in
-                    self?.asrSelector.logStreamedTranscription(
-                        text: text,
-                        engineID: "cloud:meta-streaming",
-                        retainedAudioURL: retainedURL,
-                        sessionHeldToken: sessionHold.token,
-                        sessionHeldSnapshot: sessionHold.snapshot,
-                        sessionHeldFrontmostPID: sessionHold.pid
-                    ) { [weak self] result in
-                        self?.finishHUDAfterPipeline(
-                            result: result,
-                            sessionHeldToken: sessionHold.token
-                        )
-                    }
-                }
-            },
-            onBatchFallback: { [weak self] buffers, duration in
-                guard let self = self else { return }
-                guard !buffers.isEmpty else {
-                    self.finishDiscardedHold(
-                        reason: "empty-buffer-abort",
-                        engineID: "cloud:meta-streaming",
-                        sessionHeldToken: sessionHold.token
-                    )
-                    return
-                }
-                self.writeToFile(
-                    duration: duration,
-                    buffers: buffers,
-                    sessionHeldToken: sessionHold.token,
-                    sessionHeldSnapshot: sessionHold.snapshot,
-                    sessionHeldFrontmostPID: sessionHold.pid
-                )
-            }
+            onSilence: discard("cloud:meta-streaming"),
+            onStreamSuccess: streamSuccess("cloud:meta-streaming"),
+            onBatchFallback: batchFallback("cloud:meta-streaming")
         ) {
             return
         }
@@ -3495,7 +3388,8 @@ final class AudioRecorder {
             captureWasSetUp: captureWasSetUp,
             sessionHeldToken: sessionHold.token,
             sessionHeldSnapshot: sessionHold.snapshot,
-            sessionHeldFrontmostPID: sessionHold.pid
+            sessionHeldFrontmostPID: sessionHold.pid,
+            endTake: endTake
         )
     }
 
@@ -3505,7 +3399,8 @@ final class AudioRecorder {
         captureWasSetUp: Bool,
         sessionHeldToken: UInt64?,
         sessionHeldSnapshot: CaretContext.Snapshot?,
-        sessionHeldFrontmostPID: pid_t?
+        sessionHeldFrontmostPID: pid_t?,
+        endTake: @escaping () -> Void
     ) {
         let captureBegan = pcmBuffersLock.withLock { micCaptureBeganThisHold }
         guard !Self.shouldDiscardAsMicNotSetup(
@@ -3516,7 +3411,8 @@ final class AudioRecorder {
             finishDiscardedHold(
                 reason: "mic-not-setup",
                 engineID: "file",
-                sessionHeldToken: sessionHeldToken
+                sessionHeldToken: sessionHeldToken,
+                endTake: endTake
             )
             return
         }
@@ -3530,7 +3426,8 @@ final class AudioRecorder {
             finishDiscardedHold(
                 reason: "empty-buffer-abort",
                 engineID: "file",
-                sessionHeldToken: sessionHeldToken
+                sessionHeldToken: sessionHeldToken,
+                endTake: endTake
             )
             return
         }
@@ -3540,7 +3437,8 @@ final class AudioRecorder {
             buffers: capturedBuffers,
             sessionHeldToken: sessionHeldToken,
             sessionHeldSnapshot: sessionHeldSnapshot,
-            sessionHeldFrontmostPID: sessionHeldFrontmostPID
+            sessionHeldFrontmostPID: sessionHeldFrontmostPID,
+            endTake: endTake
         )
     }
 
@@ -3568,7 +3466,8 @@ final class AudioRecorder {
     private func finishDiscardedHold(
         reason: String,
         engineID: String,
-        sessionHeldToken: UInt64?
+        sessionHeldToken: UInt64?,
+        endTake: @escaping () -> Void
     ) {
         pcmBuffersLock.lock()
         let buffersSeen = pcmBuffers.count
@@ -3583,6 +3482,7 @@ final class AudioRecorder {
         vlog("discarded hold — reason=\(reason) engine=\(engineID) buffers=\(buffersSeen) deadMic=\(deadMic)")
         clearHeldCaretSnapshotMatchingSession(sessionHeldToken)
         DispatchQueue.main.async { [weak self] in
+            defer { endTake() }
             guard let self = self else { return }
             self.cancelProcessingWatchdog(forToken: sessionHeldToken)
             self.asrSelector.onTranscriptionLogged?(
@@ -3624,9 +3524,8 @@ final class AudioRecorder {
     }
 
     /// Whether the just-finished recording contained real speech — i.e. its
-    /// loudest buffer crossed `speechRMSThreshold`. Used to gate silent holds
-    /// out of the ASR entirely (see `maxLevelObserved`). Logs the observed max
-    /// each time so the threshold can be calibrated from real recordings.
+    /// loudest buffer crossed `speechRMSThreshold`. Helps distinguish an
+    /// accidental tap, but does not rule out speech in an intentional hold.
     private func recordingHadSpeech() -> Bool {
         levelLock.lock()
         let maxLevel = maxLevelObserved
@@ -3976,40 +3875,45 @@ final class AudioRecorder {
     /// second ASR path or shares the filtered provider buffer.
     private func retainStreamedAudio(
         buffers: [AVAudioPCMBuffer],
-        completion: @escaping (URL?) -> Void
+        completion: @escaping (URL?, @escaping () -> Void) -> Void
     ) {
         guard !buffers.isEmpty else {
-            completion(nil)
+            completion(nil, {})
             return
         }
-        let buffersCopy = buffers
         audioIOQueue.async { [weak self] in
             guard let self else { return }
-            guard let combined = Self.combine(buffers: buffersCopy) else {
-                DispatchQueue.main.async { completion(nil) }
+            guard let combined = Self.combine(buffers: buffers) else {
+                DispatchQueue.main.async { completion(nil, {}) }
                 return
             }
             let format = combined.format
             let temporaryURL = URL(fileURLWithPath: NSTemporaryDirectory())
                 .appendingPathComponent("voice-\(UUID().uuidString).caf")
-            defer { try? FileManager.default.removeItem(at: temporaryURL) }
             do {
-                let file = try AVAudioFile(
-                    forWriting: temporaryURL,
-                    settings: format.settings,
-                    commonFormat: .pcmFormatFloat32,
-                    interleaved: false
-                )
-                try file.write(from: combined)
-                let retainedURL = RecordingRetention.retain(
+                // Close the file before copying it, so the CAF header is final.
+                do {
+                    let file = try AVAudioFile(
+                        forWriting: temporaryURL,
+                        settings: format.settings,
+                        commonFormat: .pcmFormatFloat32,
+                        interleaved: false
+                    )
+                    try file.write(from: combined)
+                }
+                // Protect the audio from pruning until its History row exists,
+                // just like the file-backed path.
+                RecordingRetention.handoffForTranscription(
                     from: temporaryURL,
                     keepPaths: self.protectedAudioPathsProvider?() ?? [],
                     maxBytes: self.recordingBudgetBytesProvider?()
                         ?? Int64(RecordingRetention.defaultBudgetMB) * 1024 * 1024
-                )
-                DispatchQueue.main.async { completion(retainedURL) }
+                ) { _, retainedURL, cleanup in
+                    DispatchQueue.main.async { completion(retainedURL, cleanup) }
+                }
             } catch {
-                DispatchQueue.main.async { completion(nil) }
+                try? FileManager.default.removeItem(at: temporaryURL)
+                DispatchQueue.main.async { completion(nil, {}) }
             }
         }
     }
@@ -4019,9 +3923,13 @@ final class AudioRecorder {
         buffers: [AVAudioPCMBuffer],
         sessionHeldToken: UInt64?,
         sessionHeldSnapshot: CaretContext.Snapshot?,
-        sessionHeldFrontmostPID: pid_t?
+        sessionHeldFrontmostPID: pid_t?,
+        endTake: @escaping () -> Void
     ) {
-        guard !buffers.isEmpty else { return }
+        guard !buffers.isEmpty else {
+            endTake()
+            return
+        }
         // Snapshot buffers for the IO queue — do not touch AVAudioFile / retain on main.
         let buffersCopy = buffers
         // Hold triple was sampled at stop (before this async IO). Token alone
@@ -4033,6 +3941,7 @@ final class AudioRecorder {
             guard let combined = Self.combine(buffers: buffersCopy) else {
                 self.logger.error("Failed to combine \(buffersCopy.count) buffers")
                 DispatchQueue.main.async {
+                    defer { endTake() }
                     self.clearHeldCaretSnapshotMatchingSession(sessionHeldToken)
                     self.asrSelector.onTranscriptionLogged?(
                         "",
@@ -4096,6 +4005,7 @@ final class AudioRecorder {
                                 )
                             }
                         ) { [weak self] result in
+                            defer { endTake() }
                             guard let self else {
                                 cleanup()
                                 return
@@ -4113,6 +4023,7 @@ final class AudioRecorder {
                 try? FileManager.default.removeItem(at: tmpURL)
                 self.logger.error("Failed to write audio file: \(error.localizedDescription)")
                 DispatchQueue.main.async {
+                    defer { endTake() }
                     self.clearHeldCaretSnapshotMatchingSession(sessionHeldToken)
                     self.asrSelector.onTranscriptionLogged?(
                         "",

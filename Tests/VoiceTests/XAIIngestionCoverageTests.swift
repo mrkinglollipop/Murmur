@@ -117,7 +117,7 @@ final class XAIIngestionCoverageTests: XCTestCase {
     }
 
     func testWhitespaceOnlyFinalsTakeSameTinyHoldSilencePathAsNoTranscript() async throws {
-        for seconds in [0.0, 0.33, StreamingCoordinator.silenceCancelMaxHeldSeconds] {
+        for seconds in [0.0, 0.15, 0.29] {
             for whitespace in [false, true] {
                 let session = whitespace ? try whitespaceSession() : XAIStreamingTranscriber(apiKey: "unused")
                 session.handleServerEvent(#"{"type":"transcript.done"}"#)
@@ -126,7 +126,7 @@ final class XAIIngestionCoverageTests: XCTestCase {
                 let stopped = expectation(description: "empty tiny hold stopped")
                 var silences = 0
                 XCTAssertTrue(coordinator.handleStopXAI(
-                    context: .init(duration: seconds, hadSpeech: false, bufferedAudio: buffers, streamTextEver: false),
+                    context: .init(duration: seconds, heldDuration: seconds, hadSpeech: false, bufferedAudio: buffers, streamTextEver: false),
                     onSilence: { silences += 1; stopped.fulfill() },
                     onStreamSuccess: { _ in XCTFail("Whitespace must not be stream success"); stopped.fulfill() },
                     onBatchFallback: { _, _ in XCTFail("Empty tiny holds must not enter batch"); stopped.fulfill() }

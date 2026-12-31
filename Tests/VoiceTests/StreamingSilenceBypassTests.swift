@@ -5,8 +5,6 @@ import XCTest
 /// Short silent gestures, and recovery from live versus finalized text.
 final class StreamingSilenceBypassTests: XCTestCase {
 
-    private let floor = StreamingCoordinator.silenceCancelMaxHeldSeconds
-
     private func shouldCancel(
         held: TimeInterval?,
         captured: TimeInterval,
@@ -28,7 +26,7 @@ final class StreamingSilenceBypassTests: XCTestCase {
 
     func testTinySilentHoldIsDiscardedEvenWhenReleaseTailCrossesFloor() {
         XCTAssertTrue(shouldCancel(held: 0.15, captured: 0.55))
-        XCTAssertTrue(shouldCancel(held: 0.33, captured: 0.73))
+        XCTAssertTrue(shouldCancel(held: 0.29, captured: 0.69))
     }
 
     func testQuietLongerHoldAndSpeechAtReleaseBothBypassSilenceCancel() {
@@ -37,10 +35,14 @@ final class StreamingSilenceBypassTests: XCTestCase {
         XCTAssertFalse(shouldCancel(held: 0.15, captured: 0.55, streamText: true))
     }
 
+    func testQuietShortDictationWithReleaseTailIsNotCancelled() {
+        XCTAssertFalse(shouldCancel(held: 0.45, captured: 0.85))
+    }
+
     func testFloorBoundary() {
-        XCTAssertTrue(shouldCancel(held: floor - 0.01, captured: floor + 0.39))
-        XCTAssertTrue(shouldCancel(held: floor, captured: floor + 0.4))
-        XCTAssertFalse(shouldCancel(held: floor + 0.01, captured: floor + 0.41))
+        XCTAssertTrue(shouldCancel(held: 0.29, captured: 0.69))
+        XCTAssertFalse(shouldCancel(held: 0.3, captured: 0.7))
+        XCTAssertFalse(shouldCancel(held: nil, captured: 0.2))
     }
 
     func testBufferedSecondsSumsFrames() {

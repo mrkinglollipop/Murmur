@@ -939,6 +939,130 @@ final class MicHealthTests: XCTestCase {
     }
 
     @MainActor
+    func testQuietShortHoldSavesTheAudioCapturedAfterRelease() async throws {
+        let clock = MicHealthTestClock()
+        let hooks = AudioRecorder.MicCaptureTestHooks(schedule: clock.schedule, now: { clock.date })
+        let recorder = AudioRecorder(micCaptureTestHooks: hooks)
+        isolateHintRecorder(recorder)
+        let pipeline = recorder.asrSelector.pipeline
+        let logged = expectation(description: "quiet short take retained in History")
+        var audioPath: String?
+        pipeline.onTranscriptionLogged = { _, _, _, path, _, _ in
+            audioPath = path
+            logged.fulfill()
+        }
+
+        let token = pipeline.test_holdSnapshot(.unknown)
+        recorder.test_prepareHold(token: token, active: true)
+        recorder.beginMicCaptureForTesting()
+        try deliverFrames(Array(repeating: 0.001, count: 4), hooks: hooks)
+        clock.advance(to: 0.45)
+        recorder.stopRecording()
+        await drainStopQueue()
+        XCTAssertTrue(recorder.test_stopGracePending)
+        try deliverFrames(Array(repeating: 0.004, count: 4), hooks: hooks)
+        clock.advance(to: 0.85)
+        recorder.test_flushStopGrace()
+
+        await fulfillment(of: [logged], timeout: 2)
+        let fileURL = URL(fileURLWithPath: try XCTUnwrap(audioPath))
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let audio = try AVAudioFile(forReading: fileURL)
+        XCTAssertEqual(audio.length, 12_800)
+        let samples = try Self.readAllSamples(from: audio)
+        XCTAssertEqual(try XCTUnwrap(samples.last), 0.004, accuracy: 0.000_001)
+    }
+
+    @MainActor
+    func testQuitWaitsForDetachedGeminiTakeUntilAudioReachesHistory() async throws {
+        let ending = expectation(description: "Gemini finishing the first take")
+        let session = GeminiLiveTranscriber(apiKey: "fixture", messageSender: { message in
+            if case .string(let json) = message,
+               json.contains("audioStreamEnd") || json.contains("activityEnd") {
+                ending.fulfill()
+            }
+        })
+        try await session.start(beforeReadiness: {
+            session.handleServerEvent(#"{"setupComplete":{}}"#)
+        })
+        let clock = MicHealthTestClock()
+        let hooks = AudioRecorder.MicCaptureTestHooks(schedule: clock.schedule, now: { clock.date })
+        let hud = RecordingHUD(presentsWindows: false)
+        let recorder = AudioRecorder(
+            micCaptureTestHooks: hooks, streamingCoordinator: StreamingCoordinator(geminiSession: session), hud: hud
+        )
+        isolateHintRecorder(recorder)
+        let pipeline = recorder.asrSelector.pipeline
+        pipeline.cleanupEnabled = false
+        let audioSaved = expectation(description: "first take saved to History")
+        var firstPath: String?
+        pipeline.onTranscriptionLogged = { text, engineID, _, path, failed, _ in
+            XCTAssertEqual(text, "Keep the first take.")
+            XCTAssertEqual(engineID, "cloud:gemini-streaming")
+            XCTAssertFalse(failed)
+            XCTAssertTrue(recorder.hasTakeInFlight, "History delivery is part of the take")
+            firstPath = path
+            if let path {
+                do {
+                    try RecordingRetention.removeRecording(at: path)
+                    XCTFail("The live recording could be deleted before History finished")
+                } catch RecordingRetention.RemovalError.inUse {
+                    // The recording stays protected until the take finishes.
+                } catch {
+                    XCTFail("Expected the recording to be in use, got \(error)")
+                }
+            }
+            audioSaved.fulfill()
+        }
+        defer {
+            if let firstPath { try? FileManager.default.removeItem(atPath: firstPath) }
+            session.cancel()
+        }
+
+        let first = pipeline.test_holdSnapshot(.unknown)
+        recorder.test_prepareHold(token: first, active: true)
+        recorder.beginMicCaptureForTesting()
+        hud.claimHold(first)
+        hud.show()
+        try deliverFrames(Array(repeating: 0.05, count: 8), hooks: hooks)
+        clock.advance(to: 0.8)
+        recorder.stopRecording()
+        await drainStopQueue()
+        recorder.test_flushStopGrace()
+        await fulfillment(of: [ending], timeout: 2)
+
+        let second = pipeline.test_holdSnapshot(.unknown)
+        pipeline.markHoldAbandoned(first)
+        recorder.test_prepareHold(token: second, active: true)
+        recorder.beginMicCaptureForTesting()
+        hud.claimHold(second)
+        hud.show()
+        clock.advance(to: 0.95)
+        recorder.stopRecording()
+        await drainStopQueue()
+        recorder.test_flushStopGrace()
+        await drainStopQueue()
+        XCTAssertFalse(hud.isProcessing)
+        XCTAssertFalse(recorder.test_stopGracePending)
+        XCTAssertTrue(recorder.hasTakeInFlight, "The first take is still waiting for Gemini")
+
+        session.handleServerEvent(#"{"serverContent":{"inputTranscription":{"text":"Keep the first take."},"turnComplete":true}}"#)
+        await fulfillment(of: [audioSaved], timeout: 3)
+        await drainStopQueue()
+        let url = URL(fileURLWithPath: try XCTUnwrap(firstPath))
+        XCTAssertEqual(try AVAudioFile(forReading: url).length, 12_800)
+        XCTAssertFalse(recorder.hasTakeInFlight)
+        XCTAssertNoThrow(try RecordingRetention.removeRecording(at: url.path))
+    }
+
+    @MainActor
+    private func drainStopQueue() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
+    @MainActor
     func testRecorderSkipsConsecutiveLowHintsThenAllowsOneAfterCooldown() throws {
         let clock = MicHealthTestClock()
         let hooks = AudioRecorder.MicCaptureTestHooks(schedule: clock.schedule, now: { clock.date })

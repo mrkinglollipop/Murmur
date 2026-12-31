@@ -95,22 +95,6 @@ final class StreamingCoordinator {
     /// Minimum extension beyond finalize before treating snapshot as real tail.
     static let snapshotTailRecoveryMinChars: Int = 3
 
-    /// A short silent gesture can accumulate more than this much audio
-    /// during the release tail. Use held time, and keep real speech crossing
-    /// release or quiet longer holds eligible for recovery.
-    static let silenceCancelMaxHeldSeconds: TimeInterval = 0.5
-
-    static func shouldTakeSilenceCancel(
-        everHadStreamText: Bool,
-        heldSeconds: TimeInterval?,
-        bufferedSeconds: TimeInterval,
-        hadSpeech: Bool
-    ) -> Bool {
-        guard !everHadStreamText else { return false }
-        return bufferedSeconds == 0
-            || (!hadSpeech && (heldSeconds ?? bufferedSeconds) <= silenceCancelMaxHeldSeconds)
-    }
-
     /// Total captured seconds across PCM buffers (frames ÷ sample rate).
     static func bufferedSeconds(_ buffers: [AVAudioPCMBuffer]) -> TimeInterval {
         buffers.reduce(0) { total, buf in
@@ -665,6 +649,20 @@ final class StreamingCoordinator {
     }
 
     // MARK: - Stop (xAI)
+
+    /// Match the recorder's tap policy. A quiet intentional hold with PCM
+    /// must reach finalize or batch recovery even if no draft has arrived.
+    static func shouldTakeSilenceCancel(
+        everHadStreamText: Bool,
+        heldSeconds: TimeInterval?,
+        bufferedSeconds: TimeInterval,
+        hadSpeech: Bool
+    ) -> Bool {
+        guard !everHadStreamText else { return false }
+        return bufferedSeconds == 0 || AudioRecorder.shouldDiscardAccidentalTap(
+            holdDuration: heldSeconds, streamTextEver: everHadStreamText, hadSpeech: hadSpeech
+        )
+    }
 
     struct CloudStopContext {
         let duration: TimeInterval
