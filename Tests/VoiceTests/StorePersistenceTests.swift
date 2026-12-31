@@ -343,8 +343,10 @@ final class StorePersistenceTests: XCTestCase {
         let file = indexDirectory.appendingPathComponent("history.json")
         let oldestAudio = recordings.appendingPathComponent("old.caf")
         let currentAudio = recordings.appendingPathComponent("current.caf")
+        let unlinkedAudio = recordings.appendingPathComponent("unlinked.caf")
         try Data([1, 2, 3]).write(to: oldestAudio)
         try Data([4, 5, 6]).write(to: currentAudio)
+        try Data([7, 8, 9]).write(to: unlinkedAudio)
         let oldest = HistoryEntry(text: "Retry later.", engine: "fixture", injected: false,
                                   audioPath: oldestAudio.path, failed: true)
         let original = (0..<999).map { _ in
@@ -364,7 +366,8 @@ final class StorePersistenceTests: XCTestCase {
 
         let protect = store.protectedAudioPathsSnapshot()
         XCTAssertTrue(protect.contains(RecordingRetention.normalizedPath(oldestAudio.path)))
-        RecordingRetention.pruneNow(keepPaths: protect, maxCount: 1)
+        RecordingRetention.pruneNow(keepPaths: protect, maxCount: 0, maxBytes: 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unlinkedAudio.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: oldestAudio.path))
 
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: indexDirectory.path)
