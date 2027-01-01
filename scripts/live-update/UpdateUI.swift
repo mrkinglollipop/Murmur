@@ -106,7 +106,7 @@ enum UpdateUI {
             for tree in trees {
                 guard let install = control(tree, role: kAXButtonRole, title: "Install Update") else { continue }
                 let text = tree.map(label)
-                guard text.contains(where: { $0.contains(arguments[2]) && $0.contains("available") }) else {
+                guard text.contains(where: { $0.contains("Murmur \(arguments[2]) is now available") }) else {
                     throw DriverError("Found Install Update, but cannot verify the offered version: \(Array(text.prefix(40)))")
                 }
                 stdoutLine(text.filter { $0.contains("available") }.joined(separator: "\n"))

@@ -14,7 +14,8 @@ live=scripts/live-dictation
 driver_app="$work/LiveDictationDriver.app"
 driver="$driver_app/Contents/MacOS/Driver"
 downloads=https://github.com/mrkinglollipop/Murmur-updates/releases/download
-old=0.1.60 new=0.1.61
+old=${UPDATE_FROM:-}
+new=${UPDATE_TO:-}
 pid=
 stream=
 mount=
@@ -51,6 +52,28 @@ cleanup() {
 trap cleanup EXIT
 test ! -e "$install" && test ! -e "$profile" || fail "Existing install or profile on guest"
 
+stage="select public releases"
+if [[ -z "$old" || -z "$new" ]]; then
+    pair=$(gh api --paginate --slurp repos/mrkinglollipop/Murmur-updates/releases |
+        jq -er '[.[][] | select(.draft == false and .prerelease == false)
+            | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+            | . as $release
+            | select(any(.assets[]; .name == ("Murmur-" + ($release.tag_name | ltrimstr("v")) + ".dmg")))
+            ] | sort_by(.published_at) | .[-2:] | select(length == 2)
+            | map(.tag_name | ltrimstr("v")) | @tsv')
+    IFS=$'\t' read -r previous latest <<< "$pair"
+    old=${old:-$previous}
+    new=${new:-$latest}
+fi
+semver='^[0-9]+\.[0-9]+\.[0-9]+$'
+[[ "$old" =~ $semver && "$new" =~ $semver ]] || fail "Use versions such as 0.1.60 (without v)"
+python3 - "$old" "$new" <<'PY' || fail "The starting version must be lower than the offered version"
+import sys
+old, new = (tuple(map(int, version.split("."))) for version in sys.argv[1:])
+sys.exit(old >= new)
+PY
+echo "Public update under test: $old -> $new"
+
 mkdir -p "$(dirname "$driver")"
 cat > "$driver_app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -83,6 +106,7 @@ for fixture in sentence second; do
 done
 
 plist() { /usr/libexec/PlistBuddy -c "Print $2" "$1/Contents/Info.plist"; }
+short_version() { plist "$1" CFBundleShortVersionString; }
 version() { printf '%s (%s)\n' "$(plist "$1" CFBundleShortVersionString)" "$(plist "$1" CFBundleVersion)"; }
 attach() {
     mkdir -p "$work/mount-$1"
@@ -98,7 +122,8 @@ for v in "$old" "$new"; do
 done
 shasum -a 256 "$work/$old.dmg" "$work/$new.dmg"
 attach "$old"
-test "$(version "$mount/Murmur.app")" = "$old (61)"
+test "$(short_version "$mount/Murmur.app")" = "$old"
+old_build=$(plist "$mount/Murmur.app" CFBundleVersion)
 ditto "$mount/Murmur.app" "$install"
 detach
 codesign --verify --deep --strict --verbose=2 "$install"
@@ -112,7 +137,7 @@ defaults write "$domain" voice.onboardingComplete -bool true
 defaults write "$domain" voice.settings.activationKey -string rightOption
 defaults write "$domain" voice.settings.selectedLocalModel -string appleSpeech
 defaults write "$domain" voice.settings.selectedLanguage -string en
-defaults write "$domain" whatsNew.lastSeenBuild -string 61
+defaults write "$domain" whatsNew.lastSeenBuild -string "$old_build"
 for key in useCloudEngine useSelfHostedServer playDictationSound voiceIsolation; do
     defaults write "$domain" "voice.settings.$key" -bool false
 done
@@ -174,7 +199,7 @@ confirmed=0
 while ((SECONDS - start < 180)); do
     candidate=$(running)
     if [[ $candidate =~ ^[0-9]+$ && $candidate != "$old_pid" ]] &&
-        ! kill -0 "$old_pid" 2>/dev/null && [[ $(version "$install") == "$new (62)" ]]; then
+        ! kill -0 "$old_pid" 2>/dev/null && [[ $(short_version "$install") == "$new" ]]; then
         pid=$candidate
         break
     fi
@@ -189,7 +214,7 @@ while ((SECONDS - start < 180)); do
     fi
     sleep 0.5
 done
-[[ "$pid" != "$old_pid" ]] || fail "Sparkle did not replace the old PID with a running $new (62) within 180 seconds"
+[[ "$pid" != "$old_pid" ]] || fail "Sparkle did not replace the old PID with a running $new within 180 seconds"
 echo "PASS automatic relaunch: $old_pid → $pid at $image ($(version "$install")); no second launch request."
 codesign --verify --deep --strict --verbose=2 "$install"
 codesign -dv --verbose=4 "$install" 2> "$evidence/installed-signature.txt"
@@ -214,7 +239,8 @@ test "$(running)" = "$pid"
 
 stage="compare installed app with the public $new DMG"
 attach "$new"
-test "$(version "$mount/Murmur.app")" = "$new (62)"
+test "$(short_version "$mount/Murmur.app")" = "$new"
+test "$(version "$install")" = "$(version "$mount/Murmur.app")"
 codesign --verify --deep --strict --verbose=2 "$mount/Murmur.app"
 codesign -dv --verbose=4 "$mount/Murmur.app" 2> "$evidence/public-dmg-signature.txt"
 diff -qr "$mount/Murmur.app" "$install"
