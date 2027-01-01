@@ -103,15 +103,17 @@ started = subprocess.check_output(
 print(datetime.strptime(started.strip(), "%a %b %d %H:%M:%S %Y").astimezone().isoformat())
 PY
 )
-# Poll for the live tap before injecting the first edge.
+# AppDelegate starts a HID tap labelled with its initial fn/Globe default,
+# then applies the saved activation key without restarting that tap.
+# The first actual Right Option edges below verify the effective setting.
 for ((n=0; n<30; n++)); do
-    if [[ -f "$debug_log" ]] && grep -q 'TAP INSTALLED.*Right Option' "$debug_log"; then break; fi
+    if [[ -f "$debug_log" ]] && grep -q 'TAP INSTALLED' "$debug_log"; then break; fi
     kill -0 "$pid"
     sleep 0.5
 done
 if [[ "$n" == 30 ]]; then
     if [[ -f "$debug_log" ]]; then grep -E 'TAP INSTALL' "$debug_log" || true; fi
-    echo "::error::Murmur did not install the Right Option HID tap."
+    echo "::error::Murmur did not install its HID tap."
     exit 1
 fi
 open -a TextEdit "$work/target.txt"
@@ -152,6 +154,8 @@ echo "Scenario: sentence with release at the end of pineapple"
 recordings > "$work/before-sentence"
 "$driver" hold "$work/sentence.wav"
 match_saved sentence "$work/before-sentence"
+grep -q 'rightOption DOWN' "$debug_log"
+grep -q 'rightOption RELEASE' "$debug_log"
 bash "$oracle"
 if [[ "$speech" == 0 ]]; then
     # Commit TextEdit's actual text to the already-open plain text document.

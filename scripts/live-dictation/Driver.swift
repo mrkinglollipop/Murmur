@@ -3,6 +3,7 @@ import AVFoundation
 import CoreAudio
 import CoreGraphics
 import Darwin
+import Dispatch
 import Foundation
 import Metal
 import Speech
@@ -121,7 +122,7 @@ enum HIDPoster {
     }
 
     static func flagsHex(_ flags: CGEventFlags) -> String {
-        String(format: "0x%llx", flags.rawValue)
+        "0x" + String(flags.rawValue, radix: 16)
     }
 }
 
@@ -603,13 +604,13 @@ enum Driver {
     // MARK: quit
 
     static func quit() throws {
-        let installedURL = URL(
+        let installedComponents = URL(
             fileURLWithPath: murmurBundlePath,
             isDirectory: true
-        ).standardizedFileURL
+        ).standardizedFileURL.pathComponents
         let matches = NSWorkspace.shared.runningApplications.filter { app in
             guard let bundleURL = app.bundleURL else { return false }
-            return bundleURL.standardizedFileURL.path == installedURL.path
+            return bundleURL.standardizedFileURL.pathComponents == installedComponents
         }
 
         guard let app = matches.first else {
@@ -671,7 +672,7 @@ enum Driver {
                 )
             }
         }
-        usleep(20_000)
+        _ = usleep(20_000)
         try HIDPoster.postKey(
             keyCode: keyCode,
             flags: .maskCommand,
