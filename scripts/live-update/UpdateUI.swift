@@ -16,8 +16,14 @@ enum UpdateUI {
         return [element] + children.flatMap { descendants($0, depth: depth + 1) }
     }
 
-    static func press(_ element: AXUIElement, _ label: String) throws {
+    static func press(_ element: AXUIElement, _ label: String, mayTerminate: Bool = false) throws {
         let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
+        if mayTerminate && result == .cannotComplete {
+            // The host may exit while replying to AX. Do not click again or
+            // treat this as success: the caller must see a new installed PID.
+            stdoutLine("AXPress \(label): no reply; waiting for verified relaunch")
+            return
+        }
         guard result == .success else {
             throw DriverError("AXPress \(label) failed: \(result.rawValue)")
         }
@@ -90,7 +96,7 @@ enum UpdateUI {
             if command == "confirm" {
                 for tree in trees {
                     if let button = control(tree, role: kAXButtonRole, title: "Install and Relaunch") {
-                        try press(button, "Install and Relaunch")
+                        try press(button, "Install and Relaunch", mayTerminate: true)
                         return
                     }
                 }
