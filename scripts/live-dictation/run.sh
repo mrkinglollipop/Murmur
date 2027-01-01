@@ -248,9 +248,15 @@ fi
 
 echo "Scenario: consecutive takes followed immediately by normal quit"
 recordings > "$work/before-pair"
+quit_method=${LIVE_QUIT_METHOD:-quit}
+if [[ "$quit_method" == quit-keyboard ]]; then
+    # Make Murmur the keyboard target before the takes. A background driver
+    # cannot reliably steal focus from TextEdit after the final key release.
+    open "$install"
+fi
 "$driver" hold "$work/first.wav"
 "$driver" hold "$work/second.wav"
-"$driver" "${LIVE_QUIT_METHOD:-quit}"
+"$driver" "$quit_method"
 # No wait for History before requesting quit; the app must settle both takes.
 start_quit=$SECONDS
 while (( SECONDS - start_quit < 10 )); do
