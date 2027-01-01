@@ -77,6 +77,10 @@ streaming. The default run does not exercise Cohere; a manual run can select
 Cohere Nano. Keep the signed-app smoke check for the release. A runner setup
 failure is not a dictation pass.
 
+**Public update smoke test:** Run [macOS Public Update](.github/workflows/macos-public-update.yml)
+after publishing: it uses the live public Sparkle feed. In Actions, set `from` and `to`,
+or leave them blank to test the second-newest public release updating to the newest.
+
 Offline encode check (Linux-safe):
 `bash scripts/test-oracle-dictation-start-helpers.sh` → `ORACLE OK`.
 

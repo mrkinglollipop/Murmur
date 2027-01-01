@@ -1,0 +1,58 @@
+name: macOS Public Update
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: Starting version (blank uses the second-newest public release)
+        type: string
+      to:
+        description: Offered version (blank uses the newest public release)
+        type: string
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/macos-public-update.yml'
+      - 'scripts/live-update/**'
+
+permissions:
+  contents: read
+
+jobs:
+  public-update:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xcode-27 # Free standard Apple Silicon runner.
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Prepare the disposable desktop and virtual microphone
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          csrutil status
+          stat -f 'Console user: %Su' /dev/console
+          launchctl print "gui/$(id -u)" > /dev/null
+          sudo -n xcode-select --switch /Applications/Xcode_27.2.app/Contents/Developer
+          command -v ffmpeg || brew install ffmpeg
+          brew install --cask blackhole-2ch
+          python3 -m venv "$RUNNER_TEMP/live-update-venv"
+          "$RUNNER_TEMP/live-update-venv/bin/python" -m pip install --only-binary=:all: numpy
+          echo "$RUNNER_TEMP/live-update-venv/bin" >> "$GITHUB_PATH"
+      - name: Update signed Murmur through its public feed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPDATE_FROM: ${{ inputs.from }}
+          UPDATE_TO: ${{ inputs.to }}
+        run: bash scripts/live-update/run.sh 2>&1 | tee "$RUNNER_TEMP/public-update.log"
+      - name: Upload public update evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: public-update-evidence
+          path: |
+            ${{ runner.temp }}/public-update.log
+            ${{ runner.temp }}/public-update-evidence/
+          retention-days: 7
