@@ -113,23 +113,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
 
     private static var isQuitHandlerInstalled = false
 
+    private enum QuitState { case idle, preparing(sheetDeadline: TimeInterval), ready }
+    private var quitState = QuitState.idle
+
     @objc private func handleQuitAppleEvent(
         _ event: NSAppleEventDescriptor,
         withReplyEvent reply: NSAppleEventDescriptor
     ) {
+        requestQuit(nil)
+    }
+
+    @objc private func requestQuit(_ sender: Any?) {
+        guard case .idle = quitState else { return }
+        quitState = .preparing(sheetDeadline: ProcessInfo.processInfo.systemUptime + 2)
         QuitRequest.dismissBlockingUI()
-        // Deferred a turn so an aborted `runModal()` unwinds before terminate.
-        DispatchQueue.main.async { NSApp.terminate(nil) }
+        // Keep AppKit in its normal event loop until stop, transcription and
+        // History can run. Returning .terminateLater would start a modal loop.
+        if let recorder = activationController?.audioRecorder, recorder.hasTakeInFlight {
+            recorder.stopRecording()
+        }
+        waitForTakeToFinish {
+            self.quitState = .ready
+            NSApp.terminate(nil)
+            // AppKit can still refuse (for example an unrelated system dialog).
+            // A later Quit must perform its own recording check.
+            self.quitState = .idle
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let recorder = activationController?.audioRecorder, recorder.hasTakeInFlight else {
-            return .terminateNow
+        switch quitState {
+        case .ready: return .terminateNow
+        case .preparing: return .terminateCancel
+        case .idle:
+            guard activationController?.audioRecorder.hasTakeInFlight == true else {
+                return .terminateNow
+            }
+            requestQuit(sender)
+            return .terminateCancel
         }
-        // A hold still being captured is released so it becomes a take.
-        recorder.stopRecording()
-        waitForTakeToFinish { NSApp.reply(toApplicationShouldTerminate: true) }
-        return .terminateLater
     }
 
     /// Sparkle: hold the relaunch until the current take is saved.
@@ -159,11 +181,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         let start = ProcessInfo.processInfo.systemUptime
         var limit = TakeQuitGate.timeout
         func poll() {
+            let now = ProcessInfo.processInfo.systemUptime
             let busy = activationController?.audioRecorder.hasTakeInFlight ?? false
             // Preserve room for cleanup and saving after the worker finishes.
             limit = max(limit, TakeQuitGate.waitLimit(decodeBudget: CohereEngine.pendingDecodes.longest))
+            // Ending a SwiftUI sheet updates its binding and the window on
+            // different turns. Recheck the recording on that last turn too.
+            let waitingOnSheet: Bool
+            if case let .preparing(sheetDeadline) = quitState {
+                waitingOnSheet = now < sheetDeadline && QuitRequest.hasBlockingUI
+            } else {
+                waitingOnSheet = false
+            }
             if TakeQuitGate.shouldKeepWaiting(takeInFlight: busy,
-                    elapsed: ProcessInfo.processInfo.systemUptime - start, limit: limit) {
+                    elapsed: now - start, limit: limit) || waitingOnSheet {
                 DispatchQueue.main.asyncAfter(deadline: .now() + TakeQuitGate.pollInterval) {
                     MainActor.assumeIsolated { poll() }
                 }
@@ -607,9 +638,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(
             withTitle: "Quit Murmur",
-            action: #selector(NSApplication.terminate(_:)),
+            action: #selector(requestQuit(_:)),
             keyEquivalent: "q"
-        )
+        ).target = self
         appMenuItem.submenu = appMenu
 
         // Standard Edit menu. A nib-less AppKit app has NO Edit menu by
@@ -774,7 +805,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         update.target = updater
         update.isEnabled = updatesEnabled
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Murmur", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit Murmur", action: #selector(requestQuit(_:)), keyEquivalent: "q").target = target
         return menu
     }
 
@@ -1038,8 +1069,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
 
 /// Ends whatever UI would make AppKit cancel a programmatic quit.
 enum QuitRequest {
+    static let willDismissBlockingUI = Notification.Name("MurmurWillDismissBlockingQuitUI")
+
+    @MainActor
+    static var hasBlockingUI: Bool {
+        NSApp.modalWindow != nil || NSApp.windows.contains { $0.attachedSheet != nil }
+    }
+
     @MainActor
     static func dismissBlockingUI() {
+        NotificationCenter.default.post(name: willDismissBlockingUI, object: nil)
         for window in NSApp.windows {
             if let sheet = window.attachedSheet {
                 window.endSheet(sheet, returnCode: .abort)

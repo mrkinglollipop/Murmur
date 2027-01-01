@@ -100,6 +100,11 @@ struct RootView: View {
                 showWhatsNew = true
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: QuitRequest.willDismissBlockingUI)) { _ in
+            // Ending the AppKit sheet alone doesn't clear SwiftUI's binding.
+            // Quit should close the sheet without marking the notes as read.
+            showWhatsNew = false
+        }
         .sheet(isPresented: $showWhatsNew) {
             WhatsNewSheetView(
                 releases: WhatsNewStore.releasesToPresent(),
