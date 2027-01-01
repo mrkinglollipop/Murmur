@@ -55,9 +55,13 @@ enum UpdateUI {
                 if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { break }
                 Thread.sleep(forTimeInterval: 0.1)
             }
-            guard let bar: AXUIElement = attribute(root, kAXMenuBarAttribute),
-                  let appMenu: AXUIElement = (attribute(bar, kAXChildrenAttribute) as [AXUIElement]?)?.first else {
-                throw DriverError("Cannot find the installed app's application menu")
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  let bar: AXUIElement = attribute(root, kAXMenuBarAttribute) else {
+                throw DriverError("Installed Murmur did not become frontmost with a menu bar")
+            }
+            let menus: [AXUIElement] = attribute(bar, kAXChildrenAttribute) ?? []
+            guard let appMenu = menus.first(where: { (attribute($0, kAXTitleAttribute) as String?) == "Murmur" }) else {
+                throw DriverError("Cannot find the Murmur application menu: \(menus.map(label))")
             }
             let title = "Check for Updates…"
             _ = AXUIElementPerformAction(appMenu, kAXPressAction as CFString)
