@@ -49,5 +49,7 @@ checks. Full icon verification requires macOS (`sips` + `iconutil`).
 
 **CI:** [macOS Verify](.github/workflows/macos-verify.yml) runs the unsigned
 build, VoiceTests, and offline checks on a standard Apple Silicon runner.
-Linux cannot run the Mac build locally. Signing and the live product check
-stay on the Mac Studio.
+Linux cannot run the Mac build locally. Signing and the signed-app smoke check
+stay on the release Mac; the hosted workflows run the unsigned verification and
+macOS Live Dictation. See [`scripts/README.md`](scripts/README.md) for the
+Publishing Mac checklist.

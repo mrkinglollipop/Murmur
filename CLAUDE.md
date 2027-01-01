@@ -64,7 +64,9 @@ bash scripts/oracle-dictation-start.sh
 
 **Hosted live dictation:** [macOS Live Dictation](.github/workflows/macos-live-dictation.yml)
 runs on a standard Apple Silicon runner for recording- and quit-path PRs, or on demand
-from Actions → macOS Live Dictation → Run workflow. It uses the installed,
+from Actions → macOS Live Dictation → Run workflow. **Before publishing, run it
+manually on the exact release commit (`app_ref` = full commit SHA) and require a
+pass; it replaces a person's test dictation.** It uses the installed,
 ad-hoc-signed build and actual HID events with a BlackHole virtual microphone.
 It checks the hold oracle, waveform content through the final words (including
 a short, quiet take), and two back-to-back takes saved after normal quit.
@@ -74,8 +76,9 @@ asset, the sentence must also appear in a focused editor.
 This is not proof of the Developer ID build, permission prompts, physical
 microphones (including built-in voice processing), the fn/Globe key, or cloud
 streaming. The default run does not exercise Cohere; a manual run can select
-Cohere Nano. Keep the signed-app smoke check for the release. A runner setup
-failure is not a dictation pass.
+Cohere Nano. Keep the signed-app smoke check for the release: the hosted pass
+replaces a person's test dictation, not that check. A runner setup failure is
+not a dictation pass.
 
 **Public update smoke test:** Run [macOS Public Update](.github/workflows/macos-public-update.yml)
 after publishing: it uses the live public Sparkle feed. In Actions, set `from` and `to`,
