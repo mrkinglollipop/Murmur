@@ -48,6 +48,7 @@ func printUsage() -> Never {
       Driver hold <wav> [quiet|normal]
       Driver speech
       Driver quit
+      Driver quit-keyboard
       Driver save-text
     """)
     exit(64)
@@ -603,7 +604,7 @@ enum Driver {
 
     // MARK: quit
 
-    static func quit() throws {
+    static func quit(useKeyboard: Bool = false) throws {
         let installedComponents = URL(
             fileURLWithPath: murmurBundlePath,
             isDirectory: true
@@ -630,6 +631,23 @@ enum Driver {
         }
 
         let pid = app.processIdentifier
+        if useKeyboard {
+            try HIDPoster.requirePostEventAccess()
+            _ = app.activate()
+            for _ in 0..<40 {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { break }
+                Thread.sleep(forTimeInterval: 0.025)
+            }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                throw DriverError("Murmur did not become frontmost for Cmd-Q (pid \(pid))")
+            }
+            let source = try HIDPoster.makeSource()
+            let keyCode: CGKeyCode = 12 // Q
+            try HIDPoster.postKey(keyCode: keyCode, flags: .maskCommand, isDown: true, source: source)
+            try HIDPoster.postKey(keyCode: keyCode, flags: .maskCommand, isDown: false, source: source)
+            stdoutLine("QUIT sent Cmd-Q to foreground Murmur pid=\(pid)")
+            return
+        }
         guard app.terminate() else {
             throw DriverError(
                 "NSRunningApplication.terminate() returned false for pid \(pid) at \(murmurBundlePath)"
@@ -727,6 +745,10 @@ do {
     case "quit":
         try requireNoArguments(commandArguments, command: command)
         try Driver.quit()
+        exit(0)
+    case "quit-keyboard":
+        try requireNoArguments(commandArguments, command: command)
+        try Driver.quit(useKeyboard: true)
         exit(0)
     case "save-text":
         try requireNoArguments(commandArguments, command: command)

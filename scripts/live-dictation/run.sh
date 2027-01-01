@@ -71,7 +71,8 @@ codesign --force --deep --sign - "$built"
 sudo -n ditto "$built" "$install"
 codesign --verify --deep --strict "$install"
 /usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$install/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$install/Contents/Info.plist"
+build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$install/Contents/Info.plist")
+echo "Build: $build"
 bash "$tools/permissions.sh"
 
 # The cask installs the official driver package. Its reboot suggestion is not
@@ -99,6 +100,9 @@ defaults write "$domain" voice.onboardingComplete -bool true
 defaults write "$domain" voice.settings.activationKey -string rightOption
 defaults write "$domain" voice.settings.selectedLocalModel -string "$engine"
 defaults write "$domain" voice.settings.selectedLanguage -string en
+if [[ ${LIVE_DISMISS_RELEASE_NOTES:-0} == 1 ]]; then
+    defaults write "$domain" whatsNew.lastSeenBuild -string "$build"
+fi
 for key in useCloudEngine useSelfHostedServer playDictationSound voiceIsolation; do
     defaults write "$domain" "voice.settings.$key" -bool false
 done
@@ -224,18 +228,19 @@ echo "Scenario: consecutive takes followed immediately by normal quit"
 recordings > "$work/before-pair"
 "$driver" hold "$work/first.wav"
 "$driver" hold "$work/second.wav"
-"$driver" quit
+"$driver" "${LIVE_QUIT_METHOD:-quit}"
 # No wait for History before requesting quit; the app must settle both takes.
-for ((n=0; n<225; n++)); do
+start_quit=$SECONDS
+while (( SECONDS - start_quit < 10 )); do
     if ! kill -0 "$pid" 2>/dev/null; then break; fi
-    if [[ "$n" == 8 ]]; then snapshot_quit; fi
-    sleep 1
+    sleep 0.1
 done
 if kill -0 "$pid" 2>/dev/null; then
-    echo "::error::Murmur did not complete a normal quit."
+    echo "::error::Murmur did not complete a normal quit in 10 seconds."
+    snapshot_quit
     exit 1
 fi
-echo "PASS normal quit: installed Murmur pid=$pid exited after approximately ${n}s."
+echo "PASS normal quit: installed Murmur pid=$pid exited within $((SECONDS - start_quit + 1))s."
 recordings > "$work/after-pair"
 comm -13 "$work/before-pair" "$work/after-pair" > "$work/pair"
 # Assert exact installed-process identity and newest hold after the process
@@ -258,13 +263,14 @@ ORACLE_DICTATION_LOG_FILE="$work/audio-log.json" ORACLE_DICTATION_PID="$pid" \
     ORACLE_DICTATION_LAUNCH_TIME="$launch" bash "$oracle"
 python3 - "$data/history.json" "$work" "$tools/audio.py" <<'PY'
 import json
+from collections import Counter
 from pathlib import Path
 import subprocess
 import sys
 
 history_path, work, comparator = map(Path, sys.argv[1:])
 history = json.loads(history_path.read_text())
-linked = {entry.get("audioPath") for entry in history if entry.get("kind", "Dictation") == "Dictation"}
+linked = Counter(entry.get("audioPath") for entry in history if entry.get("kind", "Dictation") == "Dictation")
 captures = (work / "pair").read_text().splitlines()
 if len(captures) != 2:
     sys.exit(f"Expected two distinct CAFs after quit, found {len(captures)}.")
@@ -280,7 +286,7 @@ for fixture in ("first", "second"):
             matches.append(path)
         elif result.returncode != 1:
             sys.exit(result.stderr or result.stdout)
-    if len(matches) != 1 or matches[0] not in linked:
+    if len(matches) != 1 or linked[matches[0]] != 1:
         sys.exit(f"{fixture}: no unique content match linked by History after quit.")
     captures.remove(matches[0])
     print(f"PASS {fixture}: waveform through last word and History link survived normal quit.")

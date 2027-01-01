@@ -37,12 +37,20 @@ on:
         description: Try Cohere Nano on the hosted GPU instead of Apple Speech
         type: boolean
         default: false
+      dismiss_release_notes:
+        description: Start as if What's New has already been read
+        type: boolean
+        default: false
+      keyboard_quit:
+        description: Press Cmd-Q in Murmur instead of asking Launch Services
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.app_ref || github.ref }}-${{ inputs.cohere }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.app_ref || github.ref }}-${{ inputs.cohere }}-${{ inputs.dismiss_release_notes }}-${{ inputs.keyboard_quit }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -100,6 +108,8 @@ jobs:
         env:
           LIVE_PAIR_ONLY: ${{ inputs.pair_only && '1' || '0' }}
           LIVE_ENGINE: ${{ inputs.cohere && 'cohereTranscribe2Nano' || 'appleSpeech' }}
+          LIVE_DISMISS_RELEASE_NOTES: ${{ inputs.dismiss_release_notes && '1' || '0' }}
+          LIVE_QUIT_METHOD: ${{ inputs.keyboard_quit && 'quit-keyboard' || 'quit' }}
         run: |
           python3 scripts/live-dictation/audio.py self-test
           bash scripts/live-dictation/run.sh "$RUNNER_TEMP/LiveDictationBuild/Build/Products/Release"
