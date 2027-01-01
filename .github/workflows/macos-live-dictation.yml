@@ -3,32 +3,31 @@ name: macOS Live Dictation
 on:
   pull_request:
     paths:
-      - '.github/workflows/macos-live-dictation.yml'
-      - 'scripts/live-dictation/**'
-      - 'scripts/oracle-dictation-start.sh'
+      # Harness changes are tested with workflow_dispatch, not on unrelated PRs.
       - 'Sources/Voice/ActivationController.swift'
       - 'Sources/Voice/AppDelegate.swift'
       - 'Sources/Voice/AppleSpeechEngine.swift'
       - 'Sources/Voice/ASREngineSelector.swift'
       - 'Sources/Voice/AudioRecorder.swift'
+      - 'Sources/Voice/CohereEngine.swift'
+      - 'Sources/Voice/EngineRoute.swift'
       - 'Sources/Voice/FnActivationLogic.swift'
       - 'Sources/Voice/HotkeyController.swift'
+      - 'Sources/Voice/MicHealth.swift'
+      - 'Sources/Voice/RecordingHUD.swift'
       - 'Sources/Voice/RecordingRetention.swift'
       - 'Sources/Voice/StreamingCoordinator.swift'
       - 'Sources/Voice/TextInjector.swift'
       - 'Sources/Voice/TranscriptionPipeline.swift'
       - 'Sources/Voice/UI/HistoryStore.swift'
+      - 'Sources/Voice/UI/RootView.swift'
       - 'Sources/Voice/UI/SettingsStore.swift'
-      - 'project.yml'
+      - 'Sources/Voice/main.swift'
   workflow_dispatch:
     inputs:
       app_ref:
         description: Exact app commit to build (defaults to this branch)
         type: string
-      quit_diagnostics:
-        description: Add quit tracing to the diagnostic build only
-        type: boolean
-        default: false
       pair_only:
         description: Compare the quit case without the newer capture assertions
         type: boolean
@@ -91,13 +90,8 @@ jobs:
 
       - name: Build the commit under test
         working-directory: app-under-test
-        env:
-          QUIT_DIAGNOSTICS: ${{ inputs.quit_diagnostics && '1' || '0' }}
         run: |
           git show -s --format='%H %s'
-          if [[ "$QUIT_DIAGNOSTICS" == 1 ]]; then
-            python3 ../scripts/live-dictation/trace-quit.py Sources/Voice/AppDelegate.swift
-          fi
           cp Config/Team.xcconfig.example Config/Team.xcconfig
           xcodegen generate
           xcodebuild -scheme Voice -configuration Release \

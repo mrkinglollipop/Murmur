@@ -63,7 +63,7 @@ bash scripts/oracle-dictation-start.sh
 ```
 
 **Hosted live dictation:** [macOS Live Dictation](.github/workflows/macos-live-dictation.yml)
-runs on a standard Apple Silicon runner for recording-path PRs, or on demand
+runs on a standard Apple Silicon runner for recording- and quit-path PRs, or on demand
 from Actions → macOS Live Dictation → Run workflow. It uses the installed,
 ad-hoc-signed build and actual HID events with a BlackHole virtual microphone.
 It checks the hold oracle, waveform content through the final words (including
@@ -72,9 +72,10 @@ A silent take must not match. When the runner can install the Apple Speech
 asset, the sentence must also appear in a focused editor.
 
 This is not proof of the Developer ID build, permission prompts, physical
-microphones (including built-in voice processing), the fn/Globe key, Cohere,
-or cloud streaming. Keep the signed-app smoke check for the release. A runner
-setup failure is not a dictation pass.
+microphones (including built-in voice processing), the fn/Globe key, or cloud
+streaming. The default run does not exercise Cohere; a manual run can select
+Cohere Nano. Keep the signed-app smoke check for the release. A runner setup
+failure is not a dictation pass.
 
 Offline encode check (Linux-safe):
 `bash scripts/test-oracle-dictation-start-helpers.sh` → `ORACLE OK`.

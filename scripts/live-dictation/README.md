@@ -10,12 +10,13 @@ the two distinct CAFs match their fixtures and are linked from persisted History
 Only synthetic guest data is used. Do not run the installation or permissions
 scripts on a regular Mac.
 
-Use `app_ref` on a manual run to test a specific app commit without merging the
-harness into it. The build prints its commit ID. `pair_only` is for isolating
-quit from the other live capture scenarios. `quit_diagnostics` adds tracing to
-the pre-fix app source during the build and is **not** an exact-commit
-validation. `dismiss_release_notes` and `keyboard_quit` isolate the sheet and
-the source of the quit request respectively.
+The workflow runs automatically only for pull requests that change the listed
+recording or quit-related app files. Run it manually to check harness-only
+changes or an exact release commit. Use `app_ref` to select the app revision
+without merging the harness into it; the build prints that commit ID.
+`pair_only` isolates quit from the other live capture scenarios.
+`dismiss_release_notes` and `keyboard_quit` isolate the sheet and the source
+of the quit request respectively.
 
 By default, the test checks Apple Speech availability. When no asset is
 available, it still checks audio retention and quit, but does not claim text
