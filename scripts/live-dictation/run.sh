@@ -22,6 +22,10 @@ touch "$work/start"
 
 diagnostics() {
     local code=$?
+    if [[ -n ${audio_stream_pid:-} ]]; then
+        kill "$audio_stream_pid" 2>/dev/null || true
+        wait "$audio_stream_pid" 2>/dev/null || true
+    fi
     launchctl unsetenv VOICE_DEBUG || true
     if [[ "$code" != 0 ]]; then
         if [[ -n "${debug_log:-}" && -f "$debug_log" ]]; then
@@ -30,6 +34,9 @@ diagnostics() {
         fi
         /usr/bin/log show --last 5m --style compact --predicate \
             "$predicate" > "$evidence/unified.log" || true
+        if [[ -f ${LIVE_AUDIO_START_LOG:-} ]]; then
+            cp "$LIVE_AUDIO_START_LOG" "$evidence/live-audio-start.log"
+        fi
         tail -100 "$evidence/unified.log" || true
         find "$HOME/Library/Logs/DiagnosticReports" -name 'Murmur-*.ips' -newer "$work/start" \
             -exec head -n 1 {} \; 2>/dev/null || true
@@ -121,6 +128,12 @@ for ((n=0; n<50; n++)); do
     sleep 0.2
 done
 [[ "$pid" =~ ^[0-9]+$ ]]
+export LIVE_AUDIO_START_LOG="$work/live-audio-start.log"
+# `script` gives log stream a terminal so start events reach the driver promptly
+# even while stdout is captured to a file. Filter to the exact installed PID.
+/usr/bin/script -q /dev/null /usr/bin/log stream --style compact --predicate \
+    "$predicate AND category == \"audio\" AND processIdentifier == $pid" > "$LIVE_AUDIO_START_LOG" 2>&1 &
+audio_stream_pid=$!
 launch=$(python3 - "$pid" <<'PY'
 from datetime import datetime
 import subprocess
@@ -145,6 +158,15 @@ if [[ "$n" == 30 ]]; then
     exit 1
 fi
 open -a TextEdit "$work/target.txt"
+for ((n=0; n<40; n++)); do
+    if grep -q 'Timestamp.*Process' "$LIVE_AUDIO_START_LOG"; then break; fi
+    kill -0 "$audio_stream_pid"
+    sleep 0.05
+done
+if [[ "$n" == 40 ]]; then
+    echo "::error::The hosted audio log stream did not start."
+    exit 1
+fi
 
 recordings() {
     if [[ -d "$records" ]]; then

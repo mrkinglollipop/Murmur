@@ -444,7 +444,15 @@ enum Driver {
         let gate = KeyReleaseGate(source: source)
         defer { gate.release(reason: "defer") }
 
+        guard let logPath = ProcessInfo.processInfo.environment["LIVE_AUDIO_START_LOG"] else {
+            throw DriverError("LIVE_AUDIO_START_LOG must point to the installed Murmur's live audio log.")
+        }
+        let startLog = try FileHandle(forReadingFrom: URL(fileURLWithPath: logPath))
+        defer { try? startLog.close() }
+        _ = try startLog.seekToEnd()
+
         gate.markDown()
+        let downAt = ProcessInfo.processInfo.systemUptime
         try HIDPoster.postFlagsChanged(
             keyCode: HIDPoster.rightOptionKeyCode,
             flags: HIDPoster.rightOptionDownFlags,
@@ -455,9 +463,25 @@ enum Driver {
             "PRESS right-option keycode=61 flags=\(HIDPoster.flagsHex(HIDPoster.rightOptionDownFlags))"
         )
 
-        // Give the installed app time to open the microphone after key down,
-        // then play the very first phoneme. This never delays the release edge.
+        // Keep the original pacing, but don't send the first phoneme before
+        // the installed app confirms this hold opened its microphone. A busy
+        // guest can spend more than the quiet lead time just delivering key-down.
         Thread.sleep(forTimeInterval: Double(leadMilliseconds) / 1000.0)
+        let audioStartDeadline = downAt + 2.5
+        var readiness = Data()
+        var microphoneStarted = false
+        repeat {
+            if let chunk = try startLog.read(upToCount: 8192) {
+                readiness.append(chunk)
+            }
+            microphoneStarted = String(decoding: readiness, as: UTF8.self)
+                .contains("AVAudioEngine started — recording")
+            if !microphoneStarted { Thread.sleep(forTimeInterval: 0.01) }
+        } while !microphoneStarted && ProcessInfo.processInfo.systemUptime < audioStartDeadline
+        guard microphoneStarted else {
+            throw DriverError("Murmur didn't confirm microphone start within 2.5s of key-down.")
+        }
+        stdoutLine("PLAYBACK mic ready sinceKeyDown=\(secondsText(ProcessInfo.processInfo.systemUptime - downAt))s")
         // .dataPlayedBack fires when the last audio has been played; release
         // Right Option directly there rather than using a duration estimate.
         let completed = DispatchSemaphore(value: 0)
