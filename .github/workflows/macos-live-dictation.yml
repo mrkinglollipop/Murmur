@@ -21,6 +21,18 @@ on:
       - 'Sources/Voice/UI/SettingsStore.swift'
       - 'project.yml'
   workflow_dispatch:
+    inputs:
+      app_ref:
+        description: Exact app commit to build (defaults to this branch)
+        type: string
+      quit_diagnostics:
+        description: Add quit tracing to the diagnostic build only
+        type: boolean
+        default: false
+      pair_only:
+        description: Compare the quit case without the newer capture assertions
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,6 +49,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.app_ref || github.event.pull_request.head.sha || github.sha }}
+          path: app-under-test
           persist-credentials: false
 
       - name: Set up the hosted test
@@ -56,8 +73,14 @@ jobs:
           echo "$RUNNER_TEMP/live-dictation-venv/bin" >> "$GITHUB_PATH"
 
       - name: Build the commit under test
+        working-directory: app-under-test
+        env:
+          QUIT_DIAGNOSTICS: ${{ inputs.quit_diagnostics && '1' || '0' }}
         run: |
           git show -s --format='%H %s'
+          if [[ "$QUIT_DIAGNOSTICS" == 1 ]]; then
+            python3 ../scripts/live-dictation/trace-quit.py Sources/Voice/AppDelegate.swift
+          fi
           cp Config/Team.xcconfig.example Config/Team.xcconfig
           xcodegen generate
           xcodebuild -scheme Voice -configuration Release \
@@ -65,6 +88,17 @@ jobs:
             CODE_SIGNING_ALLOWED=NO build
 
       - name: Check real capture and normal quit
+        env:
+          LIVE_PAIR_ONLY: ${{ inputs.pair_only && '1' || '0' }}
         run: |
           python3 scripts/live-dictation/audio.py self-test
           bash scripts/live-dictation/run.sh "$RUNNER_TEMP/LiveDictationBuild/Build/Products/Release"
+
+      - name: Upload live diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: live-dictation-diagnostics
+          path: ${{ runner.temp }}/live-dictation-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7

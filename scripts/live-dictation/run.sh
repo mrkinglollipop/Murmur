@@ -4,6 +4,10 @@ set -euo pipefail
 [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && -n ${RUNNER_TEMP:-} ]]
 tools=scripts/live-dictation
 work=$(mktemp -d "$RUNNER_TEMP/live-dictation.XXXXXX")
+evidence="$RUNNER_TEMP/live-dictation-diagnostics"
+mkdir -p "$evidence"
+hold_count=5
+if [[ ${LIVE_PAIR_ONLY:-0} == 1 ]]; then hold_count=2; fi
 domain=com.matt.voice-dictation
 install=/Applications/Murmur.app
 image="$install/Contents/MacOS/Murmur"
@@ -19,15 +23,28 @@ diagnostics() {
     local code=$?
     launchctl unsetenv VOICE_DEBUG || true
     if [[ "$code" != 0 ]]; then
-        if [[ -n "${debug_log:-}" && -f "$debug_log" ]]; then tail -100 "$debug_log" || true; fi
+        if [[ -n "${debug_log:-}" && -f "$debug_log" ]]; then
+            cp "$debug_log" "$evidence/voice-debug.log"
+            tail -100 "$debug_log" || true
+        fi
         /usr/bin/log show --last 5m --style compact --predicate \
-            "$predicate AND (category == \"audio\" OR category == \"activation\")" | tail -100 || true
+            "$predicate" > "$evidence/unified.log" || true
+        tail -100 "$evidence/unified.log" || true
         find "$HOME/Library/Logs/DiagnosticReports" -name 'Murmur-*.ips' -newer "$work/start" \
             -exec head -n 1 {} \; 2>/dev/null || true
     fi
     exit "$code"
 }
 trap diagnostics EXIT
+
+snapshot_quit() {
+    /bin/ps -ww -p "$pid" -o pid=,ppid=,stat=,etime=,comm= | tee "$evidence/process.txt" || true
+    /usr/sbin/screencapture -x "$evidence/quit.png" || true
+    /usr/bin/sample "$pid" 2 1 -file "$evidence/quit.sample.txt" || true
+    if [[ -f "$debug_log" ]]; then
+        grep 'QUIT TRACE' "$debug_log" | tail -20 || true
+    fi
+}
 
 # Fresh guest only: refuse to merge into an existing install or profile.
 if [[ -e "$install" || -e "$data" ]]; then
@@ -150,6 +167,7 @@ match_saved() {
     return 1
 }
 
+if [[ "$hold_count" == 5 ]]; then
 echo "Scenario: sentence with release at the end of pineapple"
 recordings > "$work/before-sentence"
 "$driver" hold "$work/sentence.wav"
@@ -193,6 +211,7 @@ while IFS= read -r path; do
     test "$rc" == 1
 done < <(comm -13 "$work/before-silent" "$work/after-silent")
 echo "PASS negative control: a real silent hold did not pass the content check."
+fi
 
 echo "Scenario: consecutive takes followed immediately by normal quit"
 recordings > "$work/before-pair"
@@ -202,12 +221,14 @@ recordings > "$work/before-pair"
 # No wait for History before requesting quit; the app must settle both takes.
 for ((n=0; n<225; n++)); do
     if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    if [[ "$n" == 8 ]]; then snapshot_quit; fi
     sleep 1
 done
 if kill -0 "$pid" 2>/dev/null; then
     echo "::error::Murmur did not complete a normal quit."
     exit 1
 fi
+echo "PASS normal quit: installed Murmur pid=$pid exited after approximately ${n}s."
 recordings > "$work/after-pair"
 comm -13 "$work/before-pair" "$work/after-pair" > "$work/pair"
 # Assert exact installed-process identity and newest hold after the process
@@ -215,12 +236,12 @@ comm -13 "$work/before-pair" "$work/after-pair" > "$work/pair"
 for ((n=0; n<10; n++)); do
     /usr/bin/log show --last 15m --style json \
         --predicate "$predicate AND category == \"audio\" AND processIdentifier == $pid" > "$work/audio-log.json"
-    if python3 - "$work/audio-log.json" <<'PY'
+    if python3 - "$work/audio-log.json" "$hold_count" <<'PY'
 import json
 import sys
 rows = json.load(open(sys.argv[1]))
 begins = [row for row in rows if "HOTKEY HOLD BEGIN" in row.get("eventMessage", "")]
-sys.exit(0 if len(begins) == 5 else 1)
+sys.exit(0 if len(begins) == int(sys.argv[2]) else 1)
 PY
     then break; fi
     sleep 0.5
