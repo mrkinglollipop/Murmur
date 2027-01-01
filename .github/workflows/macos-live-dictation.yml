@@ -1,0 +1,118 @@
+name: macOS Live Dictation
+
+on:
+  pull_request:
+    paths:
+      # Harness changes are tested with workflow_dispatch, not on unrelated PRs.
+      - 'Sources/Voice/ActivationController.swift'
+      - 'Sources/Voice/AppDelegate.swift'
+      - 'Sources/Voice/AppleSpeechEngine.swift'
+      - 'Sources/Voice/ASREngineSelector.swift'
+      - 'Sources/Voice/AudioRecorder.swift'
+      - 'Sources/Voice/CohereEngine.swift'
+      - 'Sources/Voice/EngineRoute.swift'
+      - 'Sources/Voice/FnActivationLogic.swift'
+      - 'Sources/Voice/HotkeyController.swift'
+      - 'Sources/Voice/MicHealth.swift'
+      - 'Sources/Voice/RecordingHUD.swift'
+      - 'Sources/Voice/RecordingRetention.swift'
+      - 'Sources/Voice/StreamingCoordinator.swift'
+      - 'Sources/Voice/TextInjector.swift'
+      - 'Sources/Voice/TranscriptionPipeline.swift'
+      - 'Sources/Voice/UI/HistoryStore.swift'
+      - 'Sources/Voice/UI/RootView.swift'
+      - 'Sources/Voice/UI/SettingsStore.swift'
+      - 'Sources/Voice/main.swift'
+  workflow_dispatch:
+    inputs:
+      app_ref:
+        description: Exact app commit to build (defaults to this branch)
+        type: string
+      pair_only:
+        description: Compare the quit case without the newer capture assertions
+        type: boolean
+        default: false
+      cohere:
+        description: Try Cohere Nano on the hosted GPU instead of Apple Speech
+        type: boolean
+        default: false
+      dismiss_release_notes:
+        description: Start as if What's New has already been read
+        type: boolean
+        default: false
+      keyboard_quit:
+        description: Press Cmd-Q in Murmur instead of asking Launch Services
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.app_ref || github.ref }}-${{ inputs.cohere }}-${{ inputs.dismiss_release_notes }}-${{ inputs.keyboard_quit }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  live-dictation:
+    runs-on: xcode-27 # Standard Apple Silicon runner, not a paid larger runner.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.app_ref || github.event.pull_request.head.sha || github.sha }}
+          path: app-under-test
+          persist-credentials: false
+
+      - name: Set up the hosted test
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          csrutil status
+          stat -f 'Console user: %Su' /dev/console
+          launchctl print "gui/$(id -u)" > /dev/null
+          sudo -n xcode-select --switch /Applications/Xcode_27.2.app/Contents/Developer
+          xcodebuild -version
+          brew install xcodegen
+          command -v ffmpeg || brew install ffmpeg
+          brew install --cask blackhole-2ch
+          python3 -m venv "$RUNNER_TEMP/live-dictation-venv"
+          "$RUNNER_TEMP/live-dictation-venv/bin/python" -m pip install --only-binary=:all: numpy
+          echo "$RUNNER_TEMP/live-dictation-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Try the pinned Cohere runtime on the hosted GPU
+        if: ${{ inputs.cohere }}
+        timeout-minutes: 5
+        run: bash scripts/live-dictation/cohere.sh app-under-test
+
+      - name: Build the commit under test
+        working-directory: app-under-test
+        run: |
+          git show -s --format='%H %s'
+          cp Config/Team.xcconfig.example Config/Team.xcconfig
+          xcodegen generate
+          xcodebuild -scheme Voice -configuration Release \
+            -derivedDataPath "$RUNNER_TEMP/LiveDictationBuild" \
+            CODE_SIGNING_ALLOWED=NO build
+
+      - name: Check real capture and normal quit
+        env:
+          LIVE_PAIR_ONLY: ${{ inputs.pair_only && '1' || '0' }}
+          LIVE_ENGINE: ${{ inputs.cohere && 'cohereTranscribe2Nano' || 'appleSpeech' }}
+          LIVE_DISMISS_RELEASE_NOTES: ${{ inputs.dismiss_release_notes && '1' || '0' }}
+          LIVE_QUIT_METHOD: ${{ inputs.keyboard_quit && 'quit-keyboard' || 'quit' }}
+        run: |
+          python3 scripts/live-dictation/audio.py self-test
+          bash scripts/live-dictation/run.sh "$RUNNER_TEMP/LiveDictationBuild/Build/Products/Release"
+
+      - name: Upload live diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: live-dictation-diagnostics
+          path: ${{ runner.temp }}/live-dictation-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7
