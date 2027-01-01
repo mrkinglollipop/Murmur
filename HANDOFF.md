@@ -140,14 +140,12 @@ Other top-level pieces:
 - A green build and VoiceTests are not proof that dictation works. Before
   publishing, run the hosted **macOS Live Dictation** workflow on the exact
   release commit (`app_ref` = full SHA); it must pass and replaces a person's
-  test dictation. It is not proof of the Developer ID build: keep the
-  signed-app smoke check. If the release changes audio-engine code, the
-  installed-app hold check in [`CLAUDE.md`](CLAUDE.md) also applies.
+  test dictation, also when the release changes audio-engine code. It is not
+  proof of the Developer ID build: check the signed app's signature as well.
 - **PRs:** feature branches, conventional commits, tests with behavior
   changes, merge commits. Never push to `main` or force-push.
-- **Review:** Cursor's BugBot is the only bot reviewer (it reviews on open or
-  ready; comment `bugbot run` after fixing its findings). Codex ended on
-  2026-12-12. Docs-only and version-only PRs get no review.
+- **Review:** Codex reviews code PRs (comment `@codex review` when one is
+  ready). Don't use Cursor's BugBot. Docs-only and version-only PRs get no review.
 - **Models:** the maintainer plans to run security fixes, mocks, risky
   upgrades and the per-release review on the strongest model; ordinary
   features on a mid-size one.
@@ -164,8 +162,7 @@ Needs the maintainer's explicit OK, and a clean review of the build first.
 2. Before publishing, run **macOS Live Dictation** on the exact release commit:
    Actions → macOS Live Dictation → Run workflow, with `app_ref` set to the
    commit's full SHA. It must pass. It replaces a person's test dictation, not
-   the signed-app smoke check for the Developer ID build. If audio-engine code
-   changed, the installed-app oracle in `CLAUDE.md` also applies.
+   the signed-app smoke check for the Developer ID build.
 3. On the release Mac (the one holding the Developer ID certificate and the
    notary profile), complete the **Publishing Mac checklist** in
    [`scripts/README.md`](scripts/README.md): internal disk, signed-in desktop
@@ -180,12 +177,13 @@ Needs the maintainer's explicit OK, and a clean review of the build first.
    the DMG upload, bump the version before retrying.
 5. Update the website (separate repo, King-Lollipop-Studio,
    `site/murmur/index.html`: status line, What's new, download text) and
-   deploy to Cloudflare Pages from the publishing Mac. The wrangler login
-   there has expired; deploy with an API token supplied via environment
-   variable. Never print it or commit it.
+   deploy to Cloudflare Pages with that repo's `scripts/deploy-site.sh` on the
+   release Mac. Its wrangler login is in the login Keychain, so run it in the
+   signed-in desktop session, not over plain SSH.
 6. After publishing, check the public feed, versioned DMG and stable
    `Murmur.dmg` alias. The publish script checks them; check again after the
-   website update. If the feed goes missing after a failed upload, run
+   website update. Then run **macOS Public Update**, which updates the previous
+   release to this one through the live feed. If the feed goes missing after a failed upload, run
    `bash scripts/recover-appcast.sh`.
 7. Publishing triggers a social-post draft workflow in `Murmur-updates`.
 

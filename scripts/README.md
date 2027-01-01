@@ -123,6 +123,9 @@ scratch folder on the internal disk. Do every step without uploading:
     — same bytes as the versioned DMG
   If the feed went missing after a failed upload, run
   `bash scripts/recover-appcast.sh`.
+- [ ] Run **macOS Public Update** (Actions → Run workflow, versions left blank).
+  It updates the previous release to this one through the live feed and checks
+  the relaunch, History and a new recording.
 
 ## Public release
 
