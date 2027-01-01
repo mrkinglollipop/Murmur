@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     }
     private var activationController: ActivationController?
     private var hotkeyController: HotkeyController?
+    private var quitShortcutMonitor: Any?
     private var updaterController: SPUStandardUpdaterController?
     private var onboardingWindow: NSWindow?
     private var isDictationPaused = false
@@ -586,6 +587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let quitShortcutMonitor { NSEvent.removeMonitor(quitShortcutMonitor) }
         // A busy or hung Cohere worker must not outlive the app.
         CohereWorker.shared.terminateForAppExit()
         modelManager?.abandonInFlightDownloads()
@@ -661,6 +663,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         editMenuItem.submenu = editMenu
 
         NSApp.mainMenu = mainMenu
+
+        // AppKit can suppress the menu's Cmd-Q while a sheet is up. Route
+        // that same shortcut inside Murmur (never in other apps) through the
+        // quit preparation that can dismiss the sheet and save the takes.
+        quitShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                .subtracting([.capsLock, .numericPad])
+            guard let self, modifiers == .command,
+                  event.charactersIgnoringModifiers?.lowercased() == "q" else {
+                return event
+            }
+            MainActor.assumeIsolated { self.requestQuit(nil) }
+            return nil
+        }
     }
 
     // MARK: - Menu Bar
