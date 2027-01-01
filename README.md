@@ -73,7 +73,10 @@ Unsigned contributor builds should pass `CODE_SIGNING_ALLOWED=NO`. Signed releas
 xcodebuild test -scheme VoiceTests -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO
 ```
 
-This repository has **no CI by design**. Local macOS verification is the gate.
+Hosted GitHub Actions workflows run the unsigned build, VoiceTests and
+offline checks, and the hosted **macOS Live Dictation** check. Signed install,
+notarization and publishing stay on the release Mac; follow the **Publishing Mac
+checklist** in [`scripts/README.md`](scripts/README.md).
 
 ### Maintainer install & release
 
@@ -83,7 +86,8 @@ This repository has **no CI by design**. Local macOS verification is the gate.
 | `bash scripts/make-dmg.sh` | Signed DMG (`NOTARIZE=1` recommended) |
 | `bash scripts/publish-sparkle.sh` | Notarize, Sparkle-sign, publish DMG + appcast |
 
-Details: [`scripts/README.md`](scripts/README.md). Do not commit team IDs, Sparkle private keys, or API keys.
+Details and the **Publishing Mac checklist**: [`scripts/README.md`](scripts/README.md).
+Do not commit team IDs, Sparkle private keys, or API keys.
 
 ---
 

@@ -1,8 +1,8 @@
 # Murmur handoff
 
 Read this first if you are picking the project up cold. It is a snapshot,
-**updated 2026-12-31 for the macOS 0.1.61 release candidate** (PR #156).
-Check the merge and published release before trusting this snapshot.
+**updated 2027-01-01 after the macOS 0.1.61 release** (PR #156).
+Check the published release before trusting this snapshot.
 Standing rules live in [`CLAUDE.md`](CLAUDE.md); product docs in
 [`README.md`](README.md). This file points at them rather than repeating them.
 
@@ -24,11 +24,11 @@ Goals the maintainer set (2026-12-08):
   it or add its targets to `project.yml`. The Windows port is maintained by
   someone else in a separate repo.
 
-## State as of 2026-12-31
+## State as of 2027-01-01
 
-- **Latest release: 0.1.60 (build 61)**, published 2026-12-13 from `3a95f7b`.
-  Contents: audit fixes, SPAKE2 pairing v2, Whisper removed.
-- **Candidate: 0.1.61 (build 62)**, PR #156. Not yet published.
+- **Latest release: 0.1.61 (build 62)**, from PR #156.
+- The previous release was 0.1.60 (build 61), published 2026-12-13 from
+  `3a95f7b`.
 - The Codex audit (report kept outside the repo) was fixed in nine batches,
   PRs #141 to #151, then #152 to #154 for Whisper removal, server messaging
   and release-review fixes.
@@ -137,9 +137,12 @@ Other top-level pieces:
   `DIRHELPER_USER_DIR_SUFFIX` in the test host environment. `TMPDIR` on the
   build command alone does not change Foundation's temp directory.
   Remove the private folder when the run is finished.
-- A green build and VoiceTests are not proof that physical dictation works.
-  For a release that changes the capture path, run the installed-app hold
-  check in [`CLAUDE.md`](CLAUDE.md) before publishing.
+- A green build and VoiceTests are not proof that dictation works. Before
+  publishing, run the hosted **macOS Live Dictation** workflow on the exact
+  release commit (`app_ref` = full SHA); it must pass and replaces a person's
+  test dictation. It is not proof of the Developer ID build: keep the
+  signed-app smoke check. If the release changes audio-engine code, the
+  installed-app hold check in [`CLAUDE.md`](CLAUDE.md) also applies.
 - **PRs:** feature branches, conventional commits, tests with behavior
   changes, merge commits. Never push to `main` or force-push.
 - **Review:** Cursor's BugBot is the only bot reviewer (it reviews on open or
@@ -158,22 +161,33 @@ Needs the maintainer's explicit OK, and a clean review of the build first.
 1. Version bump PR: `project.yml` (`CFBundleShortVersionString`,
    `CFBundleVersion`), `Sources/Voice/Info.plist`, and a new entry in
    `Resources/WhatsNew/releases.json`.
-2. On the publishing Mac (the one holding the Developer ID certificate and the
-   notary profile), from a fresh clone, run `scripts/publish-sparkle.sh` with
-   `NOTARIZE=1 SKIP_VERSION_BUMP=1`, the Sparkle private key and tools, and the
-   pinned `SPARKLE_SIGN_UPDATE_SHA256`. It builds the DMG, notarizes, signs the
-   appcast and publishes to `Murmur-updates`. Details: `scripts/README.md`.
-3. Releases are GitHub releases on `Murmur-updates` (`v0.1.x`) plus an
+2. Before publishing, run **macOS Live Dictation** on the exact release commit:
+   Actions → macOS Live Dictation → Run workflow, with `app_ref` set to the
+   commit's full SHA. It must pass. It replaces a person's test dictation, not
+   the signed-app smoke check for the Developer ID build. If audio-engine code
+   changed, the installed-app oracle in `CLAUDE.md` also applies.
+3. On the release Mac (the one holding the Developer ID certificate and the
+   notary profile), complete the **Publishing Mac checklist** in
+   [`scripts/README.md`](scripts/README.md): internal disk, signed-in desktop
+   session, Python/Sparkle setup and rehearsal. Then, from a clean checkout of
+   the release commit on the internal disk, run `scripts/publish-sparkle.sh`
+   with `NOTARIZE=1` and the environment listed there (leave
+   `SKIP_VERSION_BUMP` unset). It builds the DMG, notarizes, signs the appcast
+   and publishes to `Murmur-updates`.
+4. Releases are GitHub releases on `Murmur-updates` (`v0.1.x`) plus an
    `appcast` release holding `appcast.xml` and the stable `Murmur.dmg`. This
-   repo has no tags.
-4. Update the website (separate repo, King-Lollipop-Studio,
+   repo has no tags. Versioned DMGs are immutable; if a publish stops after
+   the DMG upload, bump the version before retrying.
+5. Update the website (separate repo, King-Lollipop-Studio,
    `site/murmur/index.html`: status line, What's new, download text) and
    deploy to Cloudflare Pages from the publishing Mac. The wrangler login
    there has expired; deploy with an API token supplied via environment
    variable. Never print it or commit it.
-5. Publishing triggers a social-post draft workflow in `Murmur-updates`.
-6. Do not publish on VoiceTests alone if you changed audio-engine code; see
-   the oracle notes in `CLAUDE.md`.
+6. After publishing, check the public feed, versioned DMG and stable
+   `Murmur.dmg` alias. The publish script checks them; check again after the
+   website update. If the feed goes missing after a failed upload, run
+   `bash scripts/recover-appcast.sh`.
+7. Publishing triggers a social-post draft workflow in `Murmur-updates`.
 
 ## Machines and secrets
 
