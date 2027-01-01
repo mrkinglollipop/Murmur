@@ -12,6 +12,7 @@ domain=com.matt.voice-dictation
 install=/Applications/Murmur.app
 image="$install/Contents/MacOS/Murmur"
 data="$HOME/Library/Application Support/Voice"
+engine=${LIVE_ENGINE:-appleSpeech}
 records="$data/Recordings"
 driver_app="$work/LiveDictationDriver.app"
 driver="$driver_app/Contents/MacOS/Driver"
@@ -47,7 +48,7 @@ snapshot_quit() {
 }
 
 # Fresh guest only: refuse to merge into an existing install or profile.
-if [[ -e "$install" || -e "$data" ]]; then
+if [[ -e "$install" || ( -e "$data" && "$engine" != cohereTranscribe2Nano ) ]]; then
     echo "::error::Refusing to use an existing Murmur install or profile."
     exit 1
 fi
@@ -82,15 +83,21 @@ for fixture in sentence quiet silent first second; do
     python3 "$tools/audio.py" make "$fixture" "$work/$fixture.wav"
 done
 speech=0
-"$driver" speech || speech=$?
-case "$speech" in
-    0) ;;
-    3) echo "::warning::Apple Speech asset unavailable; checking capture, not typed text." ;;
-    *) exit "$speech" ;;
+case "$engine" in
+    appleSpeech)
+        "$driver" speech || speech=$?
+        case "$speech" in
+            0) ;;
+            3) echo "::warning::Apple Speech asset unavailable; checking capture, not typed text." ;;
+            *) exit "$speech" ;;
+        esac
+        ;;
+    cohereTranscribe2Nano) test -f "$data/Cohere/runtime/hosted-ci/.installed" ;;
+    *) echo "::error::Unsupported hosted speech engine: $engine"; exit 1 ;;
 esac
 defaults write "$domain" voice.onboardingComplete -bool true
 defaults write "$domain" voice.settings.activationKey -string rightOption
-defaults write "$domain" voice.settings.selectedLocalModel -string appleSpeech
+defaults write "$domain" voice.settings.selectedLocalModel -string "$engine"
 defaults write "$domain" voice.settings.selectedLanguage -string en
 for key in useCloudEngine useSelfHostedServer playDictationSound voiceIsolation; do
     defaults write "$domain" "voice.settings.$key" -bool false
@@ -185,7 +192,7 @@ if [[ "$speech" == 0 ]]; then
         sleep 0.5
     done
     if ! grep -Eiq 'the final word is pineapple' "$work/target.txt"; then
-        echo "::error::Apple Speech asset was installed, but the fixture text did not reach TextEdit."
+        echo "::error::$engine was available, but the fixture text did not reach TextEdit."
         exit 1
     fi
     echo "PASS focused text: The final word is pineapple"

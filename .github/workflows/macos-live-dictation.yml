@@ -33,12 +33,16 @@ on:
         description: Compare the quit case without the newer capture assertions
         type: boolean
         default: false
+      cohere:
+        description: Try Cohere Nano on the hosted GPU instead of Apple Speech
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.app_ref || github.ref }}-${{ inputs.cohere }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -72,6 +76,11 @@ jobs:
           "$RUNNER_TEMP/live-dictation-venv/bin/python" -m pip install --only-binary=:all: numpy
           echo "$RUNNER_TEMP/live-dictation-venv/bin" >> "$GITHUB_PATH"
 
+      - name: Try the pinned Cohere runtime on the hosted GPU
+        if: ${{ inputs.cohere }}
+        timeout-minutes: 5
+        run: bash scripts/live-dictation/cohere.sh app-under-test
+
       - name: Build the commit under test
         working-directory: app-under-test
         env:
@@ -90,6 +99,7 @@ jobs:
       - name: Check real capture and normal quit
         env:
           LIVE_PAIR_ONLY: ${{ inputs.pair_only && '1' || '0' }}
+          LIVE_ENGINE: ${{ inputs.cohere && 'cohereTranscribe2Nano' || 'appleSpeech' }}
         run: |
           python3 scripts/live-dictation/audio.py self-test
           bash scripts/live-dictation/run.sh "$RUNNER_TEMP/LiveDictationBuild/Build/Products/Release"
