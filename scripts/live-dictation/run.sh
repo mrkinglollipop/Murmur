@@ -159,7 +159,8 @@ if [[ "$n" == 30 ]]; then
 fi
 open -a TextEdit "$work/target.txt"
 for ((n=0; n<40; n++)); do
-    if grep -q 'Timestamp.*Process' "$LIVE_AUDIO_START_LOG"; then break; fi
+    # `log stream` prints the column headings only with its first event.
+    if grep -q 'Filtering the log data using' "$LIVE_AUDIO_START_LOG"; then break; fi
     kill -0 "$audio_stream_pid"
     sleep 0.05
 done
